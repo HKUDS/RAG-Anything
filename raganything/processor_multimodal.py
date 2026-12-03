@@ -13,6 +13,7 @@ from typing import Any
 from lightrag.utils import compute_mdhash_id
 
 from raganything.base import DocStatus
+from raganything.document_context import skip_kg_for
 from raganything.modal_ownership import (
     caption_node,
     modal_chunk_id,
@@ -132,6 +133,11 @@ class MultimodalIngestMixin:
         except Exception as e:
             self.logger.error(f"Error in multimodal processing: {e}")
             self.logger.warning("Falling back to individual multimodal processing")
+            config = getattr(self, "config", None)
+            mode = getattr(config, "multimodal_kg_extraction_mode", "legacy")
+            token = skip_kg_for.set(
+                self.lightrag if str(mode).strip().lower() == "skip" else None
+            )
             try:
                 await self._process_multimodal_content_individual(
                     multimodal_items, file_path, doc_id
@@ -147,6 +153,8 @@ class MultimodalIngestMixin:
                 await self._upsert_doc_status(doc_id, file_path, **updates)
                 await self._set_multimodal_status_record(doc_id, False)
                 raise
+            finally:
+                skip_kg_for.reset(token)
 
             await self._mark_multimodal_processing_complete(doc_id)
 

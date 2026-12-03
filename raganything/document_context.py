@@ -10,6 +10,10 @@ _sources: ContextVar[dict[int, tuple[Any, str]] | None] = ContextVar(
 )
 
 
+# Individual retries inherit the extraction policy for their LightRAG instance.
+skip_kg_for: ContextVar[Any] = ContextVar("raganything_skip_kg_for", default=None)
+
+
 def document_context(func):
     """Isolate context setters for one ingestion, including its child tasks."""
 

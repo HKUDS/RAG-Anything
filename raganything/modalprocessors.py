@@ -32,7 +32,11 @@ from lightrag.operate import extract_entities, merge_nodes_and_edges
 
 # Import prompt templates
 from raganything.prompt import PROMPTS
-from raganything.document_context import get_document_source, set_document_source
+from raganything.document_context import (
+    get_document_source,
+    set_document_source,
+    skip_kg_for,
+)
 from raganything.utils import (
     encode_image_to_base64,
     format_table_body,
@@ -753,12 +757,19 @@ class BaseModalProcessor:
         # Remove extra whitespace
         json_str = json_str.strip()
 
-        # Fix common quote issues
-        json_str = json_str.replace('"', '"').replace('"', '"')  # Smart quotes
-        json_str = json_str.replace(""", "'").replace(""", "'")  # Smart apostrophes
+        # Repair typographic delimiters without changing ASCII-quoted content.
+        json_str = re.sub(
+            r'"(?:\\.|[^"\\])*"|[\u201c\u201d]',
+            lambda match: '"' if match.group() in "\u201c\u201d" else match.group(),
+            json_str,
+        )
 
         # Fix trailing commas (simple case)
-        json_str = re.sub(r",(\s*[}\]])", r"\1", json_str)
+        json_str = re.sub(
+            r'"(?:\\.|[^"\\])*"|,(?=\s*[}\]])',
+            lambda match: "" if match.group() == "," else match.group(),
+            json_str,
+        )
 
         return json_str
 
@@ -850,17 +861,15 @@ class BaseModalProcessor:
             "pipeline_status", workspace=workspace
         )
 
-        # Prepare chunk for extraction
-        chunks = {chunk_id: chunk_data}
-
-        # Extract entities and relationships
-        chunk_results = await extract_entities(
-            chunks=chunks,
-            global_config=self.global_config,
-            pipeline_status=pipeline_status,
-            pipeline_status_lock=pipeline_status_lock,
-            llm_response_cache=self.hashing_kv,
-        )
+        chunk_results = []
+        if skip_kg_for.get() is not self.lightrag:
+            chunk_results = await extract_entities(
+                chunks={chunk_id: chunk_data},
+                global_config=self.global_config,
+                pipeline_status=pipeline_status,
+                pipeline_status_lock=pipeline_status_lock,
+                llm_response_cache=self.hashing_kv,
+            )
 
         # Add "belongs_to" relationships for all extracted entities
         for maybe_nodes, maybe_edges in chunk_results:
