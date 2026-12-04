@@ -5,6 +5,7 @@ Contains all query-related methods for both text and multimodal queries
 """
 
 import base64
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 import hashlib
 import json
@@ -72,12 +73,67 @@ class _PreparedVisionImage:
     encoded_data: str
 
 
+_ACTIVE_QUERY_CALLBACK_INSTANCES: ContextVar = ContextVar(
+    "_active_query_callback_instances",
+    default=frozenset(),
+)
+
+
 class QueryMixin:
     """QueryMixin class containing query functionality for RAGAnything"""
 
     @property
     def _prompt_templates(self):
         return getattr(self, "_instance_prompts", PROMPTS)
+
+    @staticmethod
+    def _response_text_length(result: Any) -> int:
+        """Return character length of a query response when available as text."""
+        response = result.get("response") if isinstance(result, dict) else result
+        return len(response) if isinstance(response, str) else 0
+
+    async def _run_with_query_callbacks(
+        self,
+        query: str,
+        mode: str,
+        operation,
+    ):
+        """Run a query coroutine while dispatching callbacks once per outermost call."""
+        callback_manager = getattr(self, "callback_manager", None)
+        active_instances = _ACTIVE_QUERY_CALLBACK_INSTANCES.get()
+        instance_id = id(self)
+        if callback_manager is None or instance_id in active_instances:
+            return await operation()
+
+        token = _ACTIVE_QUERY_CALLBACK_INSTANCES.set(active_instances | {instance_id})
+        query_start_time = time.time()
+        callback_manager.dispatch(
+            "on_query_start",
+            query=query,
+            mode=mode,
+        )
+        try:
+            result = await operation()
+        except Exception as exc:
+            callback_manager.dispatch(
+                "on_query_error",
+                query=query,
+                mode=mode,
+                error=exc,
+            )
+            raise
+        else:
+            duration = time.time() - query_start_time
+            callback_manager.dispatch(
+                "on_query_complete",
+                query=query,
+                mode=mode,
+                duration_seconds=duration,
+                result_length=self._response_text_length(result),
+            )
+            return result
+        finally:
+            _ACTIVE_QUERY_CALLBACK_INSTANCES.reset(token)
 
     @staticmethod
     def _fingerprint_local_file(file_path: str) -> str | None:
@@ -255,23 +311,13 @@ class QueryMixin:
                 "VLM enhanced query requested but vision_model_func is not available, falling back to normal query"
             )
 
-        callback_manager = getattr(self, "callback_manager", None)
-        query_start_time = time.time()
+        async def _execute_text_query():
+            # Create query parameters
+            query_param = QueryParam(mode=mode, **kwargs)
 
-        if callback_manager is not None:
-            callback_manager.dispatch(
-                "on_query_start",
-                query=query,
-                mode=mode,
-            )
+            self.logger.info(f"Executing text query: {query[:100]}...")
+            self.logger.info(f"Query mode: {mode}")
 
-        # Create query parameters
-        query_param = QueryParam(mode=mode, **kwargs)
-
-        self.logger.info(f"Executing text query: {query[:100]}...")
-        self.logger.info(f"Query mode: {mode}")
-
-        try:
             citation_context = ""
             if (
                 return_multimodal_context
@@ -291,38 +337,24 @@ class QueryMixin:
             result = await self.lightrag.aquery(
                 query, param=query_param, system_prompt=system_prompt
             )
-        except Exception as exc:
-            if callback_manager is not None:
-                callback_manager.dispatch(
-                    "on_query_error",
-                    query=query,
-                    mode=mode,
-                    error=exc,
-                )
-            raise
 
-        self.logger.info("Text query completed")
-        if callback_manager is not None:
-            duration = time.time() - query_start_time
-            result_len = len(result) if isinstance(result, str) else 0
-            callback_manager.dispatch(
-                "on_query_complete",
-                query=query,
-                mode=mode,
-                duration_seconds=duration,
-                result_length=result_len,
-            )
-        if return_multimodal_context:
-            return {
-                "response": result,
-                "multimodal_context": self.extract_multimodal_citations(
-                    result
-                    if (query_param.only_need_context or query_param.only_need_prompt)
-                    else citation_context
-                ),
-                "vision_input_images": [],
-            }
-        return result
+            self.logger.info("Text query completed")
+            if return_multimodal_context:
+                return {
+                    "response": result,
+                    "multimodal_context": self.extract_multimodal_citations(
+                        result
+                        if (
+                            query_param.only_need_context
+                            or query_param.only_need_prompt
+                        )
+                        else citation_context
+                    ),
+                    "vision_input_images": [],
+                }
+            return result
+
+        return await self._run_with_query_callbacks(query, mode, _execute_text_query)
 
     async def aquery_with_multimodal(
         self,
@@ -386,106 +418,115 @@ class QueryMixin:
                 query, mode=mode, system_prompt=system_prompt, **kwargs
             )
 
-        # Streaming results are single-use async iterators; never cache them as full answers.
-        use_cache = not kwargs.get("stream", False)
+        async def _execute_multimodal_query():
+            # Streaming results are single-use async iterators; never cache them as full answers.
+            use_cache = not kwargs.get("stream", False)
 
-        # Generate cache key for multimodal query
-        cache_key = None
-        if use_cache:
-            cache_key = self._generate_multimodal_cache_key(
-                query,
-                multimodal_content,
-                mode,
-                system_prompt=system_prompt,
-                **kwargs,
+            # Generate cache key for multimodal query
+            cache_key = None
+            if use_cache:
+                cache_key = self._generate_multimodal_cache_key(
+                    query,
+                    multimodal_content,
+                    mode,
+                    system_prompt=system_prompt,
+                    **kwargs,
+                )
+
+            # Check cache if available and enabled
+            cached_result = None
+            if (
+                use_cache
+                and hasattr(self, "lightrag")
+                and self.lightrag
+                and hasattr(self.lightrag, "llm_response_cache")
+                and self.lightrag.llm_response_cache
+            ):
+                if self.lightrag.llm_response_cache.global_config.get(
+                    "enable_llm_cache", True
+                ):
+                    try:
+                        cached_result = (
+                            await self.lightrag.llm_response_cache.get_by_id(cache_key)
+                        )
+                        if cached_result and isinstance(cached_result, dict):
+                            result_content = cached_result.get("return")
+                            if result_content:
+                                self.logger.info(
+                                    f"Multimodal query cache hit: {cache_key[:16]}..."
+                                )
+                                return result_content
+                    except Exception as e:
+                        self.logger.debug(
+                            f"Error accessing multimodal query cache: {e}"
+                        )
+
+            # Process multimodal content to generate enhanced query text
+            enhanced_query = await self._process_multimodal_query_content(
+                query, multimodal_content
             )
 
-        # Check cache if available and enabled
-        cached_result = None
-        if (
-            use_cache
-            and hasattr(self, "lightrag")
-            and self.lightrag
-            and hasattr(self.lightrag, "llm_response_cache")
-            and self.lightrag.llm_response_cache
-        ):
-            if self.lightrag.llm_response_cache.global_config.get(
-                "enable_llm_cache", True
+            self.logger.info(
+                f"Generated enhanced query length: {len(enhanced_query)} characters"
+            )
+
+            # Execute enhanced query
+            result = await self.aquery(
+                enhanced_query, mode=mode, system_prompt=system_prompt, **kwargs
+            )
+
+            # Save to cache if available and enabled
+            if (
+                isinstance(result, str)
+                and use_cache
+                and hasattr(self, "lightrag")
+                and self.lightrag
+                and hasattr(self.lightrag, "llm_response_cache")
+                and self.lightrag.llm_response_cache
+            ):
+                if self.lightrag.llm_response_cache.global_config.get(
+                    "enable_llm_cache", True
+                ):
+                    try:
+                        # Create cache entry for multimodal query
+                        cache_entry = {
+                            "return": result,
+                            "cache_type": "multimodal_query",
+                            "original_query": query,
+                            "multimodal_content_count": len(multimodal_content),
+                            "mode": mode,
+                        }
+
+                        await self.lightrag.llm_response_cache.upsert(
+                            {cache_key: cache_entry}
+                        )
+                        self.logger.info(
+                            f"Saved multimodal query result to cache: {cache_key[:16]}..."
+                        )
+                    except Exception as e:
+                        self.logger.debug(
+                            f"Error saving multimodal query to cache: {e}"
+                        )
+
+            # Ensure cache is persisted to disk
+            if (
+                use_cache
+                and hasattr(self, "lightrag")
+                and self.lightrag
+                and hasattr(self.lightrag, "llm_response_cache")
+                and self.lightrag.llm_response_cache
             ):
                 try:
-                    cached_result = await self.lightrag.llm_response_cache.get_by_id(
-                        cache_key
-                    )
-                    if cached_result and isinstance(cached_result, dict):
-                        result_content = cached_result.get("return")
-                        if result_content:
-                            self.logger.info(
-                                f"Multimodal query cache hit: {cache_key[:16]}..."
-                            )
-                            return result_content
+                    await self.lightrag.llm_response_cache.index_done_callback()
                 except Exception as e:
-                    self.logger.debug(f"Error accessing multimodal query cache: {e}")
+                    self.logger.debug(f"Error persisting multimodal query cache: {e}")
 
-        # Process multimodal content to generate enhanced query text
-        enhanced_query = await self._process_multimodal_query_content(
-            query, multimodal_content
+            self.logger.info("Multimodal query completed")
+            return result
+
+        return await self._run_with_query_callbacks(
+            query, mode, _execute_multimodal_query
         )
-
-        self.logger.info(
-            f"Generated enhanced query length: {len(enhanced_query)} characters"
-        )
-
-        # Execute enhanced query
-        result = await self.aquery(
-            enhanced_query, mode=mode, system_prompt=system_prompt, **kwargs
-        )
-
-        # Save to cache if available and enabled
-        if (
-            isinstance(result, str)
-            and use_cache
-            and hasattr(self, "lightrag")
-            and self.lightrag
-            and hasattr(self.lightrag, "llm_response_cache")
-            and self.lightrag.llm_response_cache
-        ):
-            if self.lightrag.llm_response_cache.global_config.get(
-                "enable_llm_cache", True
-            ):
-                try:
-                    # Create cache entry for multimodal query
-                    cache_entry = {
-                        "return": result,
-                        "cache_type": "multimodal_query",
-                        "original_query": query,
-                        "multimodal_content_count": len(multimodal_content),
-                        "mode": mode,
-                    }
-
-                    await self.lightrag.llm_response_cache.upsert(
-                        {cache_key: cache_entry}
-                    )
-                    self.logger.info(
-                        f"Saved multimodal query result to cache: {cache_key[:16]}..."
-                    )
-                except Exception as e:
-                    self.logger.debug(f"Error saving multimodal query to cache: {e}")
-
-        # Ensure cache is persisted to disk
-        if (
-            use_cache
-            and hasattr(self, "lightrag")
-            and self.lightrag
-            and hasattr(self.lightrag, "llm_response_cache")
-            and self.lightrag.llm_response_cache
-        ):
-            try:
-                await self.lightrag.llm_response_cache.index_done_callback()
-            except Exception as e:
-                self.logger.debug(f"Error persisting multimodal query cache: {e}")
-
-        self.logger.info("Multimodal query completed")
-        return result
 
     @overload
     async def aquery_vlm_enhanced(
@@ -546,79 +587,84 @@ class QueryMixin:
                 f"LightRAG initialization failed: {(init_result or {}).get('error', 'unknown error')}"
             )
 
-        self.logger.info(f"Executing VLM enhanced query: {query[:100]}...")
+        async def _execute_vlm_query():
+            self.logger.info(f"Executing VLM enhanced query: {query[:100]}...")
 
-        query_param = QueryParam(mode=mode, **kwargs)
-        # Bypass and retrieval-only requests must return LightRAG's result
-        # without image processing or additional answer generation.
-        if (
-            query_param.mode == "bypass"
-            or query_param.only_need_context
-            or query_param.only_need_prompt
-        ):
-            result = await self.lightrag.aquery(
-                query, param=query_param, system_prompt=system_prompt
+            query_param = QueryParam(mode=mode, **kwargs)
+            # Bypass and retrieval-only requests must return LightRAG's result
+            # without image processing or additional answer generation.
+            if (
+                query_param.mode == "bypass"
+                or query_param.only_need_context
+                or query_param.only_need_prompt
+            ):
+                result = await self.lightrag.aquery(
+                    query, param=query_param, system_prompt=system_prompt
+                )
+
+                if return_multimodal_context:
+                    return {
+                        "response": result,
+                        "multimodal_context": self.extract_multimodal_citations(result)
+                        if isinstance(result, str) and query_param.mode != "bypass"
+                        else [],
+                        "vision_input_images": [],
+                    }
+                return result
+
+            # 1. Get original retrieval prompt (without generating final answer)
+            query_param.only_need_prompt = True
+            raw_prompt = await self.lightrag.aquery(query, param=query_param)
+
+            self.logger.debug("Retrieved raw prompt from LightRAG")
+
+            # 2. Extract and process image paths
+            enhanced_prompt, prepared_images = await self._process_image_paths_for_vlm(
+                raw_prompt, extra_safe_dirs=extra_safe_dirs
             )
 
+            if not prepared_images:
+                self.logger.info("No valid images found, falling back to normal query")
+                # Fallback to normal query
+                query_param = QueryParam(mode=mode, **kwargs)
+                res = await self.lightrag.aquery(
+                    query, param=query_param, system_prompt=system_prompt
+                )
+                if return_multimodal_context:
+                    return {
+                        "response": res,
+                        "multimodal_context": self.extract_multimodal_citations(
+                            raw_prompt
+                        ),
+                        "vision_input_images": [],
+                    }
+                return res
+
+            self.logger.info(f"Processed {len(prepared_images)} images for VLM")
+
+            # 3. Build VLM message format
+            messages, vision_input_images = self._build_vlm_messages_with_images(
+                enhanced_prompt, query, system_prompt, prepared_images
+            )
+            # Preserve prior turns before the current multimodal user message.
+            if query_param.conversation_history:
+                messages[1:1] = query_param.conversation_history
+
+            # 4. Call VLM for question answering
+            result = await self._call_vlm_with_multimodal_content(
+                messages, stream=query_param.stream
+            )
+
+            self.logger.info("VLM enhanced query completed")
             if return_multimodal_context:
                 return {
                     "response": result,
-                    "multimodal_context": self.extract_multimodal_citations(result)
-                    if isinstance(result, str) and query_param.mode != "bypass"
-                    else [],
-                    "vision_input_images": [],
+                    "multimodal_context": self.extract_multimodal_citations(raw_prompt),
+                    "vision_input_images": vision_input_images,
                 }
             return result
 
-        # 1. Get original retrieval prompt (without generating final answer)
-        query_param.only_need_prompt = True
-        raw_prompt = await self.lightrag.aquery(query, param=query_param)
-
-        self.logger.debug("Retrieved raw prompt from LightRAG")
-
-        # 2. Extract and process image paths
-        enhanced_prompt, prepared_images = await self._process_image_paths_for_vlm(
-            raw_prompt, extra_safe_dirs=extra_safe_dirs
-        )
-
-        if not prepared_images:
-            self.logger.info("No valid images found, falling back to normal query")
-            # Fallback to normal query
-            query_param = QueryParam(mode=mode, **kwargs)
-            res = await self.lightrag.aquery(
-                query, param=query_param, system_prompt=system_prompt
-            )
-            if return_multimodal_context:
-                return {
-                    "response": res,
-                    "multimodal_context": self.extract_multimodal_citations(raw_prompt),
-                    "vision_input_images": [],
-                }
-            return res
-
-        self.logger.info(f"Processed {len(prepared_images)} images for VLM")
-
-        # 3. Build VLM message format
-        messages, vision_input_images = self._build_vlm_messages_with_images(
-            enhanced_prompt, query, system_prompt, prepared_images
-        )
-        # Preserve prior turns before the current multimodal user message.
-        if query_param.conversation_history:
-            messages[1:1] = query_param.conversation_history
-
-        # 4. Call VLM for question answering
-        result = await self._call_vlm_with_multimodal_content(
-            messages, stream=query_param.stream
-        )
-
-        self.logger.info("VLM enhanced query completed")
-        if return_multimodal_context:
-            return {
-                "response": result,
-                "multimodal_context": self.extract_multimodal_citations(raw_prompt),
-                "vision_input_images": vision_input_images,
-            }
-        return result
+        return await self._run_with_query_callbacks(query, mode, _execute_vlm_query)
 
     async def _process_multimodal_query_content(
         self, base_query: str, multimodal_content: List[Dict[str, Any]]
