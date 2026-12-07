@@ -1303,6 +1303,7 @@ class ProcessorMixin(
         total_items = len(multimodal_items)
         completed_count = 0
         progress_lock = asyncio.Lock()
+        failed_items: list[tuple[int, BaseException]] = []
 
         self.logger.info(f"Starting to process {total_items} multimodal content items")
 
@@ -1385,6 +1386,7 @@ class ProcessorMixin(
                     self.logger.error(
                         f"Error generating description for {content_type} item {index}: {e}"
                     )
+                    failed_items.append((index, e))
                     return None
 
         tasks = [
@@ -1395,13 +1397,23 @@ class ProcessorMixin(
         ]
 
         results = await asyncio.gather(*tasks, return_exceptions=True)
+        failed_items.extend(
+            (index, result)
+            for index, result in enumerate(results)
+            if isinstance(result, Exception)
+        )
+        if failed_items:
+            # Storing the rest and returning would let the caller mark the
+            # document complete, so the failed items would never be retried.
+            failed_items.sort(key=lambda failure: failure[0])
+            raise RuntimeError(
+                f"Failed to generate descriptions for {len(failed_items)}/"
+                f"{total_items} multimodal items"
+            ) from failed_items[0][1]
 
         multimodal_data_list = []
         running_offset = 0
         for result in results:
-            if isinstance(result, Exception):
-                self.logger.error(f"Task failed: {result}")
-                continue
             if not result:
                 continue
             for data in result:

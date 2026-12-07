@@ -62,6 +62,15 @@ def _restore_latex_escapes(value: Any) -> Any:
     return value
 
 
+class ModalCaptionError(RuntimeError):
+    """The caption model failed to describe a multimodal item.
+
+    Raised instead of falling back to placeholder content: a failed model call
+    (timeout, rate limit, outage) is transient, so the item has to stay
+    unprocessed and retryable rather than be indexed as its raw dict.
+    """
+
+
 @dataclass
 class ContextConfig:
     """Configuration for context extraction"""
@@ -461,6 +470,15 @@ class BaseModalProcessor:
             self.content_source = content_source
             self.content_format = content_format
         logger.info(f"Content source set with format: {content_format}")
+
+    async def _call_caption_model(self, *args, **kwargs):
+        """Call the caption model, marking its failures as ``ModalCaptionError``."""
+        try:
+            return await self.modal_caption_func(*args, **kwargs)
+        except Exception as exc:
+            raise ModalCaptionError(
+                f"{type(self).__name__} caption model call failed: {exc}"
+            ) from exc
 
     def _get_context_for_item(self, item_info: Dict[str, Any]) -> str:
         """Get context for current processing item
@@ -1033,7 +1051,7 @@ class ImageModalProcessor(BaseModalProcessor):
                 raise RuntimeError(f"Failed to encode image to base64: {image_path}")
 
             # Call vision model with encoded image
-            response = await self.modal_caption_func(
+            response = await self._call_caption_model(
                 vision_prompt,
                 image_data=image_base64,
                 system_prompt=self._prompt_templates["IMAGE_ANALYSIS_SYSTEM"],
@@ -1043,6 +1061,9 @@ class ImageModalProcessor(BaseModalProcessor):
             enhanced_caption, entity_info = self._parse_response(response, entity_name)
 
             return enhanced_caption, entity_info
+
+        except ModalCaptionError:
+            raise
 
         except Exception as e:
             logger.error(f"Error generating image description: {e}")
@@ -1265,7 +1286,7 @@ class TableModalProcessor(BaseModalProcessor):
                 )
 
             # Call LLM for table analysis
-            response = await self.modal_caption_func(
+            response = await self._call_caption_model(
                 table_prompt,
                 system_prompt=self._prompt_templates["TABLE_ANALYSIS_SYSTEM"],
             )
@@ -1277,7 +1298,7 @@ class TableModalProcessor(BaseModalProcessor):
 
             return enhanced_caption, entity_info
 
-        except TokenBudgetError:
+        except (TokenBudgetError, ModalCaptionError):
             raise
 
         except Exception as e:
@@ -1499,7 +1520,7 @@ class EquationModalProcessor(BaseModalProcessor):
                 )
 
             # Call LLM for equation analysis
-            response = await self.modal_caption_func(
+            response = await self._call_caption_model(
                 equation_prompt,
                 system_prompt=self._prompt_templates["EQUATION_ANALYSIS_SYSTEM"],
             )
@@ -1511,7 +1532,7 @@ class EquationModalProcessor(BaseModalProcessor):
 
             return enhanced_caption, entity_info
 
-        except TokenBudgetError:
+        except (TokenBudgetError, ModalCaptionError):
             raise
 
         except Exception as e:
@@ -1686,7 +1707,7 @@ class GenericModalProcessor(BaseModalProcessor):
                 )
 
             # Call LLM for generic analysis
-            response = await self.modal_caption_func(
+            response = await self._call_caption_model(
                 generic_prompt,
                 system_prompt=self._prompt_templates["GENERIC_ANALYSIS_SYSTEM"].format(
                     content_type=content_type
@@ -1699,6 +1720,9 @@ class GenericModalProcessor(BaseModalProcessor):
             )
 
             return enhanced_caption, entity_info
+
+        except ModalCaptionError:
+            raise
 
         except Exception as e:
             logger.error(f"Error generating {content_type} description: {e}")
