@@ -39,6 +39,7 @@ import sys
 import uuid
 from typing import Dict, List, Optional, Union
 
+import numpy as np
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -148,7 +149,7 @@ async def ollama_vision_model_func(
     )
 
 
-async def ollama_embedding_async(texts: List[str]) -> List[List[float]]:
+async def ollama_embedding_async(texts: list[str]) -> np.ndarray:
     """Top-level embedding function using the native Ollama embed API.
 
     Unlike the OpenAI-compatible /v1/embeddings endpoint (which Ollama does
@@ -159,7 +160,7 @@ async def ollama_embedding_async(texts: List[str]) -> List[List[float]]:
 
     client = ollama.AsyncClient(host=OLLAMA_HOST)
     response = await client.embed(model=OLLAMA_EMBEDDING_MODEL, input=texts)
-    return response.embeddings
+    return np.asarray(response.embeddings)
 
 
 class OllamaRAGIntegration:
@@ -224,7 +225,7 @@ class OllamaRAGIntegration:
         try:
             print(f"🔢 Testing embedding model: {self.embedding_model}")
             vectors = await ollama_embedding_async(["hello world"])
-            if vectors and len(vectors[0]) > 0:
+            if vectors.size:
                 print(
                     f"✅ Embedding OK — dim={len(vectors[0])} "
                     f"(configured: {self.embedding_dim})"

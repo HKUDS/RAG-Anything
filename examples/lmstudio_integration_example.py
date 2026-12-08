@@ -25,6 +25,7 @@ import os
 import uuid
 import asyncio
 from typing import List, Dict, Optional
+import numpy as np
 from dotenv import load_dotenv
 from openai import AsyncOpenAI
 
@@ -40,6 +41,7 @@ LM_BASE_URL = os.getenv("LLM_BINDING_HOST", "http://localhost:1234/v1")
 LM_API_KEY = os.getenv("LLM_BINDING_API_KEY", "lm-studio")
 LM_MODEL_NAME = os.getenv("LLM_MODEL", "openai/gpt-oss-20b")
 LM_EMBED_MODEL = os.getenv("EMBEDDING_MODEL", "text-embedding-nomic-embed-text-v1.5")
+LM_EMBED_MAX_TOKENS = 8192  # nomic-embed-text-v1.5 context length
 
 
 async def lmstudio_llm_model_func(
@@ -60,17 +62,18 @@ async def lmstudio_llm_model_func(
     )
 
 
-async def lmstudio_embedding_async(texts: List[str]) -> List[List[float]]:
+async def lmstudio_embedding_async(texts: list[str]) -> np.ndarray:
     """Top-level embedding function for LightRAG (pickle-safe)."""
     from lightrag.llm.openai import openai_embed
 
-    embeddings = await openai_embed(
+    # The integration's EmbeddingFunc validates the local model dimensions.
+    return await openai_embed.func(
         texts=texts,
         model=LM_EMBED_MODEL,
         base_url=LM_BASE_URL,
         api_key=LM_API_KEY,
+        max_token_size=LM_EMBED_MAX_TOKENS,
     )
-    return embeddings.tolist()
 
 
 class LMStudioRAGIntegration:
@@ -177,7 +180,7 @@ class LMStudioRAGIntegration:
         """Create a completely serializable embedding function."""
         return EmbeddingFunc(
             embedding_dim=768,  # nomic-embed-text-v1.5 default dimension
-            max_token_size=8192,  # nomic-embed-text-v1.5 context length
+            max_token_size=LM_EMBED_MAX_TOKENS,
             func=lmstudio_embedding_async,
         )
 

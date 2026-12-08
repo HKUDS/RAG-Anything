@@ -456,6 +456,15 @@ def _is_cjk(char: str) -> bool:
     )
 
 
+def list_item_texts(value: Any) -> list[str]:
+    """Return the non-empty item texts of a MinerU ``list``/``index`` block.
+
+    Accepts both the legacy ``*_content_list.json`` form (a list of strings)
+    and the v2 form (a list of span objects).
+    """
+    return _list_items(value)
+
+
 def _list_items(value: Any) -> list[str]:
     if not isinstance(value, (list, tuple)):
         text = _text_value(value)

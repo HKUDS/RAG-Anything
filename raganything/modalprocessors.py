@@ -38,7 +38,9 @@ from raganything.document_context import (
     skip_kg_for,
 )
 from raganything.utils import (
+    LIST_BLOCK_TYPES,
     encode_image_to_base64,
+    extract_block_text,
     format_table_body,
     table_image_paths,
     get_equation_description,
@@ -60,6 +62,15 @@ def _restore_latex_escapes(value: Any) -> Any:
     if isinstance(value, list):
         return [_restore_latex_escapes(v) for v in value]
     return value
+
+
+class ModalCaptionError(RuntimeError):
+    """The caption model failed to describe a multimodal item.
+
+    Raised instead of falling back to placeholder content: a failed model call
+    (timeout, rate limit, outage) is transient, so the item has to stay
+    unprocessed and retryable rather than be indexed as its raw dict.
+    """
 
 
 @dataclass
@@ -187,10 +198,7 @@ class ContextExtractor:
             item_type = item.get("type", "")
 
             # Check if item is within context window and matches filter criteria
-            if (
-                start_page <= item_page < end_page
-                and item_type in self.config.filter_content_types
-            ):
+            if start_page <= item_page < end_page and self._matches_filter(item_type):
                 text_content = self._extract_text_from_item(item)
                 if text_content and text_content.strip():
                     if item_page != current_page and type(item.get("page_idx")) is int:
@@ -226,13 +234,24 @@ class ContextExtractor:
                 item = content_list[i]
                 item_type = item.get("type", "")
 
-                if item_type in self.config.filter_content_types:
+                if self._matches_filter(item_type):
                     text_content = self._extract_text_from_item(item)
                     if text_content and text_content.strip():
                         context_texts.append(text_content)
 
         context = "\n".join(context_texts)
         return self._truncate_context(context)
+
+    def _matches_filter(self, item_type: str) -> bool:
+        """Return True if items of ``item_type`` belong in the context.
+
+        MinerU list/index blocks are body text (the v2 adapter already emits
+        them as ``text``), so the ``text`` filter covers their legacy form too.
+        """
+        filter_types = self.config.filter_content_types
+        return item_type in filter_types or (
+            item_type in LIST_BLOCK_TYPES and "text" in filter_types
+        )
 
     def _extract_text_from_item(self, item: Dict) -> str:
         """Extract text content from a content item
@@ -244,6 +263,9 @@ class ContextExtractor:
             Extracted text content
         """
         item_type = item.get("type", "")
+
+        if item_type in LIST_BLOCK_TYPES:
+            return extract_block_text(item)
 
         if item_type == "text":
             text = item.get("text", "")
@@ -461,6 +483,15 @@ class BaseModalProcessor:
             self.content_source = content_source
             self.content_format = content_format
         logger.info(f"Content source set with format: {content_format}")
+
+    async def _call_caption_model(self, *args, **kwargs):
+        """Call the caption model, marking its failures as ``ModalCaptionError``."""
+        try:
+            return await self.modal_caption_func(*args, **kwargs)
+        except Exception as exc:
+            raise ModalCaptionError(
+                f"{type(self).__name__} caption model call failed: {exc}"
+            ) from exc
 
     def _get_context_for_item(self, item_info: Dict[str, Any]) -> str:
         """Get context for current processing item
@@ -1033,7 +1064,7 @@ class ImageModalProcessor(BaseModalProcessor):
                 raise RuntimeError(f"Failed to encode image to base64: {image_path}")
 
             # Call vision model with encoded image
-            response = await self.modal_caption_func(
+            response = await self._call_caption_model(
                 vision_prompt,
                 image_data=image_base64,
                 system_prompt=self._prompt_templates["IMAGE_ANALYSIS_SYSTEM"],
@@ -1043,6 +1074,9 @@ class ImageModalProcessor(BaseModalProcessor):
             enhanced_caption, entity_info = self._parse_response(response, entity_name)
 
             return enhanced_caption, entity_info
+
+        except ModalCaptionError:
+            raise
 
         except Exception as e:
             logger.error(f"Error generating image description: {e}")
@@ -1265,7 +1299,7 @@ class TableModalProcessor(BaseModalProcessor):
                 )
 
             # Call LLM for table analysis
-            response = await self.modal_caption_func(
+            response = await self._call_caption_model(
                 table_prompt,
                 system_prompt=self._prompt_templates["TABLE_ANALYSIS_SYSTEM"],
             )
@@ -1277,7 +1311,7 @@ class TableModalProcessor(BaseModalProcessor):
 
             return enhanced_caption, entity_info
 
-        except TokenBudgetError:
+        except (TokenBudgetError, ModalCaptionError):
             raise
 
         except Exception as e:
@@ -1499,7 +1533,7 @@ class EquationModalProcessor(BaseModalProcessor):
                 )
 
             # Call LLM for equation analysis
-            response = await self.modal_caption_func(
+            response = await self._call_caption_model(
                 equation_prompt,
                 system_prompt=self._prompt_templates["EQUATION_ANALYSIS_SYSTEM"],
             )
@@ -1511,7 +1545,7 @@ class EquationModalProcessor(BaseModalProcessor):
 
             return enhanced_caption, entity_info
 
-        except TokenBudgetError:
+        except (TokenBudgetError, ModalCaptionError):
             raise
 
         except Exception as e:
@@ -1686,7 +1720,7 @@ class GenericModalProcessor(BaseModalProcessor):
                 )
 
             # Call LLM for generic analysis
-            response = await self.modal_caption_func(
+            response = await self._call_caption_model(
                 generic_prompt,
                 system_prompt=self._prompt_templates["GENERIC_ANALYSIS_SYSTEM"].format(
                     content_type=content_type
@@ -1699,6 +1733,9 @@ class GenericModalProcessor(BaseModalProcessor):
             )
 
             return enhanced_caption, entity_info
+
+        except ModalCaptionError:
+            raise
 
         except Exception as e:
             logger.error(f"Error generating {content_type} description: {e}")

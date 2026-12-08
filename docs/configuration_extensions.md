@@ -65,6 +65,16 @@ subdirectory. Imported output remains caller-owned: deleting the RAG index does
 not delete these original files. Keep imported media available for VLM queries;
 use `extra_safe_dirs` when they lie outside the configured parser output area.
 
+Legacy MinerU list and index blocks contribute their list items to document text
+and nearby image context. Docling titles and section headers supply the heading
+levels used for image section paths. Previously indexed documents need to be
+reprocessed to include this information.
+
+If the caption model fails for an image, table, equation or generic item, the
+batch retries that description once. A persistent failure marks the document
+failed before the batch writes any multimodal chunks. Submit the document again
+after the model recovers.
+
 ## Cross-page tables
 
 `merge_continued_tables=True` (`MERGE_CONTINUED_TABLES=true`) opts into merging
@@ -115,6 +125,10 @@ in message order. The IDs are local to the response. Its entries do not show
 which images the model relied on. The list is empty for text queries, text
 fallback, bypass, and retrieval-only queries. Paths are local to the SDK host.
 
+Query callbacks also cover vision queries, multimodal queries and cache hits.
+They receive the original query once per call. For streaming responses,
+completion marks the return of the iterator and the reported text length is zero.
+
 The Ollama example supports `--multimodal` and `OLLAMA_VISION_MODEL`, sending
 images through Ollama's OpenAI-compatible chat endpoint. Embeddings still use the
 native Ollama embedding API. See [container usage](docker_deployment.md) for the
@@ -142,6 +156,13 @@ optional CPU batch image.
 管理，删除索引不会删除这些原始文件。VLM 查询仍需保留媒体文件，并按需传入
 `extra_safe_dirs`。
 
+旧版 MinerU 列表和目录的条目会进入正文和邻近图片的上下文。Docling 标题和章节
+标题提供图片章节路径所需的层级。已有索引需重新处理对应文档才能纳入这些信息。
+
+图片、表格、公式和通用条目的描述模型调用失败时，批处理会重试该条目一次。
+如果仍然失败，文档会标记为失败，此批次的多模态 chunk 尚未写入。模型恢复后
+可重新提交文档。
+
 跨页表格合并默认关闭。启用后只合并相邻页、有明确续表标记且列数匹配的表格，
 保留起止页码及各页图片路径。同页表格、无标记表格和编号冲突的表格不会合并；
 切换开关会使原解析缓存失效。
@@ -162,6 +183,9 @@ optional CPU batch image.
 `vision_input_images` 按消息顺序列出本次发给视觉模型的检索图片。ID 仅在本次
 响应内有效，无法据此判断模型采用了哪张图。普通文本查询、文本回退、bypass
 和仅检索查询返回空列表。路径指向 SDK 所在主机上的文件。
+
+视觉查询、多模态查询和缓存命中均触发查询回调，每次调用记录一次原始问题。
+流式查询在返回迭代器时触发完成回调，报告的文本长度为零。
 
 Ollama 示例的 `--multimodal` 会使用 `OLLAMA_VISION_MODEL`，通过兼容 OpenAI 的
 聊天接口传图，向量仍走 Ollama 原生接口。容器运行方式见[容器文档](docker_deployment.md)。

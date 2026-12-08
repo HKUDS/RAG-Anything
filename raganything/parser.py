@@ -1714,6 +1714,10 @@ class MineruParser(Parser):
                 # Small delay to prevent busy waiting
                 time.sleep(0.1)
 
+            # Wait for readers to enqueue the last lines before draining the queues.
+            stdout_thread.join(timeout=5)
+            stderr_thread.join(timeout=5)
+
             # Process any remaining output after process completion
             try:
                 while True:
@@ -1740,10 +1744,6 @@ class MineruParser(Parser):
 
             # Wait for process to complete and get return code
             return_code = process.wait()
-
-            # Wait for threads to finish
-            stdout_thread.join(timeout=5)
-            stderr_thread.join(timeout=5)
 
             if return_code != 0 or error_lines:
                 cls.logger.info("[MinerU] Command executed failed")
@@ -2883,6 +2883,23 @@ class DoclingParser(Parser):
                 texts.append(text.strip())
         return texts
 
+    @staticmethod
+    def _docling_heading_level(block: Dict[str, Any]) -> Optional[int]:
+        """MinerU-style ``text_level`` for a Docling title or section header.
+
+        The document title is level 1. Docling numbers section headers from 1
+        below it, so a section header of level ``n`` becomes ``n + 1``.
+        """
+        label = block.get("label")
+        if label == "title":
+            return 1
+        if label != "section_header":
+            return None
+        level = block.get("level")
+        if type(level) is not int or level < 1:
+            level = 1
+        return level + 1
+
     def read_from_block(
         self,
         block,
@@ -2917,11 +2934,17 @@ class DoclingParser(Parser):
                     "page_idx": page_idx,
                 }
             else:
-                return {
+                item = {
                     "type": "text",
                     "text": block["orig"],
                     "page_idx": page_idx,
                 }
+                # Headings keep their level like MinerU's ``text_level``, so
+                # section paths and heading-aware context work for Docling.
+                text_level = self._docling_heading_level(block)
+                if text_level is not None:
+                    item["text_level"] = text_level
+                return item
         elif type == "pictures":
             base64_uri = (block.get("image") or {}).get("uri")
             if not base64_uri:
