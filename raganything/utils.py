@@ -15,6 +15,7 @@ from pathlib import Path
 from lightrag.utils import logger
 
 from raganything.image_signature import SIGNATURE_BYTES, looks_like_image
+from raganything.mineru_content import list_item_texts
 
 
 MODAL_CONTENT_TYPES = frozenset(
@@ -35,6 +36,11 @@ MODAL_PAYLOAD_KEYS = frozenset(
         "video_path",
     }
 )
+
+# MinerU's legacy ``*_content_list.json`` writes bulleted/numbered lists,
+# tables of contents and (pipeline backend) reference lists as
+# ``{"type": "list" | "index", "list_items": [...]}`` without a ``text`` field.
+LIST_BLOCK_TYPES = frozenset({"list", "index"})
 
 KNOWN_TEXT_TYPES = frozenset(
     {
@@ -77,6 +83,10 @@ def extract_block_text(item: Dict[str, Any]) -> str:
     content_val = item.get("content")
     if content_val is not None and str(content_val).strip():
         return str(content_val)
+    # Legacy MinerU list/index blocks carry their text only in list_items.
+    list_items = item.get("list_items")
+    if list_items:
+        return "\n".join(list_item_texts(list_items))
     return ""
 
 

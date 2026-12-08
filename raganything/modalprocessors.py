@@ -38,7 +38,9 @@ from raganything.document_context import (
     skip_kg_for,
 )
 from raganything.utils import (
+    LIST_BLOCK_TYPES,
     encode_image_to_base64,
+    extract_block_text,
     format_table_body,
     table_image_paths,
     get_equation_description,
@@ -187,10 +189,7 @@ class ContextExtractor:
             item_type = item.get("type", "")
 
             # Check if item is within context window and matches filter criteria
-            if (
-                start_page <= item_page < end_page
-                and item_type in self.config.filter_content_types
-            ):
+            if start_page <= item_page < end_page and self._matches_filter(item_type):
                 text_content = self._extract_text_from_item(item)
                 if text_content and text_content.strip():
                     if item_page != current_page and type(item.get("page_idx")) is int:
@@ -226,13 +225,24 @@ class ContextExtractor:
                 item = content_list[i]
                 item_type = item.get("type", "")
 
-                if item_type in self.config.filter_content_types:
+                if self._matches_filter(item_type):
                     text_content = self._extract_text_from_item(item)
                     if text_content and text_content.strip():
                         context_texts.append(text_content)
 
         context = "\n".join(context_texts)
         return self._truncate_context(context)
+
+    def _matches_filter(self, item_type: str) -> bool:
+        """Return True if items of ``item_type`` belong in the context.
+
+        MinerU list/index blocks are body text (the v2 adapter already emits
+        them as ``text``), so the ``text`` filter covers their legacy form too.
+        """
+        filter_types = self.config.filter_content_types
+        return item_type in filter_types or (
+            item_type in LIST_BLOCK_TYPES and "text" in filter_types
+        )
 
     def _extract_text_from_item(self, item: Dict) -> str:
         """Extract text content from a content item
@@ -244,6 +254,9 @@ class ContextExtractor:
             Extracted text content
         """
         item_type = item.get("type", "")
+
+        if item_type in LIST_BLOCK_TYPES:
+            return extract_block_text(item)
 
         if item_type == "text":
             text = item.get("text", "")
