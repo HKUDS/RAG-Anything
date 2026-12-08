@@ -13,6 +13,7 @@ from typing import Any
 from lightrag.utils import compute_mdhash_id
 
 from raganything.base import DocStatus
+from raganything.modalprocessors import ModalCaptionError
 from raganything.document_context import skip_kg_for
 from raganything.modal_ownership import (
     caption_node,
@@ -130,6 +131,9 @@ class MultimodalIngestMixin:
                     doc_id=doc_id,
                 )
 
+        except ModalCaptionError as error:
+            await self._mark_multimodal_failed(doc_id, file_path, error)
+            raise
         except Exception as e:
             self.logger.error(f"Error in multimodal processing: {e}")
             self.logger.warning("Falling back to individual multimodal processing")
@@ -143,20 +147,23 @@ class MultimodalIngestMixin:
                     multimodal_items, file_path, doc_id
                 )
             except Exception as fallback_error:
-                current = await self.lightrag.doc_status.get_by_id(doc_id)
-                updates = {
-                    "status": DocStatus.FAILED,
-                    "error_msg": str(fallback_error),
-                }
-                if current and "multimodal_processed" in current:
-                    updates["multimodal_processed"] = False
-                await self._upsert_doc_status(doc_id, file_path, **updates)
-                await self._set_multimodal_status_record(doc_id, False)
+                await self._mark_multimodal_failed(doc_id, file_path, fallback_error)
                 raise
             finally:
                 skip_kg_for.reset(token)
 
             await self._mark_multimodal_processing_complete(doc_id)
+
+    async def _mark_multimodal_failed(self, doc_id, file_path, error):
+        current = await self.lightrag.doc_status.get_by_id(doc_id)
+        updates = {
+            "status": DocStatus.FAILED,
+            "error_msg": str(error),
+        }
+        if current and "multimodal_processed" in current:
+            updates["multimodal_processed"] = False
+        await self._upsert_doc_status(doc_id, file_path, **updates)
+        await self._set_multimodal_status_record(doc_id, False)
 
     async def _process_multimodal_content_individual(
         self, multimodal_items: list[dict[str, Any]], file_path: str, doc_id: str

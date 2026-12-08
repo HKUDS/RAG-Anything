@@ -36,6 +36,7 @@ import os
 import uuid
 import asyncio
 from typing import List, Dict, Optional
+import numpy as np
 from dotenv import load_dotenv
 from openai import AsyncOpenAI
 
@@ -54,6 +55,7 @@ VLLM_MODEL_NAME = os.getenv("LLM_MODEL", "Qwen/Qwen2.5-72B-Instruct")
 VLLM_EMBED_MODEL = os.getenv("EMBEDDING_MODEL", "BAAI/bge-m3")
 VLLM_EMBED_BASE_URL = os.getenv("EMBEDDING_BINDING_HOST", "http://localhost:8001/v1")
 VLLM_EMBED_API_KEY = os.getenv("EMBEDDING_BINDING_API_KEY", "token-abc123")
+VLLM_EMBED_MAX_TOKENS = 8192  # bge-m3 context length
 
 
 async def vllm_llm_model_func(
@@ -77,20 +79,21 @@ async def vllm_llm_model_func(
     )
 
 
-async def vllm_embedding_async(texts: List[str]) -> List[List[float]]:
+async def vllm_embedding_async(texts: list[str]) -> np.ndarray:
     """Top-level embedding function for LightRAG (pickle-safe).
 
     Connects to vLLM's embedding endpoint (may run on a separate port).
     """
     from lightrag.llm.openai import openai_embed
 
-    embeddings = await openai_embed(
+    # The integration's EmbeddingFunc validates the local model dimensions.
+    return await openai_embed.func(
         texts=texts,
         model=VLLM_EMBED_MODEL,
         base_url=VLLM_EMBED_BASE_URL,
         api_key=VLLM_EMBED_API_KEY,
+        max_token_size=VLLM_EMBED_MAX_TOKENS,
     )
-    return embeddings.tolist()
 
 
 class VLLMRAGIntegration:
@@ -189,7 +192,7 @@ class VLLMRAGIntegration:
         """Create a completely serializable embedding function."""
         return EmbeddingFunc(
             embedding_dim=1024,  # bge-m3 default dimension
-            max_token_size=8192,  # bge-m3 context length
+            max_token_size=VLLM_EMBED_MAX_TOKENS,
             func=vllm_embedding_async,
         )
 

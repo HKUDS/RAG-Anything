@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from raganything.base import DocStatus
+from raganything.modalprocessors import ModalCaptionError
 from raganything.document_context import document_context
 from raganything.parse_options import (
     PARSER_CACHE_KWARGS as _PARSER_CACHE_KWARGS,  # noqa: F401
@@ -1330,12 +1331,19 @@ class ProcessorMixin(
                         "type": content_type,
                     }
 
-                    sections = await processor.generate_chunk_sections(
-                        modal_content=item,
-                        content_type=content_type,
-                        item_info=item_info,
-                        entity_name=None,
-                    )
+                    # Retry a transient caption failure before any chunks are written.
+                    for attempt in range(2):
+                        try:
+                            sections = await processor.generate_chunk_sections(
+                                modal_content=item,
+                                content_type=content_type,
+                                item_info=item_info,
+                                entity_name=None,
+                            )
+                            break
+                        except ModalCaptionError:
+                            if attempt:
+                                raise
 
                     async with progress_lock:
                         completed_count += 1
@@ -1385,7 +1393,7 @@ class ProcessorMixin(
                     self.logger.error(
                         f"Error generating description for {content_type} item {index}: {e}"
                     )
-                    return None
+                    raise
 
         tasks = [
             asyncio.create_task(
@@ -1395,13 +1403,19 @@ class ProcessorMixin(
         ]
 
         results = await asyncio.gather(*tasks, return_exceptions=True)
+        for result in results:
+            if isinstance(result, asyncio.CancelledError):
+                raise result
+        failures = [result for result in results if isinstance(result, Exception)]
+        if failures:
+            raise ModalCaptionError(
+                f"Failed to generate descriptions for {len(failures)}/"
+                f"{total_items} multimodal items"
+            ) from failures[0]
 
         multimodal_data_list = []
         running_offset = 0
         for result in results:
-            if isinstance(result, Exception):
-                self.logger.error(f"Task failed: {result}")
-                continue
             if not result:
                 continue
             for data in result:

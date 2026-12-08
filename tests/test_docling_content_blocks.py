@@ -144,11 +144,13 @@ def test_html_pictures_without_image_data_are_skipped(tmp_path, monkeypatch):
 
     items = _parse_html(tmp_path, monkeypatch, document)
 
-    assert items == [
+    titles = [
+        {"type": "text", "text": text, "page_idx": 0, "text_level": 1}
+        for text in ("Q", "Quarterly report")
+    ]
+    assert items == titles + [
         {"type": "text", "text": text, "page_idx": 0}
         for text in (
-            "Q",
-            "Quarterly report",
             "Revenue grew in Q3.",
             "Closing paragraph.",
             "Revenue chart for Q3",

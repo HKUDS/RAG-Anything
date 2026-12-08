@@ -35,6 +35,7 @@ def _load_batch_method():
     )
     namespace = {
         "asyncio": asyncio,
+        "ModalCaptionError": type("ModalCaptionError", (RuntimeError,), {}),
         "get_processor_for_type": lambda processors, kind: processors.get(kind),
     }
     exec(compile(ast.fix_missing_locations(module), str(source), "exec"), namespace)
@@ -109,7 +110,13 @@ async def _check_concurrency(limit, calls=1, fail_first=False):
         assert active == peak == expected
         assert entered.empty()
         release.set()
-        await asyncio.wait_for(asyncio.gather(*tasks), timeout=2)
+        if fail_first:
+            # Every item still gets its slot, but a failed item must fail the
+            # batch instead of being dropped from an otherwise "complete" doc.
+            with pytest.raises(RuntimeError, match="1/7 multimodal items"):
+                await asyncio.wait_for(asyncio.gather(*tasks), timeout=2)
+        else:
+            await asyncio.wait_for(asyncio.gather(*tasks), timeout=2)
     finally:
         release.set()
         for task in tasks:
@@ -119,15 +126,18 @@ async def _check_concurrency(limit, calls=1, fail_first=False):
     assert peak == expected
     assert len(seen) == len(items) * calls
     assert active == 0
+    if fail_first:
+        processor.logger.error.assert_called()
+        processor._convert_to_lightrag_chunks_type_aware.assert_not_called()
+        processor._update_doc_status_with_chunks_type_aware.assert_not_called()
+        return
     assert processor._convert_to_lightrag_chunks_type_aware.call_count == calls
     for call in processor._convert_to_lightrag_chunks_type_aware.call_args_list:
         descriptions = call.args[0]
         assert [data["description"] for data in descriptions] == [
-            str(i) for i in range(7) if not (fail_first and i == 0)
+            str(i) for i in range(7)
         ]
     assert processor._update_doc_status_with_chunks_type_aware.await_count == calls
-    if fail_first:
-        processor.logger.error.assert_called()
 
 
 @pytest.mark.parametrize("limit", [None, 1, 3])
