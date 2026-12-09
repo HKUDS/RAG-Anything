@@ -305,6 +305,26 @@ class TestOmmlToLatex:
         )
         assert omml_to_latex(elem) == r"\underline{x}"
 
+    @pytest.mark.parametrize("bar_pr", ["", "<m:barPr/>"])
+    def test_bar_without_position_is_an_underline_as_in_word(self, bar_pr):
+        # Without m:pos, Office's bar is at the bottom
+        # ([MS-OE376], note on ECMA-376 Part 4 7.1.2.84 pos).
+        elem = _wrap_in_omath(
+            f"<m:bar>{bar_pr}<m:e><m:r><m:t>x</m:t></m:r></m:e></m:bar>"
+        )
+        assert omml_to_latex(elem) == r"\underline{x}"
+
+    @pytest.mark.parametrize(
+        "group_pr",
+        ["", "<m:groupChrPr/>", '<m:groupChrPr><m:pos m:val="bot"/></m:groupChrPr>'],
+    )
+    def test_group_character_without_chr_is_a_bottom_brace(self, group_pr):
+        # ECMA-376 groupChrPr: when omitted, U+23DF is the character, at the bottom.
+        elem = _wrap_in_omath(
+            f"<m:groupChr>{group_pr}<m:e><m:r><m:t>a+b</m:t></m:r></m:e></m:groupChr>"
+        )
+        assert omml_to_latex(elem) == r"\underbrace{a+b}"
+
     def test_unicode_symbol_substitution(self):
         # ≤ should map to \leq.
         elem = _wrap_in_omath("<m:r><m:t>a\u2264b</m:t></m:r>")

@@ -691,8 +691,10 @@ def _h_eq_array(element: ET.Element) -> str:
 
 def _h_bar(element: ET.Element) -> str:
     # m:bar — accent bar; pos="top" → overline, pos="bot" → underline.
+    # Without m:pos, Office draws the bar at the bottom ([MS-OE376], note on
+    # ECMA-376 Part 4 7.1.2.84 pos; the standard itself says top).
     pr = _first_child(element, "barPr")
-    pos = "top"
+    pos = "bot"
     if pr is not None:
         pos_elem = _first_child(pr, "pos")
         if pos_elem is not None:
@@ -728,13 +730,15 @@ def _h_group_chr(element: ET.Element) -> str:
     # m:groupChr — group expression with a character on top or bottom (e.g.
     # an over-brace). We emit the most common forms and fall through.
     pr = _first_child(element, "groupChrPr")
-    chr_val = ""
+    # ECMA-376 groupChrPr: when m:chr is omitted the character is U+23DF
+    # (BOTTOM CURLY BRACKET), placed at the bottom.
+    chr_val = "\u23df"
     pos = "top"
     if pr is not None:
         chr_elem = _first_child(pr, "chr")
         pos_elem = _first_child(pr, "pos")
         if chr_elem is not None:
-            chr_val = chr_elem.get(_M + "val", "")
+            chr_val = chr_elem.get(_M + "val", chr_val)
         if pos_elem is not None:
             pos = pos_elem.get(_M + "val", pos)
     base = _first_child(element, "e")
