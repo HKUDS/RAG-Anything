@@ -230,6 +230,36 @@ class TestOmmlToLatex:
         )
         assert omml_to_latex(elem) == "[x]"
 
+    @pytest.mark.parametrize(
+        "beg,end,expected",
+        [
+            ("\u27e8", "\u27e9", r"\langle x\rangle"),
+            ("\u230a", "\u230b", r"\lfloor x\rfloor"),
+            ("\u2308", "\u2309", r"\lceil x\rceil"),
+        ],
+    )
+    def test_command_delimiters_are_separated_from_variables(self, beg, end, expected):
+        # \langle, \lfloor and \lceil are control words: a letter right after
+        # one extends its name, so "\langlex" is an undefined command.
+        elem = _wrap_in_omath(
+            "<m:d>"
+            f'<m:dPr><m:begChr m:val="{beg}"/><m:endChr m:val="{end}"/></m:dPr>'
+            "<m:e><m:r><m:t>x</m:t></m:r></m:e>"
+            "</m:d>"
+        )
+        assert omml_to_latex(elem).rstrip() == expected
+
+    def test_closing_command_delimiter_is_separated_from_the_next_run(self):
+        elem = _wrap_in_omath(
+            "<m:d>"
+            '<m:dPr><m:begChr m:val="\u27e8"/><m:endChr m:val="\u27e9"/></m:dPr>'
+            "<m:e><m:r><m:t>a</m:t></m:r></m:e>"
+            "<m:e><m:r><m:t>b</m:t></m:r></m:e>"
+            "</m:d>"
+            "<m:r><m:t>c</m:t></m:r>"
+        )
+        assert omml_to_latex(elem) == r"\langle a,b\rangle c"
+
     @pytest.mark.parametrize("revision", ["del", "moveFrom"])
     def test_tracked_deletion_inside_an_equation_is_left_out(self, revision):
         # x + y edited to x + z with track changes on

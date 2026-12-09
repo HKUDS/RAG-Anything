@@ -644,7 +644,21 @@ def _h_delimiter(element: ET.Element) -> str:
         if sep_elem is not None:
             sep = sep_elem.get(_M + "val", sep)
     inner = sep.join(_convert_children(e) for e in _children_by_tag(element, "e"))
-    return _delim_to_latex(beg) + inner + _delim_to_latex(end)
+    opening = _delim_to_latex(beg)
+    closing = _delim_to_latex(end)
+    # \langle, \lfloor, \lceil and their closing forms are control words, which
+    # consume the ASCII letters after them: ⟨x⟩ would read "\langlex". Separate
+    # them as _escape_text does for symbols; whatever follows the closing one
+    # is in another node, so it is always separated.
+    if (
+        opening[:1] == "\\"
+        and opening[-1:].isalpha()
+        and re.match(r"[A-Za-z]", inner[:1])
+    ):
+        opening += " "
+    if closing[:1] == "\\" and closing[-1:].isalpha():
+        closing += " "
+    return opening + inner + closing
 
 
 def _delim_to_latex(ch: str) -> str:
