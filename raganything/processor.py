@@ -17,6 +17,7 @@ from raganything.document_context import document_context
 from raganything.parse_options import (
     PARSER_CACHE_KWARGS as _PARSER_CACHE_KWARGS,  # noqa: F401
 )
+from raganything.parse_options import apply_mineru_config_defaults
 from raganything.parser import (
     HTML_FILE_EXTENSIONS,
     MineruExecutionError,
@@ -85,14 +86,7 @@ class ProcessorMixin(
         if display_stats is None:
             display_stats = self.config.display_content_stats
 
-        # Populate parser/backend options from config if not explicitly overridden
-        if self.config.parser == "mineru":
-            if "backend" not in kwargs and getattr(self.config, "mineru_backend", None):
-                kwargs["backend"] = self.config.mineru_backend
-            if "vlm_url" not in kwargs and getattr(self.config, "mineru_vlm_url", None):
-                kwargs["vlm_url"] = self.config.mineru_vlm_url
-            if "source" not in kwargs and getattr(self.config, "mineru_source", None):
-                kwargs["source"] = self.config.mineru_source
+        apply_mineru_config_defaults(self.config, kwargs)
 
         self.logger.info(f"Starting document parsing: {file_path}")
 
