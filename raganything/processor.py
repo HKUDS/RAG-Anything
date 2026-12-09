@@ -110,36 +110,33 @@ class ProcessorMixin(
                 parser=self.config.parser,
             )
 
-        # Generate cache key based on file and configuration
-        cache_key = self._generate_cache_key(file_path, parse_method, **kwargs)
-
-        # Check cache first
-        cached_result = await self._get_cached_result(
-            cache_key, file_path, parse_method, **kwargs
-        )
-        if cached_result is not None:
-            content_list, doc_id = cached_result
-            self._record_parsed_output_location(doc_id, file_path, output_dir)
-            self.logger.info(f"Using cached parsing result for: {file_path}")
-            if display_stats:
-                self.logger.info(
-                    f"* Total blocks in cached content_list: {len(content_list)}"
-                )
-            if callback_manager is not None:
-                duration = time.time() - parse_start_time
-                callback_manager.dispatch(
-                    "on_parse_complete",
-                    file_path=callback_file,
-                    content_blocks=len(content_list),
-                    doc_id=doc_id,
-                    duration_seconds=duration,
-                )
-            return content_list, doc_id
-
         # Choose appropriate parsing method based on file extension
         ext = file_path.suffix.lower()
 
         try:
+            cache_key = self._generate_cache_key(file_path, parse_method, **kwargs)
+            cached_result = await self._get_cached_result(
+                cache_key, file_path, parse_method, **kwargs
+            )
+            if cached_result is not None:
+                content_list, doc_id = cached_result
+                self._record_parsed_output_location(doc_id, file_path, output_dir)
+                self.logger.info(f"Using cached parsing result for: {file_path}")
+                if display_stats:
+                    self.logger.info(
+                        f"* Total blocks in cached content_list: {len(content_list)}"
+                    )
+                if callback_manager is not None:
+                    duration = time.time() - parse_start_time
+                    callback_manager.dispatch(
+                        "on_parse_complete",
+                        file_path=callback_file,
+                        content_blocks=len(content_list),
+                        doc_id=doc_id,
+                        duration_seconds=duration,
+                    )
+                return content_list, doc_id
+
             doc_parser = getattr(self, "doc_parser", None)
             if doc_parser is None:
                 doc_parser = get_parser(self.config.parser)
