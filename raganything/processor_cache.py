@@ -37,6 +37,26 @@ class ProcessorCacheMixin:
         """Return parser options that change the persisted parse result."""
         return relevant_parser_kwargs(kwargs)
 
+    def _parse_config(
+        self, file_path: Path, parse_method: str | None, kwargs: dict[str, Any]
+    ) -> dict[str, Any]:
+        config = {
+            "parser": self.config.parser,
+            "parse_method": parse_method or self.config.parse_method,
+        }
+        if getattr(self.config, "merge_continued_tables", False):
+            config["merge_continued_tables"] = True
+        config.update(self._relevant_parser_kwargs(kwargs))
+
+        parser_name = (self.config.parser or "").strip().lower()
+        if (
+            parser_name == "paddleocr"
+            and file_path.suffix.lower() in Parser.IMAGE_FORMATS
+        ):
+            # Older image cache keys were shared by all page indices, even zero.
+            config["page_idx"] = int(kwargs.get("page_idx", 0))
+        return config
+
     @staticmethod
     def _file_content_fingerprint(file_path: Path) -> str:
         """Return a streaming SHA-256 fingerprint for parse-cache identity."""
@@ -75,19 +95,12 @@ class ProcessorCacheMixin:
         Returns:
             str: Cache key for the file and configuration
         """
-        mtime = file_path.stat().st_mtime
-
         config_dict = {
             "file_path": str(file_path.absolute()),
-            "mtime": mtime,
+            "mtime": file_path.stat().st_mtime,
             "file_sha256": self._file_content_fingerprint(file_path),
-            "parser": self.config.parser,
-            "parse_method": parse_method or self.config.parse_method,
+            **self._parse_config(file_path, parse_method, kwargs),
         }
-        if getattr(self.config, "merge_continued_tables", False):
-            config_dict["merge_continued_tables"] = True
-
-        config_dict.update(self._relevant_parser_kwargs(kwargs))
 
         config_str = json.dumps(config_dict, sort_keys=True)
         return hashlib.md5(config_str.encode()).hexdigest()
@@ -151,14 +164,7 @@ class ProcessorCacheMixin:
                 return None
 
             cached_config = cached_data.get("parse_config", {})
-            current_config = {
-                "parser": self.config.parser,
-                "parse_method": parse_method or self.config.parse_method,
-            }
-            if getattr(self.config, "merge_continued_tables", False):
-                current_config["merge_continued_tables"] = True
-
-            current_config.update(self._relevant_parser_kwargs(kwargs))
+            current_config = self._parse_config(file_path, parse_method, kwargs)
 
             if cached_config != current_config:
                 self.logger.debug(f"Cache invalid - config changed: {cache_key}")
@@ -349,14 +355,7 @@ class ProcessorCacheMixin:
         try:
             file_mtime = file_path.stat().st_mtime
 
-            parse_config = {
-                "parser": self.config.parser,
-                "parse_method": parse_method or self.config.parse_method,
-            }
-            if getattr(self.config, "merge_continued_tables", False):
-                parse_config["merge_continued_tables"] = True
-
-            parse_config.update(self._relevant_parser_kwargs(kwargs))
+            parse_config = self._parse_config(file_path, parse_method, kwargs)
 
             output_base, parsed_dirs = self._compute_parsed_output_dirs(
                 file_path, output_dir
