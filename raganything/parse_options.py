@@ -1,4 +1,4 @@
-"""Parser options that change a persisted parse result.
+"""Parser options shared by single-document and batch parsing.
 
 Shared by the parse cache (``processor``) and the incremental batch manifest
 (``batch_parser``) so both agree on what counts as "the same configuration".
@@ -7,7 +7,10 @@ Kept free of heavy imports because ``batch_parser`` is used standalone.
 
 import hashlib
 from os import PathLike, fsdecode
-from typing import Any, Dict
+from typing import TYPE_CHECKING, Any, Dict
+
+if TYPE_CHECKING:
+    from .config import RAGAnythingConfig
 
 PARSER_CACHE_KWARGS = frozenset(
     {
@@ -28,6 +31,19 @@ PARSER_CACHE_KWARGS = frozenset(
         "cls",
     }
 )
+
+
+def apply_mineru_config_defaults(
+    config: "RAGAnythingConfig", kwargs: Dict[str, Any]
+) -> None:
+    """Fill missing MinerU options from config, preserving explicit overrides."""
+    if (config.parser or "mineru").strip().lower() != "mineru":
+        return
+
+    for option in ("backend", "vlm_url", "source"):
+        default = getattr(config, f"mineru_{option}", None)
+        if default:
+            kwargs.setdefault(option, default)
 
 
 def relevant_parser_kwargs(kwargs: Dict[str, Any]) -> Dict[str, Any]:

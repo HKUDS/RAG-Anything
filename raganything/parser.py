@@ -1583,6 +1583,11 @@ class MineruParser(Parser):
         if vlm_url:
             cmd.extend(["-u", vlm_url])
 
+        # The remote server URL can include credentials.
+        def redact_vlm_url(message: str) -> str:
+            return message.replace(vlm_url, "<redacted>") if vlm_url else message
+
+        logged_command = redact_vlm_url(" ".join(cmd))
         output_lines = []
         error_lines = []
         # Every stderr line (bounded), for the error message: error_lines only
@@ -1616,7 +1621,7 @@ class MineruParser(Parser):
             from queue import Queue, Empty
 
             # Log the command being executed
-            cls.logger.info(f"Executing mineru command: {' '.join(cmd)}")
+            cls.logger.info("Executing mineru command: %s", logged_command)
 
             env = None
             if custom_env:
@@ -1642,10 +1647,10 @@ class MineruParser(Parser):
                 try:
                     for line in iter(pipe.readline, ""):
                         if line.strip():  # Only add non-empty lines
-                            queue.put((prefix, line.strip()))
+                            queue.put((prefix, redact_vlm_url(line.strip())))
                     pipe.close()
                 except Exception as e:
-                    queue.put((prefix, f"Error reading {prefix}: {e}"))
+                    queue.put((prefix, redact_vlm_url(f"Error reading {prefix}: {e}")))
 
             # Start subprocess
             process = subprocess.Popen(cmd, **subprocess_kwargs)
@@ -1762,8 +1767,10 @@ class MineruParser(Parser):
         except MineruExecutionError:
             raise
         except subprocess.CalledProcessError as e:
+            if vlm_url:
+                e.cmd = [redact_vlm_url(arg) for arg in cmd]
             cls.logger.error(f"Error running mineru subprocess command: {e}")
-            cls.logger.error(f"Command: {' '.join(cmd)}")
+            cls.logger.error("Command: %s", logged_command)
             cls.logger.error(f"Return code: {e.returncode}")
             raise
         except FileNotFoundError:
@@ -1774,7 +1781,9 @@ class MineruParser(Parser):
                 f"{_MINERU_INSTALL_COMMAND} or uv {_MINERU_INSTALL_COMMAND}"
             )
         except Exception as e:
-            error_message = f"Unexpected error running mineru command: {e}"
+            error_message = redact_vlm_url(
+                f"Unexpected error running mineru command: {e}"
+            )
             cls.logger.error(error_message)
             raise RuntimeError(error_message) from e
 
