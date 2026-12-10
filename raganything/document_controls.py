@@ -1,0 +1,560 @@
+"""Per-document ingestion controls: optional graph extraction and cancellation.
+
+LightRAG 1.4.x has a single pipeline per workspace. Its only cancellation
+switch (``pipeline_status["cancellation_requested"]``) stops every document in
+that pipeline, and knowledge-graph extraction cannot be turned off for a single
+document. Both controls are therefore implemented here, keyed by document, on
+top of the one hook all of LightRAG's text ingestion goes through:
+``LightRAG._process_extract_entities``.
+
+* A *vector-only* document has its chunks embedded and stored as usual, but its
+  chunks are filtered out before entity/relation extraction, so nothing is
+  written to the graph for it.
+* A *cancelled* document makes the hook raise ``PipelineCancelledException``.
+  LightRAG already handles that exception per document: the document is marked
+  failed with a "cancelled" message and the pipeline carries on with the rest.
+
+State lives on the LightRAG instance, so every ``RAGAnything`` object that
+shares it (and every concurrent ingestion) sees the same controls.
+
+Every ingestion (or queue slot of a batch) is one :class:`Ingestion`. Cancelling
+sets a flag on that ingestion only, so one document, one file path or one
+resubmission can be stopped without touching the others, even when they share a
+basename or a ``doc_id``. A cancelled ingestion only removes what it wrote
+itself: a document that was already indexed before it started is left as found.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
+from typing import Any, Awaitable, TypeVar
+
+from lightrag.exceptions import PipelineCancelledException
+
+from raganything.base import DocStatus
+
+T = TypeVar("T")
+
+_ATTR = "_raganything_document_controls"
+CANCELLED_MESSAGE = "Cancelled by user"
+
+# The ingestion the current task is running; only RAG-Anything's own stages read
+# it. LightRAG's pipeline tasks may inherit it, so the extraction hook never does.
+_current: ContextVar["Ingestion | None"] = ContextVar(
+    "raganything_ingestion", default=None
+)
+
+
+class DocumentCancelledError(Exception):
+    """Raised by an ingestion that was cancelled through ``cancel_document``."""
+
+
+class DocumentControls:
+    """The ingestions of one LightRAG instance that can be cancelled."""
+
+    def __init__(self) -> None:
+        # Every ingestion that is running or queued.
+        self.groups: list[Ingestion] = []
+        # Cancelled documents whose data could not be deleted yet (LightRAG busy).
+        self.kept: set[str] = set()
+        self.hooked = False
+        # Futures of ingestions that are racing a stage against a cancel.
+        self.waiters: set[asyncio.Future] = set()
+        # Background retries of deletions LightRAG refused while it was busy.
+        self.cleanups: set[asyncio.Task] = set()
+
+    def live(self, *keys: str | None) -> list["Ingestion"]:
+        """The ingestions that carry one of ``keys``."""
+        wanted = set(_keys(*keys))
+        return [g for g in self.groups if wanted.intersection(g.keys)]
+
+    def wake(self) -> None:
+        """Tell every ingestion racing a stage that a cancel was requested."""
+        for waiter in list(self.waiters):
+            loop = waiter.get_loop()
+            loop.call_soon_threadsafe(lambda w=waiter: w.done() or w.set_result(None))
+
+
+def _keys(*keys: str | None) -> list[str]:
+    return [key for key in keys if key]
+
+
+def path_key(file_path: str | os.PathLike | None) -> str | None:
+    """The key that tells two files with the same basename apart."""
+    return (
+        os.path.normcase(os.path.abspath(os.fspath(file_path))) if file_path else None
+    )
+
+
+def peek_controls(lightrag: Any) -> DocumentControls | None:
+    """The controls of ``lightrag`` if any ingestion has registered them."""
+    controls = getattr(lightrag, _ATTR, None)
+    return controls if isinstance(controls, DocumentControls) else None
+
+
+def get_controls(lightrag: Any) -> DocumentControls:
+    """The controls of ``lightrag``, creating them and the hook on first use."""
+    controls = peek_controls(lightrag)
+    if controls is None:
+        controls = DocumentControls()
+        controls.hooked = _install_extraction_hook(lightrag, controls)
+        setattr(lightrag, _ATTR, controls)
+    return controls
+
+
+def is_vector_only(lightrag: Any, doc_id: str | None) -> bool:
+    controls = peek_controls(lightrag)
+    return bool(
+        controls and doc_id and any(g.vector_only for g in controls.live(doc_id))
+    )
+
+
+def _keys_cancelled(controls: DocumentControls, keys: Any) -> bool:
+    """Whether every ingestion carrying one of ``keys`` was cancelled.
+
+    A document that a live ingestion still wants is not cancelled just because
+    a second, resubmitted ingestion of it was.
+    """
+    wanted = set(_keys(*keys))
+    if wanted.intersection(controls.kept):
+        return True
+    groups = controls.live(*wanted)
+    return bool(groups) and all(g.requested for g in groups)
+
+
+def is_cancelled(lightrag: Any, *keys: str | None) -> bool:
+    """Whether the running ingestion was cancelled (``keys`` serve other callers)."""
+    controls = peek_controls(lightrag)
+    if controls is None:
+        return False
+    current = _current.get()
+    if current is not None and current in controls.groups:
+        return current.requested
+    return _keys_cancelled(controls, keys)
+
+
+def raise_if_cancelled(lightrag: Any, *keys: str | None) -> None:
+    """Checkpoint: abort this ingestion if it was cancelled."""
+    if is_cancelled(lightrag, *keys):
+        raise DocumentCancelledError(CANCELLED_MESSAGE)
+
+
+async def cancellable(
+    lightrag: Any, keys: Any, awaitable: Awaitable[T], scoped: bool = True
+) -> T:
+    """Await ``awaitable``, abandoning it the moment its ingestion is cancelled.
+
+    Used around the stages that wait on an LLM, so a cancel does not have to wait
+    for a call that is already in flight: the stage is cancelled and
+    ``DocumentCancelledError`` is raised. Nothing else is touched, so other
+    documents keep running. ``scoped=False`` looks only at ``keys`` (for code
+    that serves several documents, like LightRAG's extraction hook).
+    """
+    controls = peek_controls(lightrag)
+    if controls is None:
+        return await awaitable
+    keys = _keys(*keys)
+
+    def stopped() -> bool:
+        return (
+            is_cancelled(lightrag, *keys) if scoped else _keys_cancelled(controls, keys)
+        )
+
+    if stopped():
+        raise DocumentCancelledError(CANCELLED_MESSAGE)
+    work = asyncio.ensure_future(awaitable)
+    loop = asyncio.get_running_loop()
+    try:
+        while not work.done():
+            waiter = loop.create_future()
+            controls.waiters.add(waiter)
+            try:
+                await asyncio.wait({work, waiter}, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                controls.waiters.discard(waiter)
+                waiter.cancel()
+            if not work.done() and stopped():
+                work.cancel()
+                await asyncio.gather(work, return_exceptions=True)
+                raise DocumentCancelledError(CANCELLED_MESSAGE)
+        return work.result()
+    except asyncio.CancelledError:
+        work.cancel()  # the caller itself was cancelled
+        raise
+
+
+def cancel_ingestions(lightrag: Any, doc: str) -> bool:
+    """Cancel the ingestion(s) of ``doc``; see ``RAGAnything.cancel_document``."""
+    controls = peek_controls(lightrag) if lightrag is not None else None
+    if controls is None:
+        return False
+    matches = controls.live(doc, path_key(doc) if os.sep in doc or "/" in doc else None)
+    if not matches:
+        return False
+    paths = {g.path for g in matches if g.path}
+    if len(paths) > 1:
+        raise ValueError(
+            f"{doc!r} matches ingestions of {len(paths)} different files; "
+            "pass the doc_id or the full path of the one to cancel"
+        )
+    for group in matches:
+        group.requested = True
+    controls.wake()
+    return True
+
+
+def stop_cleanups(lightrag: Any) -> None:
+    """Cancel the pending background deletions (on shutdown)."""
+    controls = peek_controls(lightrag)
+    for task in list(controls.cleanups if controls else ()):
+        task.cancel()
+
+
+def clear_cancelled(lightrag: Any, doc_id: str) -> None:
+    """Forget the marker kept for a cancelled document that is being deleted."""
+    controls = peek_controls(lightrag)
+    if controls is not None and not controls.live(doc_id):
+        controls.kept.discard(doc_id)
+
+
+def _install_extraction_hook(lightrag: Any, controls: DocumentControls) -> bool:
+    original = getattr(lightrag, "_process_extract_entities", None)
+    if original is None:  # not a LightRAG this hook knows how to guard
+        return False
+
+    async def guarded(chunks: dict[str, Any], *args: Any, **kwargs: Any) -> list:
+        selected = {}
+        owners: set[str] = set()
+        for chunk_id, chunk in chunks.items():
+            doc_id = chunk.get("full_doc_id")
+            owners.update(_keys(doc_id))
+            if doc_id and _keys_cancelled(controls, [doc_id]):
+                raise PipelineCancelledException(CANCELLED_MESSAGE)
+            if not is_vector_only(lightrag, doc_id):
+                selected[chunk_id] = chunk
+        if not selected:
+            return []
+        try:
+            # A cancel interrupts the extraction LLM calls instead of waiting for them.
+            results = await cancellable(
+                lightrag, owners, original(selected, *args, **kwargs), scoped=False
+            )
+        except DocumentCancelledError as exc:
+            raise PipelineCancelledException(CANCELLED_MESSAGE) from exc
+        return results
+
+    lightrag._process_extract_entities = guarded
+    return True
+
+
+class Ingestion:
+    """One ingestion (or one queue slot of a batch): its keys and how it ended.
+
+    ``requested`` is set by ``cancel_document``. ``preexisting`` is the record of
+    a document that was already there when the ingestion started; such a
+    document is not the ingestion's to delete.
+    """
+
+    def __init__(
+        self, owner: Any, vector_only: bool = False, queued: bool = False
+    ) -> None:
+        self.owner = owner
+        self.vector_only = vector_only
+        self.queued = queued  # a slot waiting for its turn, not running yet
+        self.keys: list[str] = []
+        self.path: str | None = None
+        self.doc_id: str | None = None
+        self.requested = False
+        self.cancelled = self.cleaned = False
+        self.preexisting: dict[str, Any] | None = None
+        self._registered = False
+        self._token = None
+
+    def add(self, key: str | None) -> None:
+        """Register ``key`` (a doc id or file reference) once."""
+        lightrag = getattr(self.owner, "lightrag", None)
+        if not key or key in self.keys or lightrag is None:
+            return
+        controls = get_controls(lightrag)
+        if self.vector_only and not controls.hooked:
+            raise RuntimeError(
+                "extract_knowledge_graph=False needs LightRAG's "
+                "_process_extract_entities, which this LightRAG does not have; "
+                "the document would silently get a knowledge graph."
+            )
+        if not self._registered:
+            self._registered = True
+            controls.groups.append(self)
+            if not self.queued:
+                self._token = _current.set(self)
+        self.keys.append(key)
+
+    def add_path(self, file_path: str | os.PathLike | None) -> None:
+        """Register the file itself, which tells same-named files apart."""
+        key = path_key(file_path)
+        if not key or self.path:
+            return
+        self.path = key
+        self.add(key)
+        controls = peek_controls(getattr(self.owner, "lightrag", None))
+        if (
+            controls is not None
+            and not self.queued
+            and any(g.queued and g.requested and g.path == key for g in controls.groups)
+        ):
+            self.requested = True  # cancelled while it waited for its turn
+
+    async def claim(self, doc_id: str | None) -> None:
+        """Note what ``doc_id`` already holds, before this ingestion writes to it.
+
+        Call it once the id is known and before the first write. A document that
+        is already there is not this ingestion's to delete; the debris of an
+        earlier cancelled run is removed first, so this run starts clean.
+        """
+        if not doc_id or doc_id == self.doc_id:
+            return
+        self.doc_id = doc_id
+        record = await self.owner.lightrag.doc_status.get_by_id(doc_id)
+        if not record:
+            return
+        if (
+            record.get("status") == DocStatus.FAILED
+            and record.get("error_msg") == CANCELLED_MESSAGE
+        ):
+            await self.owner._settle_cancelled_document(doc_id, self.keys)
+        else:
+            self.preexisting = dict(record)
+
+    async def failed(
+        self, exc: Exception, doc_id: str | None, file_name: str
+    ) -> Exception:
+        """Record a failed ingestion; a cancelled one is also cleaned up.
+
+        Returns ``exc``, or a ``DocumentCancelledError`` if the document was
+        cancelled (whatever error the cancel surfaced as).
+        """
+        owner = self.owner
+        cancelled = self.requested or isinstance(exc, DocumentCancelledError)
+        error = (
+            exc
+            if not cancelled or isinstance(exc, DocumentCancelledError)
+            else DocumentCancelledError(CANCELLED_MESSAGE)
+        )
+        self.cancelled = cancelled
+        self.doc_id = doc_id or self.doc_id
+        if cancelled and self.preexisting is not None:
+            # Indexed before this ingestion started: leave it exactly as found.
+            await self._restore_record(doc_id)
+            self.cleaned = True
+            return error
+        if doc_id is not None:
+            try:
+                await owner._upsert_doc_status(
+                    doc_id, file_name, status=DocStatus.FAILED, error_msg=str(error)
+                )
+            except Exception as status_exc:
+                owner.logger.warning(
+                    f"Failed to persist failed state for {doc_id}: {status_exc}"
+                )
+        if cancelled:
+            self.cleaned = await owner._discard_cancelled_document(doc_id)
+        return error
+
+    async def _restore_record(self, doc_id: str | None) -> None:
+        """Put back the status record this ingestion may have touched."""
+        controls = peek_controls(self.owner.lightrag)
+        if not doc_id or self.preexisting is None or controls is None:
+            return
+        if any(g is not self for g in controls.live(doc_id)):
+            return  # another ingestion is working on it; the record is theirs
+        try:
+            status = self.owner.lightrag.doc_status
+            if await status.get_by_id(doc_id) != self.preexisting:
+                await status.upsert({doc_id: self.preexisting})
+                await status.index_done_callback()
+        except Exception as exc:
+            self.owner.logger.warning(
+                f"Could not restore the record of {doc_id} after a cancel: {exc}"
+            )
+
+    def close(self) -> None:
+        """Release this ingestion; keep the marker of an undeleted cancelled document."""
+        controls = peek_controls(getattr(self.owner, "lightrag", None))
+        if controls is not None:
+            if self in controls.groups:
+                controls.groups.remove(self)
+            if self.cancelled and not self.cleaned and self.doc_id:
+                controls.kept.add(self.doc_id)
+        if self._token is not None:
+            try:
+                _current.reset(self._token)
+            except ValueError:  # closed from another context
+                pass
+            self._token = None
+
+
+class DocumentControlMixin:
+    """Public per-document controls of :class:`~raganything.RAGAnything`."""
+
+    def cancel_document(self, doc: str) -> bool:
+        """Cancel queued or running ingestion of one document, and only that one.
+
+        Args:
+            doc: The ``doc_id``, the full path of the file, or the file reference
+                (the name the document was submitted with). Prefer the
+                ``doc_id`` or the full path. If a name is shared by ingestions
+                of different files (the same basename in different folders),
+                nothing is cancelled and ``ValueError`` asks for the full path
+                or the ``doc_id``; submitting the same file twice is one file.
+
+        Returns:
+            ``True`` if an ingestion of ``doc`` was running or queued and has
+            been asked to stop. The stages that wait on an LLM (entity
+            extraction, multimodal captions and extraction) and the parser
+            return at once and their results are discarded; the other stages
+            stop at their next checkpoint. Two things cannot be aborted from
+            outside and finish on their own, with their output discarded: the
+            parser thread, and a request that LightRAG's LLM workers already
+            sent for entity extraction (bounded by LightRAG's LLM timeout).
+            Captioning requests are cancelled outright. ``False`` if nothing
+            for ``doc`` is active.
+
+        The ingestion raises :class:`DocumentCancelledError`. Its document is
+        marked failed with ``"Cancelled by user"`` and the data it had already
+        written is removed (``adelete_by_doc_id``). A document that was already
+        indexed before the cancelled ingestion started (a resubmission) is left
+        as it was. If LightRAG cannot delete right now because its pipeline is
+        busy, the failed record stays until it can; submitting the document
+        again first waits for that deletion. Before a file is parsed only its
+        file reference and path are known, unless ``doc_id`` was passed in.
+        """
+        return cancel_ingestions(getattr(self, "lightrag", None), doc)
+
+    def _ingestion(
+        self, vector_only: bool = False, queued: bool = False
+    ) -> "Ingestion":
+        """Track one ingestion's registrations and its cancellation outcome."""
+        return Ingestion(self, vector_only, queued)
+
+    @asynccontextmanager
+    async def _document_scope(
+        self,
+        doc_id: str,
+        file_name: str,
+        vector_only: bool = False,
+        file_path: str | None = None,
+    ) -> AsyncIterator[None]:
+        """Register one ingestion; turn a cancellation into a clean abort."""
+        ingestion = self._ingestion(vector_only)
+        try:
+            ingestion.add(file_name)
+            ingestion.add_path(file_path or file_name)
+            ingestion.add(doc_id)
+            await ingestion.claim(doc_id)  # before the first checkpoint can abort
+            self._raise_if_cancelled(doc_id, file_name)
+            yield
+        except Exception as exc:
+            error = await ingestion.failed(exc, doc_id, file_name)
+            if error is exc:
+                raise
+            raise error from exc
+        finally:
+            ingestion.close()
+
+    def _cancellable(self, keys: Any, awaitable: Awaitable[T]) -> Awaitable[T]:
+        """``awaitable``, abandoned as soon as the running ingestion is cancelled."""
+        return cancellable(getattr(self, "lightrag", None), keys, awaitable)
+
+    def _raise_if_cancelled(self, *keys: str | None) -> None:
+        raise_if_cancelled(getattr(self, "lightrag", None), *keys)
+
+    async def _settle_cancelled_document(
+        self, doc_id: str, keys: Any, delays: tuple[float, ...] = (0.5, 1, 2, 4) * 60
+    ) -> None:
+        """Delete the leftover of an earlier cancelled run before ingesting ``doc_id`` again.
+
+        LightRAG refuses deletions while its pipeline is busy; wait for it (a
+        cancel of this ingestion ends the wait).
+        """
+        for delay in (0, *delays):
+            if delay:
+                await self._cancellable(keys, asyncio.sleep(delay))
+            result = await self.adelete_by_doc_id(doc_id)
+            if result.get("status") in {"success", "not_found"}:
+                controls = peek_controls(self.lightrag)
+                if controls is not None:
+                    controls.kept.discard(doc_id)
+                return
+            if (result.get("lightrag_result") or {}).get("status") != "not_allowed":
+                break
+        raise RuntimeError(
+            f"The cancelled earlier run of {doc_id} could not be removed: "
+            f"{result.get('message')}"
+        )
+
+    async def _discard_cancelled_document(self, doc_id: str | None) -> bool:
+        """Remove what a cancelled ingestion wrote; ``True`` if nothing is left.
+
+        LightRAG refuses deletions while its pipeline is busy with other
+        documents. The document then stays failed ("Cancelled by user"), and
+        its marker is kept so that a pipeline retry of it fails fast instead of
+        extracting a graph. ``adelete_by_doc_id`` clears the marker.
+        """
+        if not doc_id:
+            return True
+        try:
+            result = await self.adelete_by_doc_id(doc_id)
+        except Exception as exc:
+            self.logger.warning(
+                f"Could not clean up cancelled document {doc_id}: {exc}"
+            )
+            return False
+        if result.get("status") in {"success", "not_found"}:
+            return True
+        lightrag_status = (result.get("lightrag_result") or {}).get("status")
+        if lightrag_status == "not_allowed":
+            # LightRAG is busy with other documents: delete once it is idle.
+            self._schedule_cleanup(doc_id)
+        else:
+            self.logger.warning(
+                f"Cancelled document {doc_id} was kept as failed: "
+                f"{result.get('message')}"
+            )
+        return False
+
+    def _schedule_cleanup(self, doc_id: str) -> None:
+        controls = get_controls(self.lightrag)
+        task = asyncio.ensure_future(self._retry_discard(doc_id))
+        controls.cleanups.add(task)
+        task.add_done_callback(controls.cleanups.discard)
+        self.logger.info(
+            f"LightRAG is busy; cancelled document {doc_id} will be deleted "
+            "when it is idle"
+        )
+
+    async def _retry_discard(
+        self, doc_id: str, delays: tuple[float, ...] = (1, 2, 4, 8, 15) * 40
+    ) -> None:
+        """Delete a cancelled document once LightRAG accepts the deletion."""
+        controls = peek_controls(self.lightrag)
+        for delay in delays:
+            await asyncio.sleep(delay)
+            record = await self.lightrag.doc_status.get_by_id(doc_id)
+            # Stop if it was deleted, or resubmitted and no longer the cancelled run.
+            if (
+                controls is None
+                or controls.live(doc_id)
+                or not record
+                or record.get("error_msg") != CANCELLED_MESSAGE
+            ):
+                return
+            result = await self.adelete_by_doc_id(doc_id)
+            if result.get("status") in {"success", "not_found"}:
+                return
+            if (result.get("lightrag_result") or {}).get("status") != "not_allowed":
+                break
+        self.logger.warning(f"Cancelled document {doc_id} could not be deleted")

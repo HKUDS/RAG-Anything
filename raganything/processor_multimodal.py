@@ -15,6 +15,12 @@ from lightrag.utils import compute_mdhash_id
 from raganything.base import DocStatus
 from raganything.modalprocessors import ModalCaptionError
 from raganything.document_context import skip_kg_for
+from raganything.document_controls import (
+    DocumentCancelledError,
+    cancellable,
+    is_vector_only,
+    raise_if_cancelled,
+)
 from raganything.modal_ownership import (
     caption_node,
     modal_chunk_id,
@@ -131,6 +137,8 @@ class MultimodalIngestMixin:
                     doc_id=doc_id,
                 )
 
+        except DocumentCancelledError:
+            raise
         except ModalCaptionError as error:
             await self._mark_multimodal_failed(doc_id, file_path, error)
             raise
@@ -139,13 +147,16 @@ class MultimodalIngestMixin:
             self.logger.warning("Falling back to individual multimodal processing")
             config = getattr(self, "config", None)
             mode = getattr(config, "multimodal_kg_extraction_mode", "legacy")
-            token = skip_kg_for.set(
-                self.lightrag if str(mode).strip().lower() == "skip" else None
+            skip_kg = str(mode).strip().lower() == "skip" or is_vector_only(
+                self.lightrag, doc_id
             )
+            token = skip_kg_for.set(self.lightrag if skip_kg else None)
             try:
                 await self._process_multimodal_content_individual(
                     multimodal_items, file_path, doc_id
                 )
+            except DocumentCancelledError:
+                raise
             except Exception as fallback_error:
                 await self._mark_multimodal_failed(doc_id, file_path, fallback_error)
                 raise
@@ -183,6 +194,7 @@ class MultimodalIngestMixin:
         next_order = existing_chunks_count
 
         for i, item in enumerate(multimodal_items):
+            raise_if_cancelled(self.lightrag, doc_id, file_name)
             try:
                 content_type = item.get("type", "unknown")
                 self.logger.info(
@@ -203,14 +215,18 @@ class MultimodalIngestMixin:
                         enhanced_caption,
                         entity_info,
                         chunk_results,
-                    ) = await processor.process_multimodal_content(
-                        modal_content=item,
-                        content_type=content_type,
-                        file_path=file_name,
-                        item_info=item_info,
-                        batch_mode=True,
-                        doc_id=doc_id,
-                        chunk_order_index=next_order,
+                    ) = await cancellable(
+                        self.lightrag,
+                        (doc_id, file_name),
+                        processor.process_multimodal_content(
+                            modal_content=item,
+                            content_type=content_type,
+                            file_path=file_name,
+                            item_info=item_info,
+                            batch_mode=True,
+                            doc_id=doc_id,
+                            chunk_order_index=next_order,
+                        ),
                     )
 
                     if entity_info and entity_info.get("chunk_ids"):
@@ -235,6 +251,8 @@ class MultimodalIngestMixin:
                         f"No suitable processor found for {content_type} type content"
                     )
 
+            except DocumentCancelledError:
+                raise
             except Exception as e:
                 failed_count += 1
                 if first_error is None:
@@ -248,7 +266,8 @@ class MultimodalIngestMixin:
                 doc_id, multimodal_chunk_ids
             )
 
-        if all_chunk_results:
+        # A vector-only document keeps its chunks but writes nothing to the graph.
+        if all_chunk_results and not is_vector_only(self.lightrag, doc_id):
             from lightrag.operate import merge_nodes_and_edges
 
             (
