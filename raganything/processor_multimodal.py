@@ -15,6 +15,7 @@ from lightrag.utils import compute_mdhash_id
 from raganything.base import DocStatus
 from raganything.modalprocessors import ModalCaptionError
 from raganything.document_context import skip_kg_for
+from raganything.document_controls import is_vector_only
 from raganything.modal_ownership import (
     caption_node,
     modal_chunk_id,
@@ -139,9 +140,10 @@ class MultimodalIngestMixin:
             self.logger.warning("Falling back to individual multimodal processing")
             config = getattr(self, "config", None)
             mode = getattr(config, "multimodal_kg_extraction_mode", "legacy")
-            token = skip_kg_for.set(
-                self.lightrag if str(mode).strip().lower() == "skip" else None
+            skip_kg = str(mode).strip().lower() == "skip" or is_vector_only(
+                self.lightrag, doc_id
             )
+            token = skip_kg_for.set(self.lightrag if skip_kg else None)
             try:
                 await self._process_multimodal_content_individual(
                     multimodal_items, file_path, doc_id
@@ -248,7 +250,8 @@ class MultimodalIngestMixin:
                 doc_id, multimodal_chunk_ids
             )
 
-        if all_chunk_results:
+        # A vector-only document keeps its chunks but writes nothing to the graph.
+        if all_chunk_results and not is_vector_only(self.lightrag, doc_id):
             from lightrag.operate import merge_nodes_and_edges
 
             (
