@@ -1,5 +1,6 @@
 from .raganything import RAGAnything as RAGAnything
 from .config import RAGAnythingConfig as RAGAnythingConfig
+from .document_controls import DocumentCancelledError as DocumentCancelledError
 
 # Core parser class is always available.
 from .parser import Parser as Parser
@@ -84,6 +85,7 @@ __url__ = "https://github.com/HKUDS/RAG-Anything"
 __all__ = [
     "RAGAnything",
     "RAGAnythingConfig",
+    "DocumentCancelledError",
     "Parser",
 ]
 

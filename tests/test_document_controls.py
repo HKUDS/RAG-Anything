@@ -1,4 +1,4 @@
-"""Per-document graph opt-out against real LightRAG storages."""
+"""Per-document graph opt-out and cancellation against real LightRAG storages."""
 
 import asyncio
 import atexit
@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 from lightrag.utils import EmbeddingFunc, Tokenizer
 
-from raganything import RAGAnything, RAGAnythingConfig
+from raganything import DocumentCancelledError, RAGAnything, RAGAnythingConfig
 from raganything.base import DocStatus
 from raganything.parser import MineruParser
 
@@ -97,6 +97,14 @@ async def close(rag):
     await asyncio.gather(*workers, return_exceptions=True)
 
 
+def queue(rag, name, path=None):
+    """A batch's queue slot for a file, as process_folder_complete registers it."""
+    slot = rag._ingestion(queued=True)
+    slot.add(name)
+    slot.add_path(path or name)
+    return slot
+
+
 def text(word):
     return [
         {"type": "text", "text": f"The {word} company sells widgets.", "page_idx": 0}
@@ -159,10 +167,82 @@ async def test_default_still_builds_graph_and_flag_is_per_document(rag, llm):
 
 
 @pytest.mark.asyncio
-async def test_process_document_complete_honours_the_opt_out(rag, llm, tmp_path):
+async def test_cancelling_one_running_document_leaves_the_other_intact(rag, llm):
+    started, release = llm.state.gate("beta")
+    try:
+        doc_a = asyncio.create_task(
+            rag.insert_content_list(text("alpha"), "a.pdf", doc_id="doc-a")
+        )
+        doc_b = asyncio.create_task(
+            rag.insert_content_list(text("beta"), "b.pdf", doc_id="doc-b")
+        )
+        await asyncio.wait_for(started.wait(), 30)  # B is inside entity extraction
+        assert rag.cancel_document("doc-b") is True
+        release.set()
+
+        with pytest.raises(DocumentCancelledError):
+            await asyncio.wait_for(doc_b, 30)
+        await asyncio.wait_for(doc_a, 30)
+
+        record_a = await rag.lightrag.doc_status.get_by_id("doc-a")
+        assert record_a["status"] == DocStatus.PROCESSED
+        assert await has_node(rag, "ALPHA")
+        assert not await has_node(rag, "BETA")
+        record_b = await rag.lightrag.doc_status.get_by_id("doc-b")
+        assert record_b is None or record_b["status"] == DocStatus.FAILED
+        # LightRAG's workspace-wide switch must stay untouched.
+        pipeline = await rag._lightrag_pipeline_status()
+        assert not pipeline.get("cancellation_requested")
+    finally:
+        await close(rag)
+
+
+@pytest.mark.asyncio
+async def test_cancel_before_start_and_unknown_document(rag):
+    try:
+        assert rag.cancel_document("nothing-here") is False
+        await rag._ensure_lightrag_initialized()
+        # A document queued by a batch is "active" before its turn comes.
+        slot = queue(rag, "queued.pdf")
+        assert rag.cancel_document("queued.pdf") is True
+        with pytest.raises(DocumentCancelledError):
+            await rag.insert_content_list(text("beta"), "queued.pdf", doc_id="doc-q")
+        assert not await has_node(rag, "BETA")
+        assert await rag.lightrag.doc_status.get_by_id("doc-q") is None
+        slot.close()  # the batch's own registration
+        # Resubmitting later is a new request, not a cancelled one.
+        await rag.insert_content_list(text("beta"), "queued.pdf", doc_id="doc-q")
+        assert await has_node(rag, "BETA")
+    finally:
+        await close(rag)
+
+
+@pytest.mark.asyncio
+async def test_cancel_stops_before_multimodal_stage(rag, llm):
+    started, release = llm.state.gate("alpha")
+    try:
+        task = asyncio.create_task(
+            rag.insert_content_list(text("alpha") + [TABLE], "a.pdf", doc_id="doc-a")
+        )
+        await asyncio.wait_for(started.wait(), 30)
+        assert rag.cancel_document("a.pdf") is True  # by file reference
+        release.set()
+        with pytest.raises(DocumentCancelledError):
+            await asyncio.wait_for(task, 30)
+        assert not await has_node(rag, "ALPHA")
+        assert not await has_node(rag, "Tbl (table)")
+        assert await chunk_count(rag, "doc-a") == 0
+    finally:
+        await close(rag)
+
+
+@pytest.mark.asyncio
+async def test_process_document_complete_honours_both_controls(rag, llm, tmp_path):
     (tmp_path / "a.txt").write_text(
         "The alpha company sells widgets.", encoding="utf-8"
     )
+    (tmp_path / "b.txt").write_text("The beta company sells widgets.", encoding="utf-8")
+    started, release = llm.state.gate("beta")
     try:
         await rag.process_document_complete(
             str(tmp_path / "a.txt"),
@@ -172,7 +252,22 @@ async def test_process_document_complete_honours_the_opt_out(rag, llm, tmp_path)
         )
         assert llm.state.extractions == []
         assert await chunk_count(rag, "doc-a") >= 1
-        assert not await has_node(rag, "ALPHA")
+
+        task = asyncio.create_task(
+            rag.process_document_complete(
+                str(tmp_path / "b.txt"),
+                output_dir=str(tmp_path / "out"),
+                doc_id="doc-b",
+            )
+        )
+        await asyncio.wait_for(started.wait(), 30)
+        assert rag.cancel_document("doc-b") is True
+        release.set()
+        with pytest.raises(DocumentCancelledError):
+            await asyncio.wait_for(task, 30)
+        assert not await has_node(rag, "BETA")
+        assert await chunk_count(rag, "doc-b") == 0
+        assert await chunk_count(rag, "doc-a") >= 1  # the other document is intact
     finally:
         await close(rag)
 
@@ -204,3 +299,253 @@ def test_the_opt_out_ends_with_its_own_ingestion():
     vector.close()
     assert not is_vector_only(owner.lightrag, "doc-1")
     graph.close()
+
+
+@pytest.mark.asyncio
+async def test_deleting_a_kept_cancelled_document_clears_its_marker(rag):
+    try:
+        await rag._ensure_lightrag_initialized()
+        run = rag._ingestion()
+        run.add("doc-k")
+        assert rag.cancel_document("doc-k") is True
+        run.cancelled, run.cleaned, run.doc_id = True, False, "doc-k"
+        run.close()  # the delete was refused: the marker is kept
+        controls = rag.lightrag._raganything_document_controls
+        assert "doc-k" in controls.kept
+        await rag.adelete_by_doc_id("doc-k")
+        assert "doc-k" not in controls.kept
+    finally:
+        await close(rag)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_resubmission_keeps_the_indexed_document(rag, llm):
+    try:
+        await rag.insert_content_list(text("alpha"), "a.pdf", doc_id="doc-a")
+        before = await rag.lightrag.doc_status.get_by_id("doc-a")
+        assert before["status"] == DocStatus.PROCESSED
+        chunks = await chunk_count(rag, "doc-a")
+        assert chunks >= 1 and await has_node(rag, "ALPHA")
+
+        # The same document is submitted again and cancelled while it is queued.
+        slot = queue(rag, "a.pdf")
+        assert rag.cancel_document("a.pdf") is True
+        with pytest.raises(DocumentCancelledError):
+            await rag.insert_content_list(text("alpha"), "a.pdf", doc_id="doc-a")
+        slot.close()
+
+        after = await rag.lightrag.doc_status.get_by_id("doc-a")
+        assert after["status"] == DocStatus.PROCESSED
+        assert after["chunks_list"] == before["chunks_list"]
+        assert await chunk_count(rag, "doc-a") == chunks
+        assert await has_node(rag, "ALPHA")
+        assert not any(  # nothing of it is pending cleanup
+            "doc-a" in c.kept for c in [rag.lightrag._raganything_document_controls]
+        )
+    finally:
+        await close(rag)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_run_of_an_indexed_document_restores_its_status(rag, llm):
+    try:
+        await rag.insert_content_list(text("alpha") + [TABLE], "a.pdf", doc_id="doc-a")
+        before = await rag.lightrag.doc_status.get_by_id("doc-a")
+        started, release = llm.state.gate("caption")  # only the second run waits
+        task = asyncio.create_task(
+            rag.insert_content_list(
+                text("alpha") + [TABLE],
+                "a.pdf",
+                doc_id="doc-a",
+                force_multimodal_reprocess=True,
+            )
+        )
+        await asyncio.wait_for(started.wait(), 30)  # re-captioning the table
+        assert rag.cancel_document("doc-a") is True
+        with pytest.raises(DocumentCancelledError):
+            await asyncio.wait_for(task, 10)
+        release.set()
+        after = await rag.lightrag.doc_status.get_by_id("doc-a")
+        assert after["status"] == DocStatus.PROCESSED
+        assert after["error_msg"] == before["error_msg"]
+        assert await chunk_count(rag, "doc-a") >= 2
+        assert await has_node(rag, "ALPHA")
+    finally:
+        await close(rag)
+
+
+@pytest.mark.asyncio
+async def test_cancelling_one_of_two_same_named_files_leaves_the_other(rag, tmp_path):
+    first, second = tmp_path / "x" / "a.pdf", tmp_path / "y" / "a.pdf"
+    try:
+        await rag._ensure_lightrag_initialized()
+        slots = [queue(rag, "a.pdf", first), queue(rag, "a.pdf", second)]
+        with pytest.raises(ValueError, match="different files"):
+            rag.cancel_document("a.pdf")  # which of the two?
+        assert not any(slot.requested for slot in slots)
+
+        assert rag.cancel_document(str(first)) is True
+        assert [slot.requested for slot in slots] == [True, False]
+        with pytest.raises(DocumentCancelledError):
+            await rag.insert_content_list(text("alpha"), str(first), doc_id="doc-1")
+        await rag.insert_content_list(text("beta"), str(second), doc_id="doc-2")
+        assert await has_node(rag, "BETA") and not await has_node(rag, "ALPHA")
+        assert (await rag.lightrag.doc_status.get_by_id("doc-2"))["status"] == (
+            DocStatus.PROCESSED
+        )
+        for slot in slots:
+            slot.close()
+    finally:
+        await close(rag)
+
+
+@pytest.mark.asyncio
+async def test_resubmitting_while_the_cleanup_is_deferred_waits_for_it(rag, llm):
+    from lightrag.base import DeletionResult
+
+    started, release = llm.state.gate("beta")
+    busy = {"on": True}
+    try:
+        await rag._ensure_lightrag_initialized()
+        real_delete = rag.lightrag.adelete_by_doc_id
+
+        async def maybe_busy(doc_id, *args, **kwargs):
+            if busy["on"]:
+                return DeletionResult(
+                    status="not_allowed", doc_id=doc_id, message="busy", status_code=403
+                )
+            return await real_delete(doc_id, *args, **kwargs)
+
+        rag.lightrag.adelete_by_doc_id = maybe_busy
+        task = asyncio.create_task(
+            rag.insert_content_list(text("beta"), "b.pdf", doc_id="doc-b")
+        )
+        await asyncio.wait_for(started.wait(), 30)
+        rag.cancel_document("doc-b")
+        release.set()
+        with pytest.raises(DocumentCancelledError):
+            await asyncio.wait_for(task, 10)
+        record = await rag.lightrag.doc_status.get_by_id("doc-b")
+        assert record["error_msg"] == "Cancelled by user"  # kept: LightRAG is busy
+
+        llm.state.gates.pop("beta")
+        again = asyncio.create_task(
+            rag.insert_content_list(text("beta"), "b.pdf", doc_id="doc-b")
+        )
+        await asyncio.sleep(1.2)
+        assert not again.done()  # it waits for the earlier run's debris to go
+        busy["on"] = False
+        await asyncio.wait_for(again, 30)
+
+        record = await rag.lightrag.doc_status.get_by_id("doc-b")
+        assert record["status"] == DocStatus.PROCESSED
+        assert record["error_msg"] in ("", None)
+        assert await has_node(rag, "BETA")
+        await asyncio.sleep(1.5)  # the old background retry must not delete it
+        assert await rag.lightrag.doc_status.get_by_id("doc-b")
+    finally:
+        await close(rag)
+
+
+@pytest.mark.asyncio
+async def test_cancel_interrupts_an_llm_call_that_is_in_flight(rag, llm):
+    started, release = llm.state.gate("beta")  # not released until the end
+    try:
+        task = asyncio.create_task(
+            rag.insert_content_list(text("beta"), "b.pdf", doc_id="doc-b")
+        )
+        await asyncio.wait_for(started.wait(), 30)
+        assert rag.cancel_document("doc-b") is True
+        with pytest.raises(DocumentCancelledError):
+            await asyncio.wait_for(task, 10)  # does not wait for the LLM reply
+        assert not await has_node(rag, "BETA")
+    finally:
+        # LightRAG's worker still runs the request it already sent; let it end.
+        release.set()
+        await close(rag)
+
+
+@pytest.mark.asyncio
+async def test_cancel_interrupts_multimodal_captioning_in_flight(rag, llm):
+    started, _release = llm.state.gate("caption")  # never released
+    try:
+        task = asyncio.create_task(
+            rag.insert_content_list(text("alpha") + [TABLE], "a.pdf", doc_id="doc-a")
+        )
+        await asyncio.wait_for(started.wait(), 30)
+        assert rag.cancel_document("doc-a") is True
+        with pytest.raises(DocumentCancelledError):
+            await asyncio.wait_for(task, 10)
+        assert not await has_node(rag, "Tbl (table)")
+        assert await chunk_count(rag, "doc-a") == 0
+    finally:
+        await close(rag)
+
+
+@pytest.mark.asyncio
+async def test_cancel_returns_while_the_parser_is_still_running(rag, tmp_path):
+    (tmp_path / "a.txt").write_text("The alpha company.", encoding="utf-8")
+    parsing = asyncio.Event()
+
+    async def slow_parse(*args, **kwargs):
+        parsing.set()
+        await asyncio.sleep(60)
+
+    rag.parse_document = slow_parse
+    try:
+        task = asyncio.create_task(
+            rag.process_document_complete(
+                str(tmp_path / "a.txt"), output_dir=str(tmp_path / "out")
+            )
+        )
+        await asyncio.wait_for(parsing.wait(), 30)
+        assert rag.cancel_document("a.txt") is True
+        with pytest.raises(DocumentCancelledError):
+            await asyncio.wait_for(task, 10)
+    finally:
+        await close(rag)
+
+
+@pytest.mark.asyncio
+async def test_busy_pipeline_defers_cleanup_until_lightrag_accepts(rag, llm):
+    from lightrag.base import DeletionResult
+
+    started, release = llm.state.gate("beta")
+    refusals = []
+    try:
+        await rag._ensure_lightrag_initialized()
+        real_delete = rag.lightrag.adelete_by_doc_id
+
+        async def busy_then_real(doc_id, *args, **kwargs):
+            if len(refusals) < 2:  # LightRAG is busy with other documents
+                refusals.append(doc_id)
+                return DeletionResult(
+                    status="not_allowed",
+                    doc_id=doc_id,
+                    message="busy",
+                    status_code=403,
+                )
+            return await real_delete(doc_id, *args, **kwargs)
+
+        rag.lightrag.adelete_by_doc_id = busy_then_real
+        task = asyncio.create_task(
+            rag.insert_content_list(text("beta"), "b.pdf", doc_id="doc-b")
+        )
+        await asyncio.wait_for(started.wait(), 30)
+        rag.cancel_document("doc-b")
+        release.set()
+        with pytest.raises(DocumentCancelledError):
+            await asyncio.wait_for(task, 10)
+        record = await rag.lightrag.doc_status.get_by_id("doc-b")
+        assert record["status"] == DocStatus.FAILED  # kept for now
+        assert record["error_msg"] == "Cancelled by user"
+
+        for _ in range(100):  # the background retry deletes it when allowed
+            if await rag.lightrag.doc_status.get_by_id("doc-b") is None:
+                break
+            await asyncio.sleep(0.2)
+        assert await rag.lightrag.doc_status.get_by_id("doc-b") is None
+        assert len(refusals) == 2
+        assert not await has_node(rag, "BETA")
+    finally:
+        await close(rag)

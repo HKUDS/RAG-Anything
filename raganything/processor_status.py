@@ -14,6 +14,7 @@ from typing import Any
 from lightrag.utils import compute_mdhash_id
 
 from raganything.base import DocStatus
+from raganything.document_controls import cancellable, raise_if_cancelled
 from raganything.utils import (
     annotate_chunks_with_page_idx,
     build_sanitized_page_map,
@@ -112,7 +113,24 @@ class DocumentStatusSyncMixin:
         split_by_character: str | None,
         split_by_character_only: bool,
     ) -> None:
-        """Return once LightRAG has finished processing the text of ``doc_id``."""
+        """Return once LightRAG has finished processing the text of ``doc_id``.
+
+        A cancel of the running ingestion ends the wait at once.
+        """
+        await cancellable(
+            self.lightrag,
+            (doc_id,),
+            self._poll_text_processing(
+                doc_id, split_by_character, split_by_character_only
+            ),
+        )
+
+    async def _poll_text_processing(
+        self,
+        doc_id: str,
+        split_by_character: str | None,
+        split_by_character_only: bool,
+    ) -> None:
         waiting = (DocStatus.PENDING, DocStatus.PROCESSING)
         pipeline = await self._lightrag_pipeline_status()
         record = await self.lightrag.doc_status.get_by_id(doc_id)
@@ -124,6 +142,7 @@ class DocumentStatusSyncMixin:
         delay = 0.2
         next_report = time.monotonic() + 300
         while record:
+            raise_if_cancelled(self.lightrag, doc_id)
             status = record.get("status")
             busy = bool(pipeline.get("busy"))
             if status not in waiting and not (status == DocStatus.FAILED and busy):

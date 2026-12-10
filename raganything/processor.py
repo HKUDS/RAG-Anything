@@ -12,9 +12,16 @@ from pathlib import Path
 from typing import Any
 
 from raganything.base import DocStatus
-from raganything.document_controls import DocumentControlMixin, is_vector_only
 from raganything.modalprocessors import ModalCaptionError
 from raganything.document_context import document_context
+from raganything.document_controls import (
+    DocumentCancelledError,
+    DocumentControlMixin,
+    cancellable,
+    is_cancelled,
+    is_vector_only,
+    raise_if_cancelled,
+)
 from raganything.parse_options import (
     PARSER_CACHE_KWARGS as _PARSER_CACHE_KWARGS,  # noqa: F401
 )
@@ -365,10 +372,8 @@ class ProcessorMixin(
                 previous one (see https://github.com/HKUDS/RAG-Anything/issues/154).
                 Text content is unaffected by this flag.
             extract_knowledge_graph: ``False`` indexes this document for vector
-                retrieval only: chunks are embedded and stored, but no entities
-                or relations are extracted or written to the graph. ``None``
-                (default) and ``True`` keep the existing behaviour. Documents
-                ingested concurrently are not affected.
+                retrieval only (no entities or relations are written to the
+                graph); ``None`` (default) and ``True`` keep the existing behaviour.
             **kwargs: Additional parameters for parser (e.g., lang, device,
                 start_page, end_page, formula, table, backend, source,
                 include_layout_blocks)
@@ -387,7 +392,10 @@ class ProcessorMixin(
                     f"LightRAG initialization failed: {(init_result or {}).get('error', 'unknown error')}"
                 )
 
+            ingestion.add(file_name)
+            ingestion.add_path(file_path)
             ingestion.add(doc_id)
+            await ingestion.claim(doc_id)  # a given id is known before parsing
 
             # Use config defaults if not provided
             if output_dir is None:
@@ -400,14 +408,20 @@ class ProcessorMixin(
             self.logger.info(f"Starting complete document processing: {file_path}")
 
             # Step 1: Parse document
-            content_list, content_based_doc_id = await self.parse_document(
-                file_path, output_dir, parse_method, display_stats, **kwargs
+            self._raise_if_cancelled(doc_id, file_name)
+            content_list, content_based_doc_id = await self._cancellable(
+                (doc_id, file_name),
+                self.parse_document(
+                    file_path, output_dir, parse_method, display_stats, **kwargs
+                ),
             )
 
             # Use provided doc_id or fall back to content-based doc_id
             if doc_id is None:
                 doc_id = content_based_doc_id
             ingestion.add(doc_id)
+            await ingestion.claim(doc_id)  # a content-based id is known only now
+            self._raise_if_cancelled(doc_id, file_name)
             self._record_parsed_output_location(
                 doc_id,
                 file_path,
@@ -443,6 +457,7 @@ class ProcessorMixin(
 
             # Step 3: Insert pure text content with all parameters
             stage = "text_insert"
+            self._raise_if_cancelled(doc_id, file_name)
             if text_content.strip():
                 if callback_manager is not None:
                     callback_manager.dispatch(
@@ -492,6 +507,7 @@ class ProcessorMixin(
 
             # Step 4: Process multimodal content (using specialized processors)
             stage = "multimodal"
+            self._raise_if_cancelled(doc_id, file_name)
             if multimodal_items:
                 await self._process_multimodal_content(
                     multimodal_items,
@@ -507,20 +523,11 @@ class ProcessorMixin(
                     f"No multimodal content found in document {doc_id}, "
                     "marked multimodal processing as complete",
                 )
+            self._raise_if_cancelled(doc_id, file_name)
 
         except Exception as exc:
-            if doc_id is not None:
-                try:
-                    await self._upsert_doc_status(
-                        doc_id,
-                        file_name,
-                        status=DocStatus.FAILED,
-                        error_msg=str(exc),
-                    )
-                except Exception as status_exc:
-                    self.logger.debug(
-                        f"Failed to persist doc_status error state for {doc_id}: {status_exc}"
-                    )
+            original_exc = exc
+            exc = await ingestion.failed(exc, doc_id, file_name)
             if callback_manager is not None:
                 callback_manager.dispatch(
                     "on_document_error",
@@ -529,7 +536,9 @@ class ProcessorMixin(
                     stage=stage,
                     error=exc,
                 )
-            raise
+            if exc is original_exc:
+                raise
+            raise exc from original_exc
         finally:
             ingestion.close()
 
@@ -910,9 +919,8 @@ class ProcessorMixin(
                 contain the multimodal entities/relations that were written to the
                 previous one (see https://github.com/HKUDS/RAG-Anything/issues/154).
                 Text content is unaffected by this flag.
-            extract_knowledge_graph: ``False`` indexes this document for vector
-                retrieval only (no entities or relations are extracted or
-                written to the graph); see ``process_document_complete``.
+            extract_knowledge_graph: ``False`` for vector-only indexing; see
+                ``process_document_complete``.
 
         Note:
             - img_path must be an absolute path to the image file
@@ -957,9 +965,12 @@ class ProcessorMixin(
 
         file_ref = self._get_file_reference(file_path)
 
-        ingestion = self._ingestion(extract_knowledge_graph is False)
-        ingestion.add(doc_id)
-        try:
+        async with self._document_scope(
+            doc_id,
+            file_ref,
+            vector_only=extract_knowledge_graph is False,
+            file_path=file_path,
+        ):
             # Display content statistics if requested
             if display_stats:
                 self.logger.info("\nContent Information:")
@@ -978,8 +989,8 @@ class ProcessorMixin(
                     self.logger.info(f"  - {block_type}: {count}")
 
             # Step 1: Separate text and multimodal content
-            text_content, multimodal_items, page_intervals = separate_content_with_page_map(
-                content_list
+            text_content, multimodal_items, page_intervals = (
+                separate_content_with_page_map(content_list)
             )
 
             # LightRAG creates the initial doc_status entry during text insertion.
@@ -1002,6 +1013,8 @@ class ProcessorMixin(
                 self.set_content_source_for_context(
                     content_list, self.config.content_format
                 )
+
+            self._raise_if_cancelled(doc_id, file_ref)
 
             # Step 2: Insert pure text content with all parameters
             if text_content.strip():
@@ -1051,6 +1064,8 @@ class ProcessorMixin(
                 # file_ref was resolved before insertion so doc_status can be initialized early
                 pass
 
+            self._raise_if_cancelled(doc_id, file_ref)
+
             # Step 3: Process multimodal content (using specialized processors)
             if multimodal_items:
                 await self._process_multimodal_content(
@@ -1077,8 +1092,6 @@ class ProcessorMixin(
                     duration_seconds=duration,
                 )
             return doc_id
-        finally:
-            ingestion.close()
 
     @document_context
     async def process_preprocessed_output(
@@ -1335,6 +1348,8 @@ class ProcessorMixin(
         ):
             nonlocal completed_count
             async with semaphore:
+                if is_cancelled(self.lightrag, doc_id, file_path):
+                    return None  # skip the LLM call; the batch aborts below
                 try:
                     content_type = item.get("type", "unknown")
                     processor = get_processor_for_type(
@@ -1425,7 +1440,11 @@ class ProcessorMixin(
             for i, item in enumerate(multimodal_items)
         ]
 
-        results = await asyncio.gather(*tasks, return_exceptions=True)
+        results = await cancellable(
+            self.lightrag,
+            (doc_id, file_path),
+            asyncio.gather(*tasks, return_exceptions=True),
+        )
         for result in results:
             if isinstance(result, asyncio.CancelledError):
                 raise result
@@ -1464,6 +1483,7 @@ class ProcessorMixin(
 
         vector_only = is_vector_only(self.lightrag, doc_id)
         if not vector_only:
+            raise_if_cancelled(self.lightrag, doc_id, file_path)
             await self._store_multimodal_main_entities(
                 multimodal_data_list, lightrag_chunks, file_path, doc_id
             )
@@ -1474,13 +1494,13 @@ class ProcessorMixin(
                 getattr(config, "multimodal_kg_extraction_mode", "legacy") or "legacy"
             )
         kg_mode = str(kg_mode).strip().lower()
+        if vector_only:
+            kg_mode = "skip"
         if kg_mode not in {"legacy", "packed", "per_item", "skip"}:
             self.logger.warning(
                 f"Unknown multimodal_kg_extraction_mode={kg_mode!r}; using legacy"
             )
             kg_mode = "legacy"
-        if vector_only:
-            kg_mode = "skip"
 
         if kg_mode == "skip":
             self.logger.info(
@@ -1504,10 +1524,12 @@ class ProcessorMixin(
                 f"{len(multimodal_data_list)} items -> "
                 f"{len(extraction_chunks)} extraction chunk(s)"
             )
-            chunk_results = (
-                await self._batch_extract_entities_lightrag_style_type_aware(
+            chunk_results = await cancellable(
+                self.lightrag,
+                (doc_id, file_path),
+                self._batch_extract_entities_lightrag_style_type_aware(
                     extraction_chunks
-                )
+                ),
             )
 
             if kg_mode in {"legacy", "per_item"}:

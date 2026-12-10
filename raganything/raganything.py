@@ -35,6 +35,7 @@ from raganything.batch import BatchMixin
 from raganything.utils import get_processor_supports
 from raganything.parser import MineruParser, SUPPORTED_PARSERS, get_parser
 from raganything.callbacks import CallbackManager
+from raganything.document_controls import stop_cleanups
 
 # Import specialized processors
 from raganything.modalprocessors import (
@@ -597,6 +598,7 @@ class RAGAnything(QueryMixin, ProcessorMixin, BatchMixin):
             - Manual calling is recommended in production environments
             - All finalization tasks run concurrently for better performance
         """
+        stop_cleanups(self.lightrag)
         try:
             tasks = []
 

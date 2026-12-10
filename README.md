@@ -1077,11 +1077,11 @@ chunks and main multimodal entities without further extraction. Optional
 `max_parallel_modal_items` controls caption concurrency independently of LightRAG's
 document-insert limit. See [call-count controls](docs/batch_processing.md#reducing-multimodal-llm-call-count).
 
-#### 8b. Per-Document Graph Opt-Out
+#### 8b. Per-Document Graph Opt-Out and Cancellation
 
-With LightRAG 1.4.x, one pipeline serves every document in a workspace, so graph
-extraction cannot be turned off for a single document. RAG-Anything adds that,
-scoped to the document, without touching documents ingested concurrently.
+With LightRAG 1.4.x, one pipeline serves every document in a workspace, so neither
+graph extraction nor cancellation can be chosen for a single document. RAG-Anything
+adds both, scoped to the document, without touching documents ingested concurrently.
 
 ```python
 # Vector-only: text and multimodal chunks are embedded and stored for retrieval,
@@ -1090,12 +1090,36 @@ await rag.process_document_complete("report.pdf", extract_knowledge_graph=False)
 await rag.insert_content_list(content_list, "report.pdf", extract_knowledge_graph=False)
 await rag.process_folder_complete("docs/", extract_knowledge_graph=False)
 await rag.process_documents_with_rag_batch(["a.pdf", "b.pdf"], extract_knowledge_graph=False)
+
+# Cancel one queued or running document (by doc_id, full path or file reference).
+# Returns False if nothing for it is active.
+rag.cancel_document("report.pdf")
 ```
 
-`extract_knowledge_graph=None` (default) and `True` keep the existing behavior. The
-opt-out ends with the ingestion that asked for it. On a LightRAG without
-`_process_extract_entities`, `extract_knowledge_graph=False` raises instead of
-silently building a graph.
+`extract_knowledge_graph=None` (default) and `True` keep the existing behavior.
+A cancelled ingestion raises `raganything.DocumentCancelledError`. Batch helpers
+keep going with the other files: `process_documents_with_rag_batch` reports the
+file as `"status": "cancelled"` and `process_folder_complete` lists it in its
+failed files. The cancelled document is marked failed with `"Cancelled by user"`
+and what it had already written is removed with `adelete_by_doc_id`. If LightRAG
+refuses that deletion because it is busy with other documents, the failed record is
+deleted in the background as soon as LightRAG accepts it (pending retries are
+dropped by `finalize_storages()`).
+
+The stages that wait on an LLM (entity extraction, multimodal captioning and
+extraction) and the parser return immediately on cancel, and their results are
+discarded; the other stages stop at their next checkpoint. Two things cannot be
+aborted from outside and end on their own, with their output discarded: the parser
+thread, and a request LightRAG's LLM workers already sent for entity extraction
+(bounded by LightRAG's LLM timeout). `cancel_document` never sets LightRAG's
+workspace-wide `cancellation_requested` flag.
+
+A cancelled ingestion only removes what it wrote itself. A document that was already
+indexed when the cancelled ingestion started (a resubmission) is left exactly as it
+was. Cancelling by full path or `doc_id` affects that one ingestion; a bare file name
+shared by different files (the same basename in different folders) raises
+`ValueError` instead of stopping both. Submitting a document again while the deletion
+of its earlier cancelled run is still deferred waits for that deletion first.
 
 #### 9. Deleting Documents
 
