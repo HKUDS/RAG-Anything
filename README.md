@@ -643,6 +643,8 @@ text_result_naive = await rag.aquery("Your question", mode="naive")
 sync_text_result = rag.query("Your question", mode="hybrid")
 ```
 
+To reorder retrieved chunks before generating the answer, see [Reranking retrieved chunks](docs/configuration_extensions.md#reranking-retrieved-chunks).
+
 **VLM Enhanced Queries** - Automatically analyze images in retrieved context using VLM:
 ```python
 # VLM enhanced query (automatically enabled when vision_model_func is provided)

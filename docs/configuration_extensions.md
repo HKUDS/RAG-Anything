@@ -10,6 +10,30 @@ model raises a configuration error; it does not mark raw metadata as a successfu
 model description. `check_mineru_installation()` remains a deprecated alias for
 `check_parser_installation()`.
 
+## Reranking retrieved chunks
+
+Pass an async `rerank_model_func` in `lightrag_kwargs` when creating
+`RAGAnything`. LightRAG uses it to reorder retrieved text chunks before building
+the answer context. For example, set `COHERE_API_KEY` in your environment to use
+LightRAG's Cohere adapter with your existing LLM and embedding functions:
+
+```python
+from lightrag.rerank import cohere_rerank
+from raganything import RAGAnything
+
+rag = RAGAnything(
+    llm_model_func=llm,
+    embedding_func=embeddings,
+    lightrag_kwargs={"rerank_model_func": cohere_rerank},
+)
+await rag.process_document_complete(file_path="handbook.pdf")
+answer = await rag.aquery("How do I request leave?", mode="naive", enable_rerank=True)
+```
+
+Use `enable_rerank=False` on an individual query to skip the reranker.
+If you pass an existing `LightRAG` instance to `RAGAnything`, configure
+`rerank_model_func` on that instance when you create it.
+
 ## ASR
 
 `RAGAnythingConfig(asr_mode="local")` keeps faster-whisper as the default.
