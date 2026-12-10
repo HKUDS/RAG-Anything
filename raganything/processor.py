@@ -1205,7 +1205,9 @@ class ProcessorMixin(
             force_multimodal_reprocess: If True, re-process multimodal items.
             include_layout_blocks: If True, keep v2 headers/footers.
             concurrency: Number of concurrent document ingestion tasks (default: 1).
-            continue_on_error: If True, log errors and continue batch on individual failures.
+            continue_on_error: If True, log errors and continue after individual failures.
+                Otherwise, stop starting imports after the first failure, let in-progress
+                imports finish, and raise the first error.
             **kwargs: Extra parameters passed to process_preprocessed_output.
 
         Returns:
@@ -1232,11 +1234,14 @@ class ProcessorMixin(
         if not doc_dirs:
             return []
 
-        results: list[tuple[str, tuple[list[dict[str, Any]], str]]] = []
+        first_error: Exception | None = None
         semaphore = asyncio.Semaphore(max(1, concurrency))
 
         async def _process_one(doc_dir: Path):
+            nonlocal first_error
             async with semaphore:
+                if first_error is not None:
+                    return None
                 self.logger.info(f"Ingesting preprocessed directory: {doc_dir.name}")
                 try:
                     res = await self.process_preprocessed_output(
@@ -1249,28 +1254,27 @@ class ProcessorMixin(
                         include_layout_blocks=include_layout_blocks,
                         **kwargs,
                     )
-                    return doc_dir.name, res, None
+                    return doc_dir.name, res
                 except Exception as exc:
                     self.logger.error(
                         f"Failed ingesting preprocessed directory {doc_dir.name}: {exc}"
                     )
-                    if not continue_on_error:
-                        raise
-                    return doc_dir.name, None, exc
+                    if not continue_on_error and first_error is None:
+                        first_error = exc
+                    return None
 
         if concurrency > 1 and len(doc_dirs) > 1:
-            tasks = [_process_one(d) for d in doc_dirs]
-            batch_outcomes = await asyncio.gather(*tasks, return_exceptions=False)
-            for folder_name, res, _err in batch_outcomes:
-                if res is not None:
-                    results.append((folder_name, res))
+            batch_outcomes = await asyncio.gather(*(_process_one(d) for d in doc_dirs))
         else:
+            batch_outcomes = []
             for doc_dir in doc_dirs:
-                folder_name, res, _err = await _process_one(doc_dir)
-                if res is not None:
-                    results.append((folder_name, res))
+                batch_outcomes.append(await _process_one(doc_dir))
+                if first_error is not None:
+                    break
 
-        return results
+        if first_error is not None:
+            raise first_error
+        return [outcome for outcome in batch_outcomes if outcome is not None]
 
     async def _process_multimodal_content_batch_type_aware(
         self, multimodal_items: list[dict[str, Any]], file_path: str, doc_id: str
