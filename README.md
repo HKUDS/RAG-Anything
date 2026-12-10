@@ -1077,6 +1077,26 @@ chunks and main multimodal entities without further extraction. Optional
 `max_parallel_modal_items` controls caption concurrency independently of LightRAG's
 document-insert limit. See [call-count controls](docs/batch_processing.md#reducing-multimodal-llm-call-count).
 
+#### 8b. Per-Document Graph Opt-Out
+
+With LightRAG 1.4.x, one pipeline serves every document in a workspace, so graph
+extraction cannot be turned off for a single document. RAG-Anything adds that,
+scoped to the document, without touching documents ingested concurrently.
+
+```python
+# Vector-only: text and multimodal chunks are embedded and stored for retrieval,
+# but no entities or relations are extracted or written to the graph.
+await rag.process_document_complete("report.pdf", extract_knowledge_graph=False)
+await rag.insert_content_list(content_list, "report.pdf", extract_knowledge_graph=False)
+await rag.process_folder_complete("docs/", extract_knowledge_graph=False)
+await rag.process_documents_with_rag_batch(["a.pdf", "b.pdf"], extract_knowledge_graph=False)
+```
+
+`extract_knowledge_graph=None` (default) and `True` keep the existing behavior. The
+opt-out ends with the ingestion that asked for it. On a LightRAG without
+`_process_extract_entities`, `extract_knowledge_graph=False` raises instead of
+silently building a graph.
+
 #### 9. Deleting Documents
 
 Use `adelete_by_doc_id` to perform a cascading deletion of a document across both LightRAG and RAG-Anything. Core graph, vector, and document-status deletion is delegated to `LightRAG.adelete_by_doc_id` first; RAG-Anything's internal multimodal completion cache, pre-registration placeholder (`doc-pre-<file_name>`), and optional parsed output directory on disk are cleaned up only after core deletion succeeds:
