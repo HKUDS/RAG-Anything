@@ -21,6 +21,7 @@ import time
 
 from tqdm import tqdm
 
+from .batch_inputs import iter_batch_candidates
 from .parse_options import PARSER_CACHE_KWARGS, relevant_parser_kwargs
 from .parser import get_parser
 
@@ -133,12 +134,19 @@ class BatchParser:
     def filter_supported_files(
         self, file_paths: List[str], recursive: bool = True
     ) -> List[str]:
+        """Filter explicit file and directory inputs by supported extensions."""
+        return self._filter_supported_files(file_paths, recursive)
+
+    def _filter_supported_files(
+        self, file_paths: List[str], recursive: bool, output_dir: Path | None = None
+    ) -> List[str]:
         """
         Filter file paths to only include supported file types
 
         Args:
             file_paths: List of file paths or directories
             recursive: Whether to search directories recursively
+            output_dir: Skip this directory when discovered inside an input directory
 
         Returns:
             List of supported file paths
@@ -163,22 +171,12 @@ class BatchParser:
                     self.logger.warning(f"Unsupported file type: {path}")
 
             elif path.is_dir():
-                if recursive:
-                    # Recursively find all files
-                    for file_path in path.rglob("*"):
-                        if (
-                            file_path.is_file()
-                            and file_path.suffix.lower() in supported_extensions
-                        ):
-                            add_supported_file(file_path)
-                else:
-                    # Only files in the directory (not subdirectories)
-                    for file_path in path.glob("*"):
-                        if (
-                            file_path.is_file()
-                            and file_path.suffix.lower() in supported_extensions
-                        ):
-                            add_supported_file(file_path)
+                for file_path in iter_batch_candidates(path, recursive, output_dir):
+                    if (
+                        file_path.is_file()
+                        and file_path.suffix.lower() in supported_extensions
+                    ):
+                        add_supported_file(file_path)
 
             else:
                 self.logger.warning(f"Path does not exist: {path}")
@@ -453,8 +451,17 @@ class BatchParser:
         """
         start_time = time.time()
 
-        # Filter to supported files
-        supported_files = self.filter_supported_files(file_paths, recursive)
+        # Subclasses can supply their own discovery using the public two-argument hook.
+        filter_files = self.filter_supported_files
+        if (
+            getattr(filter_files, "__func__", None)
+            is BatchParser.filter_supported_files
+        ):
+            supported_files = self._filter_supported_files(
+                file_paths, recursive, Path(output_dir)
+            )
+        else:
+            supported_files = filter_files(file_paths, recursive)
 
         if not supported_files:
             self.logger.warning("No supported files found to process")
