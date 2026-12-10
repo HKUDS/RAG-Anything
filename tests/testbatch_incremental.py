@@ -191,6 +191,88 @@ def test_incremental_batch_skips_unchanged_files(monkeypatch, tmp_path):
     assert fake_parser.processed_files == [str(first_doc)]
 
 
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_incremental_batch_excludes_nested_parser_output(
+    monkeypatch, tmp_path, dry_run
+):
+    batch_parser, fake_parser = _make_batch_parser(monkeypatch)
+    input_dir = tmp_path / "documents"
+    input_dir.mkdir()
+    source = input_dir / "source.txt"
+    source.write_text("Source document", encoding="utf-8")
+    output = input_dir / "generated" / "parsed"
+    parse_document = fake_parser.parse_document
+
+    def parse_with_output(file_path, output_dir, **kwargs):
+        content = parse_document(file_path, output_dir, **kwargs)
+        (Path(output_dir) / "result.md").write_text("Parsed output", encoding="utf-8")
+        return content
+
+    monkeypatch.setattr(fake_parser, "parse_document", parse_with_output)
+    first = batch_parser.process_batch([str(input_dir)], str(output), incremental=True)
+    assert first.successful_files == [str(source)]
+    (artifact,) = output.rglob("result.md")
+
+    new_source = output.parent / "new-source.md"
+    new_source.write_text("Another source document", encoding="utf-8")
+    second = batch_parser.process_batch(
+        [str(input_dir)], str(output), incremental=True, dry_run=dry_run
+    )
+
+    assert second.total_files == 2
+    assert second.successful_files == [str(new_source)]
+    assert second.skipped_files == [str(source)]
+
+    explicit = batch_parser.process_batch(
+        [str(input_dir), str(artifact)], str(output), dry_run=True
+    )
+    assert set(explicit.successful_files) == {
+        str(source),
+        str(new_source),
+        str(artifact),
+    }
+
+
+def test_recursive_batch_excludes_output_directory_with_different_case(
+    monkeypatch, tmp_path
+):
+    batch_parser, _ = _make_batch_parser(monkeypatch)
+    input_dir = tmp_path / "Documents"
+    output = input_dir / "Generated"
+    output.mkdir(parents=True)
+    (output / "parser-result.md").write_text("Parsed output", encoding="utf-8")
+    source = input_dir / "source.txt"
+    source.write_text("Source document", encoding="utf-8")
+    output_alias = tmp_path / "documents" / "generated"
+    if not output_alias.is_dir() or not output_alias.samefile(output):
+        pytest.skip("This test needs a case-insensitive filesystem")
+
+    result = batch_parser.process_batch(
+        [str(input_dir)], str(output_alias), dry_run=True
+    )
+
+    assert result.successful_files == [str(source)]
+
+
+def test_process_batch_respects_subclass_discovery_override(monkeypatch, tmp_path):
+    module, _ = _load_batch_parser_module(monkeypatch)
+    source = tmp_path / "source.txt"
+    source.write_text("Source document", encoding="utf-8")
+
+    class CustomBatchParser(module.BatchParser):
+        def filter_supported_files(self, file_paths, recursive=True):
+            assert file_paths == [str(tmp_path)]
+            assert not recursive
+            return [str(source)]
+
+    batch_parser = CustomBatchParser(show_progress=False)
+    result = batch_parser.process_batch(
+        [str(tmp_path)], str(tmp_path / "out"), recursive=False, dry_run=True
+    )
+
+    assert result.successful_files == [str(source)]
+
+
 def test_incremental_dry_run_reports_changed_and_skipped_files(monkeypatch, tmp_path):
     batch_parser, fake_parser = _make_batch_parser(monkeypatch)
     docs_dir = tmp_path / "docs"

@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import List, Dict, Any, Optional, TYPE_CHECKING
 import time
 
+from .batch_inputs import iter_batch_candidates
 from .batch_parser import BatchParser, BatchProcessingResult
 from .base import DocStatus
 
@@ -90,9 +91,8 @@ class BatchMixin:
             ext.lower() if ext.startswith(".") else f".{ext.lower()}"
             for ext in file_extensions
         }
-        candidates = (
-            folder_path_obj.rglob("*") if recursive else folder_path_obj.glob("*")
-        )
+        output_path = Path(output_dir)
+        candidates = iter_batch_candidates(folder_path_obj, recursive, output_path)
         files_to_process = [
             path
             for path in candidates
@@ -108,7 +108,6 @@ class BatchMixin:
         )
 
         # Create output directory if it doesn't exist
-        output_path = Path(output_dir)
         output_path.mkdir(parents=True, exist_ok=True)
 
         # Process files with controlled concurrency
