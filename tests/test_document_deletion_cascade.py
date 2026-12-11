@@ -600,6 +600,7 @@ async def test_adelete_by_doc_id_resolves_from_persisted_parse_cache_and_invalid
     source_file.write_bytes(b"%PDF-1.4 slides")
 
     custom_output = tmp_path / "custom_slides_out"
+    other_output = tmp_path / "other_slides_out"
     shared_parse_cache = InMemoryStorage()
 
     parse_calls = 0
@@ -610,8 +611,9 @@ async def test_adelete_by_doc_id_resolves_from_persisted_parse_cache_and_invalid
             parse_calls += 1
             target_dir = Parser._unique_output_dir(output_dir, pdf_path)
             target_dir.mkdir(parents=True, exist_ok=True)
-            (target_dir / "slide1.png").write_text("slide image")
-            return [{"type": "text", "text": "Slide deck content", "page_idx": 0}]
+            image = target_dir / "slide1.png"
+            image.write_bytes(b"slide image")
+            return [{"type": "image", "img_path": str(image), "page_idx": 0}]
 
     # First processor instance parses and populates shared_parse_cache
     lightrag = FakeLightRAG()
@@ -627,8 +629,14 @@ async def test_adelete_by_doc_id_resolves_from_persisted_parse_cache_and_invalid
     )
     actual_unique_dir = Parser._unique_output_dir(custom_output, source_file)
     assert actual_unique_dir.exists()
-    assert parse_calls == 1
-    assert len(shared_parse_cache.records) == 1
+    other_content, other_doc_id = await processor_1.parse_document(
+        file_path=str(source_file),
+        output_dir=str(other_output),
+    )
+    other_unique_dir = Parser._unique_output_dir(other_output, source_file)
+    assert other_unique_dir.exists()
+    assert doc_id != other_doc_id
+    assert parse_calls == 2
 
     # Simulate doc_status having only basename "slides.pdf" and a fresh processor instance
     lightrag.doc_status.records[doc_id] = {
@@ -636,6 +644,10 @@ async def test_adelete_by_doc_id_resolves_from_persisted_parse_cache_and_invalid
         "file_path": "slides.pdf",
     }
     cache.records[doc_id] = {"multimodal_processed": True}
+    lightrag.doc_status.records[other_doc_id] = {
+        "status": DocStatus.PROCESSED,
+        "file_path": "slides.pdf",
+    }
 
     processor_2 = DummyProcessor(
         lightrag, cache, tmp_path, parse_cache=shared_parse_cache
@@ -646,14 +658,18 @@ async def test_adelete_by_doc_id_resolves_from_persisted_parse_cache_and_invalid
     assert del_result["status"] == "success"
     assert del_result["media_files_deleted"] is True
     assert not actual_unique_dir.exists()
-    assert len(shared_parse_cache.records) == 0
+    assert other_unique_dir.exists()
+    assert other_doc_id in lightrag.doc_status.records
+    assert await processor_2.parse_document(
+        file_path=str(source_file), output_dir=str(other_output)
+    ) == (other_content, other_doc_id)
 
     # Re-parsing after media deletion must invoke the parser again to recreate the directory
     await processor_2.parse_document(
         file_path=str(source_file),
         output_dir=str(custom_output),
     )
-    assert parse_calls == 2
+    assert parse_calls == 3
     assert actual_unique_dir.exists()
 
 

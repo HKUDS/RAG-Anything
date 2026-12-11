@@ -110,13 +110,23 @@ class ProcessorMixin(
                 parser=self.config.parser,
             )
 
-        # Generate cache key based on file and configuration
-        cache_key = self._generate_cache_key(file_path, parse_method, **kwargs)
-
-        # Check cache first
-        cached_result = await self._get_cached_result(
-            cache_key, file_path, parse_method, **kwargs
-        )
+        legacy_cache_key = self._generate_cache_key(file_path, parse_method, **kwargs)
+        cache_key = legacy_cache_key
+        try:
+            output_base, _ = self._compute_parsed_output_dirs(file_path, output_dir)
+        except (OSError, RuntimeError, ValueError):
+            # Let the parser handle the output path and report any parse error.
+            cached_result = None
+        else:
+            cache_key = self._cache_key_for_output_dir(legacy_cache_key, output_base)
+            cached_result = await self._get_cached_result(
+                cache_key,
+                file_path,
+                parse_method,
+                output_base=output_base,
+                legacy_cache_key=legacy_cache_key,
+                parser_kwargs=kwargs,
+            )
         if cached_result is not None:
             content_list, doc_id = cached_result
             self._record_parsed_output_location(doc_id, file_path, output_dir)
