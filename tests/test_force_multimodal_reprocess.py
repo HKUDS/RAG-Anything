@@ -112,7 +112,7 @@ def _make_processor(processor_module, doc_status_records):
     )
     processor.callback_manager = None
 
-    async def fake_ensure_lightrag_initialized():
+    async def fake_ensure_lightrag_initialized(*, require_parser=True):
         return {"success": True}
 
     processor._ensure_lightrag_initialized = fake_ensure_lightrag_initialized
