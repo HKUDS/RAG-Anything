@@ -59,7 +59,7 @@ class MultimodalIngestMixin:
                 doc_id=doc_id,
             )
 
-        init_result = await self._ensure_lightrag_initialized()
+        init_result = await self._ensure_lightrag_initialized(require_parser=False)
         if not init_result or not init_result.get("success"):
             self.logger.error(
                 "LightRAG initialization failed; skipping multimodal processing"

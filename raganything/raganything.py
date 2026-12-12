@@ -402,16 +402,15 @@ class RAGAnything(QueryMixin, ProcessorMixin, BatchMixin):
             else:
                 self.logger.warning(f"Unknown config parameter: {key}")
 
-    async def _ensure_lightrag_initialized(self):
+    async def _ensure_lightrag_initialized(self, *, require_parser: bool = True):
         """Ensure LightRAG instance is initialized, create if necessary"""
         async with self._initialization_lock:
-            return await self._initialize_lightrag()
+            return await self._initialize_lightrag(require_parser=require_parser)
 
-    async def _initialize_lightrag(self):
+    async def _initialize_lightrag(self, *, require_parser: bool):
         """Initialize under the instance lock, leaving failed caches retryable."""
         try:
-            # Check parser installation first
-            if not self._parser_installation_checked:
+            if require_parser and not self._parser_installation_checked:
                 if not self.doc_parser.check_installation():
                     error_msg = self._parser_installation_error_message(
                         "Please install it using 'pip install' or 'uv pip install'."
