@@ -782,6 +782,32 @@ def _h_box(element: ET.Element) -> str:
     return _convert_children(_first_child(element, "e"))
 
 
+def _h_border_box(element: ET.Element) -> str:
+    # m:borderBox draws a box around its base. Word's "cancel" is a border
+    # box with all four sides hidden and a diagonal strike, so the sides and
+    # strikes in m:borderBoxPr decide the command.
+    body = _convert_children(_first_child(element, "e"))
+    pr = _first_child(element, "borderBoxPr")
+
+    def on(prop: str) -> bool:
+        child = _first_child(pr, prop) if pr is not None else None
+        if child is None:
+            return False
+        val = (child.get(_M + "val") or "on").strip().lower()
+        return val not in ("0", "off", "false")
+
+    hidden = all(on(side) for side in ("hideTop", "hideBot", "hideLeft", "hideRight"))
+    text = body if hidden else r"\boxed{" + body + "}"
+    up, down = on("strikeBLTR"), on("strikeTLBR")
+    if up and down:
+        return r"\xcancel{" + text + "}"
+    if up:
+        return r"\cancel{" + text + "}"
+    if down:
+        return r"\bcancel{" + text + "}"
+    return text
+
+
 def _h_phantom(element: ET.Element) -> str:
     return r"\phantom{" + _convert_children(_first_child(element, "e")) + "}"
 
@@ -821,6 +847,7 @@ _HANDLERS: Dict[str, Any] = {
     "limLow": _h_lim_low,
     "limUpp": _h_lim_upp,
     "box": _h_box,
+    "borderBox": _h_border_box,
     "phant": _h_phantom,
     "del": _h_removed,
     "moveFrom": _h_removed,

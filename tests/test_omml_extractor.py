@@ -413,6 +413,44 @@ class TestOmmlToLatex:
         # A separator before a closing brace is harmless math whitespace.
         assert omml_to_latex(elem).replace(" ", "") == r"\frac{\infty}{x}"
 
+    @pytest.mark.parametrize(
+        ("border_box_pr", "expected"),
+        [
+            ("", r"\boxed{x}"),
+            ("<m:borderBoxPr/>", r"\boxed{x}"),
+            ('<m:borderBoxPr><m:hideTop m:val="1"/></m:borderBoxPr>', r"\boxed{x}"),
+            ("<m:borderBoxPr><m:strikeBLTR/></m:borderBoxPr>", r"\cancel{\boxed{x}}"),
+            (
+                "<m:borderBoxPr><m:hideTop/><m:hideBot/><m:hideLeft/><m:hideRight/>"
+                "<m:strikeBLTR/></m:borderBoxPr>",
+                r"\cancel{x}",
+            ),
+            (
+                "<m:borderBoxPr><m:hideTop/><m:hideBot/><m:hideLeft/><m:hideRight/>"
+                "<m:strikeTLBR/></m:borderBoxPr>",
+                r"\bcancel{x}",
+            ),
+            (
+                "<m:borderBoxPr><m:hideTop/><m:hideBot/><m:hideLeft/><m:hideRight/>"
+                '<m:strikeBLTR/><m:strikeTLBR m:val="1"/></m:borderBoxPr>',
+                r"\xcancel{x}",
+            ),
+            (
+                '<m:borderBoxPr><m:strikeBLTR m:val="0"/></m:borderBoxPr>',
+                r"\boxed{x}",
+            ),
+        ],
+    )
+    def test_border_box_draws_its_sides_and_strikes(self, border_box_pr, expected):
+        # Word's cancel is a border box with hidden sides and a strike; the
+        # box and the strike were both dropped, so a cancelled term read as
+        # a term that stays.
+        elem = _wrap_in_omath(
+            f"<m:borderBox>{border_box_pr}"
+            "<m:e><m:r><m:t>x</m:t></m:r></m:e></m:borderBox>"
+        )
+        assert omml_to_latex(elem) == expected
+
 
 def test_symbol_boundaries_survive_docx_extraction_and_enrichment(tmp_path):
     source = tmp_path / "relations.docx"
