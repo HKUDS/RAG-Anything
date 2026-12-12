@@ -117,10 +117,27 @@ async def test_custom_parser_handles_python_options_without_reusing_results(tmp_
             return [{"type": "text", "text": type(selection).__name__}]
 
     processor.doc_parser = OptionParser()
-    for selection, expected in (([1], "list"), ((1,), "tuple"), (float("nan"), "float")):
+    for selection, expected in (
+        ([1], "list"),
+        ((1,), "tuple"),
+        (float("nan"), "float"),
+    ):
         content, _ = await processor.parse_document(str(document), selection=selection)
         assert content[0]["text"] == expected
     assert processor.parse_cache.entries == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parser_name", [None, ""])
+async def test_default_parser_keeps_builtin_cache_options(tmp_path, parser_name):
+    processor = _make_processor(tmp_path)
+    processor.config.parser = parser_name
+    document = tmp_path / "report.txt"
+    document.write_text("report", encoding="utf-8")
+
+    first = await processor.parse_document(str(document))
+    assert await processor.parse_document(str(document), unrelated=True) == first
+    assert processor.doc_parser.calls == 1
 
 
 @pytest.mark.asyncio

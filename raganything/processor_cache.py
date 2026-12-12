@@ -82,7 +82,8 @@ class ProcessorCacheMixin:
         if getattr(self.config, "merge_continued_tables", False):
             config_dict["merge_continued_tables"] = True
 
-        if self.config.parser.strip().lower() in SUPPORTED_PARSERS:
+        parser_name = (self.config.parser or "mineru").strip().lower()
+        if parser_name in SUPPORTED_PARSERS:
             config_dict.update(self._relevant_parser_kwargs(kwargs))
         else:
             # Plugins define their own options. Keep even the empty option set
