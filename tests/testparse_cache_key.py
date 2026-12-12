@@ -81,6 +81,66 @@ async def test_parse_cache_reuses_unchanged_file(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_custom_parser_options_select_distinct_cached_content(tmp_path):
+    processor = _make_processor(tmp_path)
+    document = tmp_path / "report.txt"
+    document.write_text("summary\ndetails", encoding="utf-8")
+
+    class SectionParser:
+        calls = 0
+
+        def parse_document(self, file_path, section, **kwargs):
+            self.calls += 1
+            lines = Path(file_path).read_text(encoding="utf-8").splitlines()
+            return [{"type": "text", "text": lines[section]}]
+
+    processor.doc_parser = SectionParser()
+    first = await processor.parse_document(str(document), section=0)
+    second = await processor.parse_document(str(document), section=1)
+    repeated = await processor.parse_document(str(document), section=1)
+
+    assert first[0][0]["text"] == "summary"
+    assert second[0][0]["text"] == "details"
+    assert first[1] != second[1]
+    assert repeated == second
+    assert processor.doc_parser.calls == 2
+
+
+@pytest.mark.asyncio
+async def test_custom_parser_handles_python_options_without_reusing_results(tmp_path):
+    processor = _make_processor(tmp_path)
+    document = tmp_path / "report.txt"
+    document.write_text("source", encoding="utf-8")
+
+    class OptionParser:
+        def parse_document(self, file_path, selection, **kwargs):
+            return [{"type": "text", "text": type(selection).__name__}]
+
+    processor.doc_parser = OptionParser()
+    for selection, expected in (
+        ([1], "list"),
+        ((1,), "tuple"),
+        (float("nan"), "float"),
+    ):
+        content, _ = await processor.parse_document(str(document), selection=selection)
+        assert content[0]["text"] == expected
+    assert processor.parse_cache.entries == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parser_name", [None, ""])
+async def test_default_parser_keeps_builtin_cache_options(tmp_path, parser_name):
+    processor = _make_processor(tmp_path)
+    processor.config.parser = parser_name
+    document = tmp_path / "report.txt"
+    document.write_text("report", encoding="utf-8")
+
+    first = await processor.parse_document(str(document))
+    assert await processor.parse_document(str(document), unrelated=True) == first
+    assert processor.doc_parser.calls == 1
+
+
+@pytest.mark.asyncio
 async def test_table_continuation_setting_invalidates_parse_cache(tmp_path):
     processor = _make_processor(tmp_path)
     document = tmp_path / "report.txt"
