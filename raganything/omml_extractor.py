@@ -644,7 +644,21 @@ def _h_delimiter(element: ET.Element) -> str:
         if sep_elem is not None:
             sep = sep_elem.get(_M + "val", sep)
     inner = sep.join(_convert_children(e) for e in _children_by_tag(element, "e"))
-    return _delim_to_latex(beg) + inner + _delim_to_latex(end)
+    opening = _delim_to_latex(beg)
+    closing = _delim_to_latex(end)
+    # \langle, \lfloor, \lceil and their closing forms are control words, which
+    # consume the ASCII letters after them: ⟨x⟩ would read "\langlex". Separate
+    # them as _escape_text does for symbols; whatever follows the closing one
+    # is in another node, so it is always separated.
+    if (
+        opening[:1] == "\\"
+        and opening[-1:].isalpha()
+        and re.match(r"[A-Za-z]", inner[:1])
+    ):
+        opening += " "
+    if closing[:1] == "\\" and closing[-1:].isalpha():
+        closing += " "
+    return opening + inner + closing
 
 
 def _delim_to_latex(ch: str) -> str:
@@ -691,8 +705,10 @@ def _h_eq_array(element: ET.Element) -> str:
 
 def _h_bar(element: ET.Element) -> str:
     # m:bar — accent bar; pos="top" → overline, pos="bot" → underline.
+    # Without m:pos, Office draws the bar at the bottom ([MS-OE376], note on
+    # ECMA-376 Part 4 7.1.2.84 pos; the standard itself says top).
     pr = _first_child(element, "barPr")
-    pos = "top"
+    pos = "bot"
     if pr is not None:
         pos_elem = _first_child(pr, "pos")
         if pos_elem is not None:
@@ -728,13 +744,15 @@ def _h_group_chr(element: ET.Element) -> str:
     # m:groupChr — group expression with a character on top or bottom (e.g.
     # an over-brace). We emit the most common forms and fall through.
     pr = _first_child(element, "groupChrPr")
-    chr_val = ""
+    # ECMA-376 groupChrPr: when m:chr is omitted the character is U+23DF
+    # (BOTTOM CURLY BRACKET), placed at the bottom.
+    chr_val = "\u23df"
     pos = "top"
     if pr is not None:
         chr_elem = _first_child(pr, "chr")
         pos_elem = _first_child(pr, "pos")
         if chr_elem is not None:
-            chr_val = chr_elem.get(_M + "val", "")
+            chr_val = chr_elem.get(_M + "val", chr_val)
         if pos_elem is not None:
             pos = pos_elem.get(_M + "val", pos)
     base = _first_child(element, "e")
