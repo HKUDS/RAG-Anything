@@ -76,6 +76,42 @@ class TestOmmlToLatex:
         )
         assert omml_to_latex(elem) == r"\frac{a}{b}"
 
+    @pytest.mark.parametrize(
+        ("fraction_type", "expected"),
+        [
+            ("bar", r"\frac{n}{k}"),
+            ("noBar", r"\genfrac{}{}{0pt}{}{n}{k}"),
+        ],
+    )
+    def test_fraction_type(self, fraction_type, expected):
+        # Word's binomial coefficient is a no-bar fraction: as \frac it read
+        # as n/k.
+        elem = _wrap_in_omath(
+            "<m:f>"
+            f'<m:fPr><m:type m:val="{fraction_type}"/></m:fPr>'
+            "<m:num><m:r><m:t>n</m:t></m:r></m:num>"
+            "<m:den><m:r><m:t>k</m:t></m:r></m:den>"
+            "</m:f>"
+        )
+        assert omml_to_latex(elem) == expected
+
+    @pytest.mark.parametrize(
+        ("phant_pr", "expected"),
+        [
+            ("", "x"),
+            ("<m:phantPr/>", "x"),
+            ("<m:phantPr><m:show/></m:phantPr>", "x"),
+            ('<m:phantPr><m:show m:val="1"/></m:phantPr>', "x"),
+            ('<m:phantPr><m:show m:val="0"/></m:phantPr>', r"\phantom{x}"),
+            ('<m:phantPr><m:show m:val="off"/></m:phantPr>', r"\phantom{x}"),
+        ],
+    )
+    def test_phantom_shows_its_base_unless_hidden(self, phant_pr, expected):
+        elem = _wrap_in_omath(
+            f"<m:phant>{phant_pr}<m:e><m:r><m:t>x</m:t></m:r></m:e></m:phant>"
+        )
+        assert omml_to_latex(elem) == expected
+
     def test_superscript(self):
         elem = _wrap_in_omath(
             "<m:sSup>"

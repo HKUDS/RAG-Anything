@@ -469,7 +469,14 @@ def _h_text(element: ET.Element) -> str:
 def _h_fraction(element: ET.Element) -> str:
     num = _first_child(element, "num")
     den = _first_child(element, "den")
-    return r"\frac{" + _convert_children(num) + "}{" + _convert_children(den) + "}"
+    # m:fPr/m:type noBar stacks the two parts with no line between them:
+    # Word's binomial coefficient is one inside parentheses.
+    cmd = r"\frac"
+    pr = _first_child(element, "fPr")
+    type_elem = _first_child(pr, "type") if pr is not None else None
+    if type_elem is not None and type_elem.get(_M + "val") == "noBar":
+        cmd = r"\genfrac{}{}{0pt}{}"
+    return cmd + "{" + _convert_children(num) + "}{" + _convert_children(den) + "}"
 
 
 def _h_superscript(element: ET.Element) -> str:
@@ -783,7 +790,17 @@ def _h_box(element: ET.Element) -> str:
 
 
 def _h_phantom(element: ET.Element) -> str:
-    return r"\phantom{" + _convert_children(_first_child(element, "e")) + "}"
+    # A phantom shows its base unless m:phantPr/m:show is off: Word writes
+    # one with the base shown for \smash-like spacing, and only show off is
+    # \phantom (the space kept, the base hidden).
+    body = _convert_children(_first_child(element, "e"))
+    pr = _first_child(element, "phantPr")
+    show = _first_child(pr, "show") if pr is not None else None
+    if show is not None:
+        val = (show.get(_M + "val") or "on").strip().lower()
+        if val in ("0", "off", "false"):
+            return r"\phantom{" + body + "}"
+    return body
 
 
 def _h_removed(element: ET.Element) -> str:
