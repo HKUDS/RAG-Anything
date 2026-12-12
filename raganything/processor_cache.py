@@ -18,7 +18,7 @@ from lightrag.utils import compute_mdhash_id
 
 from raganything.asset_urls import MEDIA_PATH_FIELDS
 from raganything.parse_options import relevant_parser_kwargs
-from raganything.parser import Parser
+from raganything.parser import SUPPORTED_PARSERS, Parser
 from raganything.utils import resolve_document_images
 
 AUDIO_FILE_EXTENSIONS = frozenset(
@@ -63,7 +63,7 @@ class ProcessorCacheMixin:
 
     def _generate_cache_key(
         self, file_path: Path, parse_method: str = None, **kwargs
-    ) -> str:
+    ) -> str | None:
         """
         Generate cache key based on file content, path, and parsing configuration
 
@@ -73,22 +73,40 @@ class ProcessorCacheMixin:
             **kwargs: Additional parser parameters
 
         Returns:
-            str: Cache key for the file and configuration
+            Cache key, or None if plugin options cannot be keyed reliably
         """
-        mtime = file_path.stat().st_mtime
-
         config_dict = {
-            "file_path": str(file_path.absolute()),
-            "mtime": mtime,
-            "file_sha256": self._file_content_fingerprint(file_path),
             "parser": self.config.parser,
             "parse_method": parse_method or self.config.parse_method,
         }
         if getattr(self.config, "merge_continued_tables", False):
             config_dict["merge_continued_tables"] = True
 
-        config_dict.update(self._relevant_parser_kwargs(kwargs))
+        if self.config.parser.strip().lower() in SUPPORTED_PARSERS:
+            config_dict.update(self._relevant_parser_kwargs(kwargs))
+        else:
+            # Plugins define their own options. Keep even the empty option set
+            # distinct from legacy keys that ignored plugin-specific values.
+            # JSON conflates some Python types (e.g. lists and tuples). Only
+            # reuse options whose scalar type and value survive encoding.
+            if any(
+                type(value) not in (str, int, float, bool, type(None))
+                for value in kwargs.values()
+            ):
+                return None
+            try:
+                options = json.dumps(
+                    list(kwargs.items()), ensure_ascii=False, allow_nan=False
+                ).encode("utf-8")
+            except ValueError:
+                return None
+            config_dict["custom_parser_options"] = hashlib.sha256(options).hexdigest()
 
+        config_dict.update(
+            file_path=str(file_path.absolute()),
+            mtime=file_path.stat().st_mtime,
+            file_sha256=self._file_content_fingerprint(file_path),
+        )
         config_str = json.dumps(config_dict, sort_keys=True)
         return hashlib.md5(config_str.encode()).hexdigest()
 
@@ -121,7 +139,7 @@ class ProcessorCacheMixin:
         return compute_mdhash_id(content_signature, prefix="doc-")
 
     async def _get_cached_result(
-        self, cache_key: str, file_path: Path, parse_method: str = None, **kwargs
+        self, cache_key: str | None, file_path: Path, parse_method: str = None, **kwargs
     ) -> tuple[list[dict[str, Any]], str] | None:
         """
         Get cached parsing result if available and valid
@@ -135,7 +153,7 @@ class ProcessorCacheMixin:
         Returns:
             tuple[List[Dict[str, Any]], str] | None: (content_list, doc_id) or None if not found/invalid
         """
-        if not hasattr(self, "parse_cache") or self.parse_cache is None:
+        if cache_key is None or getattr(self, "parse_cache", None) is None:
             return None
 
         try:
@@ -324,7 +342,7 @@ class ProcessorCacheMixin:
 
     async def _store_cached_result(
         self,
-        cache_key: str,
+        cache_key: str | None,
         content_list: list[dict[str, Any]],
         doc_id: str,
         file_path: Path,
@@ -343,7 +361,7 @@ class ProcessorCacheMixin:
             **kwargs: Additional parser parameters
         """
         output_dir = kwargs.pop("output_dir", None)
-        if not hasattr(self, "parse_cache") or self.parse_cache is None:
+        if cache_key is None or getattr(self, "parse_cache", None) is None:
             return
 
         try:
