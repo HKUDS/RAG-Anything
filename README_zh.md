@@ -625,6 +625,8 @@ text_result_naive = await rag.aquery("你的问题", mode="naive")
 sync_text_result = rag.query("你的问题", mode="hybrid")
 ```
 
+如需在生成回答前对检索到的文本块重新排序，请参阅[配置重排序器](docs/configuration_extensions.md#reranking-retrieved-chunks)。
+
 **VLM增强查询** - 使用VLM自动分析检索上下文中的图像：
 ```python
 # VLM增强查询（当提供vision_model_func时自动启用）
