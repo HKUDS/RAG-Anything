@@ -392,7 +392,7 @@ def _table_numbers(labels: List[str]) -> set[str]:
         for label in labels
         if (
             match := re.search(
-                r"(?:\btable|表)\s*(\d+(?:[.-]\d+)*(?:[a-z](?![a-z]))?)", label, re.I
+                r"(?:table|表)\s*(\d+(?:[.-]\d+)*(?:[a-z](?![a-z]))?)", label, re.I
             )
         )
     }

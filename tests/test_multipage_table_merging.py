@@ -236,14 +236,23 @@ def test_same_page_or_unlabelled_tables_remain_separate():
     assert len(merge_continued_tables([table, {**table, "page_idx": 1}])) == 2
 
 
-def test_different_numbered_table_does_not_continue_previous_table():
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        ("Table 1", "Table 2 (continued)"),
+        ("_Table 1_", "Table 2 (continued)"),
+        ("Table 1", "_Table 2 (continued)_"),
+        ("附Table 1", "附Table 2 (continued)"),
+    ],
+)
+def test_different_numbered_table_does_not_continue_previous_table(first, second):
     table = {
         "type": "table",
         "table_body": "| A | B |\n|---|---|\n|1|2|",
         "page_idx": 0,
-        "table_caption": ["Table 1"],
+        "table_caption": [first],
     }
-    other = {**table, "page_idx": 1, "table_caption": ["Table 2 (continued)"]}
+    other = {**table, "page_idx": 1, "table_caption": [second]}
     assert len(merge_continued_tables([table, other])) == 2
 
 
