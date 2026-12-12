@@ -248,6 +248,64 @@ def test_different_numbered_table_does_not_continue_previous_table():
 
 
 @pytest.mark.parametrize(
+    ("caption", "label", "next_caption"),
+    [
+        ("Table 1", "Table 2 (continued)", ""),
+        ("Table 1", "Table 2 (cont.)", "Table 1 (continued)"),
+        ("表 1", "表 2（续）", "续表"),
+        ("Table 1a", "Table 1b (continued)", ""),
+        ("Table 2.1", "Table 2.2 (continued)", ""),
+    ],
+)
+def test_conflicting_continuation_text_preserves_both_tables(
+    caption, label, next_caption
+):
+    first = {
+        "type": "table",
+        "table_body": "| A | B |\n|---|---|\n|1|2|",
+        "page_idx": 0,
+        "table_caption": [caption],
+    }
+    marker = {"type": "text", "text": label, "page_idx": 1}
+    second = {
+        "type": "table",
+        "table_body": "| A | B |\n|---|---|\n|3|4|",
+        "page_idx": 1,
+    }
+    if next_caption:
+        second["table_caption"] = [next_caption]
+    blocks = [first, marker, second]
+    assert merge_continued_tables(blocks) == blocks
+
+
+def test_consumed_label_constrains_only_its_own_table():
+    def table(page):
+        return {
+            "type": "table",
+            "table_body": f"| A | B |\n|---|---|\n|{page}|2|",
+            "page_idx": page,
+        }
+
+    def label(number, page):
+        return {"type": "text", "text": f"Table {number} (continued)", "page_idx": page}
+
+    conflict = label(2, 2)
+    blocks = [
+        table(0),
+        label(1, 1),
+        table(1),
+        conflict,
+        table(2),
+        label(2, 3),
+        table(3),
+    ]
+    first, marker, second = merge_continued_tables(blocks)
+    assert (first["page_idx"], first["page_idx_end"]) == (0, 1)
+    assert marker == conflict
+    assert (second["page_idx"], second["page_idx_end"]) == (2, 3)
+
+
+@pytest.mark.parametrize(
     ("caption", "continued_caption"),
     [
         ("Table 1", "Table 1 (cont.)"),

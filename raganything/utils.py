@@ -385,22 +385,23 @@ def _try_merge_html_tables(prev_body: str, curr_body: str) -> Optional[str]:
     return None
 
 
+def _table_numbers(labels: List[str]) -> set[str]:
+    """Read explicit identifiers from captions or standalone continuation labels."""
+    return {
+        match.group(1).lower()
+        for label in labels
+        if (
+            match := re.search(
+                r"(?:\btable|表)\s*(\d+(?:[.-]\d+)*(?:[a-z](?![a-z]))?)", label, re.I
+            )
+        )
+    }
+
+
 def _can_merge_table_captions(
     prev_captions: List[str], curr_captions: List[str]
 ) -> bool:
     """Return False if curr_captions introduces a different explicit table title."""
-    previous_ids = {
-        m.group(1)
-        for caption in prev_captions
-        if (m := re.search(r"(?:table|表)\s*(\d+)", caption, re.IGNORECASE))
-    }
-    current_ids = {
-        m.group(1)
-        for caption in curr_captions
-        if (m := re.search(r"(?:table|表)\s*(\d+)", caption, re.IGNORECASE))
-    }
-    if previous_ids and current_ids and previous_ids.isdisjoint(current_ids):
-        return False
     if not curr_captions:
         return True
     if all(_is_continuation_caption(c) for c in curr_captions):
@@ -430,7 +431,7 @@ def merge_continued_tables(content_list: List[Dict[str, Any]]) -> List[Dict[str,
     2. All intervening items in ``content_list`` are empty text blocks or continuation
        markers (e.g. ``"Table 1 (continued)"``, ``"续表"``).
     3. A caption or intervening label explicitly marks continuation.
-       The second table does not carry a conflicting table caption (e.g. ``"Table 2"``).
+       Explicit table numbers in captions and intervening labels must agree.
     4. Their table bodies (HTML ``<table>`` or Markdown pipe tables) have matching
        column counts. Repeated header rows at the top of the continuation table
        are automatically deduplicated.
@@ -444,6 +445,10 @@ def merge_continued_tables(content_list: List[Dict[str, Any]]) -> List[Dict[str,
         dict(item) if isinstance(item, dict) else item for item in content_list
     ]
 
+    # A standalone label disappears after a merge, but its number still
+    # constrains the next page of the same table.
+    merged_table = None
+    merged_numbers: set[str] = set()
     i = 0
     while i < len(result):
         item = result[i]
@@ -491,7 +496,12 @@ def merge_continued_tables(content_list: List[Dict[str, Any]]) -> List[Dict[str,
         if not any(_is_continuation_caption(text) for text in markers):
             i += 1
             continue
-        if not _can_merge_table_captions(prev_captions, curr_captions):
+        numbers = _table_numbers(prev_captions + markers)
+        if item is merged_table:
+            numbers.update(merged_numbers)
+        if len(numbers) > 1 or not _can_merge_table_captions(
+            prev_captions, curr_captions
+        ):
             i += 1
             continue
 
@@ -543,6 +553,7 @@ def merge_continued_tables(content_list: List[Dict[str, Any]]) -> List[Dict[str,
 
         # Remove the ignorable intervening blocks and the merged continuation table,
         # then stay at index i so 3+ page tables continue merging seamlessly.
+        merged_table, merged_numbers = item, numbers
         del result[i + 1 : j + 1]
 
     return result
