@@ -778,7 +778,12 @@ class MultimodalIngestMixin:
             existing_chunks_count = current_doc_status.get("chunks_count", 0)
 
             already_listed = set(existing_chunks_list)
-            new_chunk_ids = [cid for cid in chunk_ids if cid not in already_listed]
+            new_chunk_ids = []
+            for cid in chunk_ids:
+                if cid not in already_listed:
+                    already_listed.add(cid)
+                    new_chunk_ids.append(cid)
+
             if not new_chunk_ids:
                 self.logger.debug(
                     f"All {len(chunk_ids)} multimodal chunks already listed "

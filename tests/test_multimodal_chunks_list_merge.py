@@ -134,6 +134,21 @@ def test_partial_overlap_appends_only_missing_ids():
     assert record["chunks_count"] == 3
 
 
+def test_repeated_ids_in_one_batch_are_counted_once_in_first_seen_order():
+    processor = DummyProcessor()
+    processor.lightrag.doc_status.records["doc-1"] = _record(["chunk-a"])
+
+    asyncio.run(
+        processor._update_doc_status_with_chunks_type_aware(
+            "doc-1", ["chunk-c", "chunk-a", "chunk-b", "chunk-c"]
+        )
+    )
+
+    record = processor.lightrag.doc_status.records["doc-1"]
+    assert record["chunks_list"] == ["chunk-a", "chunk-c", "chunk-b"]
+    assert record["chunks_count"] == 3
+
+
 def test_missing_record_warns_instead_of_silently_skipping():
     processor = DummyProcessor()
 
