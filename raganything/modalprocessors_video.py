@@ -165,8 +165,16 @@ class VideoModalProcessor(BaseModalProcessor):
         if max_windows is not None and max_windows < 1:
             raise ValueError("max_windows must be greater than zero")
 
-        self.whisper_model_name = whisper_model or os.environ.get(
-            "WHISPER_MODEL", "base"
+        # Keep the raw whisper_model argument separate so lazy AudioModalProcessor
+        # creation does not mistake the local "base" fallback for an explicit
+        # whisper_model override in online/local/custom ASR modes.
+        self._whisper_model = whisper_model
+        env_asr_model = os.environ.get("ASR_MODEL", "").strip()
+        self.whisper_model_name = (
+            whisper_model
+            or (asr_model if asr_model else None)
+            or (env_asr_model if env_asr_model else None)
+            or os.environ.get("WHISPER_MODEL", "base")
         )
         self.whisper_device = whisper_device
         self.whisper_compute_type = whisper_compute_type
@@ -195,7 +203,7 @@ class VideoModalProcessor(BaseModalProcessor):
             self._audio_processor = AudioModalProcessor(
                 lightrag=self.lightrag,
                 modal_caption_func=self.modal_caption_func,
-                whisper_model=self.whisper_model_name,
+                whisper_model=self._whisper_model,
                 whisper_device=self.whisper_device,
                 whisper_compute_type=self.whisper_compute_type,
                 language=self.language,
