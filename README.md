@@ -1093,7 +1093,8 @@ await rag.process_documents_with_rag_batch(["a.pdf", "b.pdf"], extract_knowledge
 ```
 
 `extract_knowledge_graph=None` (default) and `True` keep the existing behavior. The
-opt-out ends with the ingestion that asked for it. On a LightRAG without
+opt-out survives automatic retries and workspace restarts. Deleting the document
+clears it, so re-indexing with defaults builds the graph. On a LightRAG without
 `_process_extract_entities`, `extract_knowledge_graph=False` raises instead of
 silently building a graph.
 

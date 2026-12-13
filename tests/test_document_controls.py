@@ -2,7 +2,9 @@
 
 import asyncio
 import atexit
+import multiprocessing
 import uuid
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -37,8 +39,7 @@ class LlmState:
         return self.gates[marker]
 
 
-@pytest.fixture
-def llm():
+def make_llm():
     """Extracts one entity per document: ALPHA from "alpha" text, BETA from "beta"."""
     state = LlmState()
 
@@ -70,7 +71,16 @@ def llm():
 
 
 @pytest.fixture
+def llm():
+    return make_llm()
+
+
+@pytest.fixture
 def rag(tmp_path, monkeypatch, llm):
+    return make_rag(tmp_path, monkeypatch, llm, f"controls-{uuid.uuid4().hex}")
+
+
+def make_rag(tmp_path, monkeypatch, llm, workspace):
     monkeypatch.setattr(MineruParser, "check_installation", lambda self: True)
     return RAGAnything(
         config=RAGAnythingConfig(
@@ -81,7 +91,7 @@ def rag(tmp_path, monkeypatch, llm):
         llm_model_func=llm,
         embedding_func=EmbeddingFunc(embedding_dim=8, max_token_size=8192, func=embed),
         lightrag_kwargs={
-            "workspace": f"controls-{uuid.uuid4().hex}",
+            "workspace": workspace,
             "tokenizer": Tokenizer("synthetic", Codec()),
             "entity_extract_max_gleaning": 0,
         },
@@ -150,7 +160,7 @@ async def test_default_still_builds_graph_and_flag_is_per_document(rag, llm):
         assert await has_node(rag, "BETA")
         assert not await has_node(rag, "ALPHA")
         assert await chunk_count(rag, "doc-a") >= 1
-        # The opt-out ends with the ingestion: re-ingesting later is a graph run.
+        # Deletion clears the opt-out: re-ingesting later is a graph run.
         await rag.lightrag.adelete_by_doc_id("doc-a")
         await rag.insert_content_list(text("alpha"), "a.pdf", doc_id="doc-a")
         assert await has_node(rag, "ALPHA")
@@ -204,3 +214,63 @@ def test_the_opt_out_ends_with_its_own_ingestion():
     vector.close()
     assert not is_vector_only(owner.lightrag, "doc-1")
     graph.close()
+
+
+async def fail_vector_insert(rag):
+    await rag._ensure_lightrag_initialized()
+    with patch.object(
+        rag.lightrag.chunks_vdb, "upsert", side_effect=RuntimeError("vector outage")
+    ):
+        with pytest.raises(RuntimeError, match="vector outage"):
+            await rag.insert_content_list(
+                text("alpha"), "a.pdf", doc_id="doc-a", extract_knowledge_graph=False
+            )
+    assert (await rag.lightrag.doc_status.get_by_id("doc-a"))[
+        "status"
+    ] == DocStatus.FAILED
+    assert rag.llm_model_func.state.extractions == []
+
+
+def fail_in_child(tmp_path, workspace):
+    async def run():
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            rag = make_rag(tmp_path, monkeypatch, make_llm(), workspace)
+            try:
+                await fail_vector_insert(rag)
+            finally:
+                await close(rag)
+
+    asyncio.run(run())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restart", [False, True])
+async def test_vector_only_automatic_retry(rag, llm, tmp_path, restart):
+    try:
+        if restart:
+            child = multiprocessing.get_context("spawn").Process(
+                target=fail_in_child, args=(tmp_path, rag.lightrag_kwargs["workspace"])
+            )
+            child.start()
+            child.join(90)
+            if child.is_alive():
+                child.terminate()
+                child.join()
+            assert child.exitcode == 0
+        else:
+            await fail_vector_insert(rag)
+
+        await rag.insert_content_list(text("beta"), "b.pdf", doc_id="doc-b")
+        for doc_id in ("doc-a", "doc-b"):
+            status = await rag.lightrag.doc_status.get_by_id(doc_id)
+            assert status["status"] == DocStatus.PROCESSED
+            assert await chunk_count(rag, doc_id) >= 1
+        assert llm.state.extractions == ["BETA"]
+        assert await has_node(rag, "BETA")
+        assert not await has_node(rag, "ALPHA")
+
+        await rag.lightrag.adelete_by_doc_id("doc-a")
+        await rag.insert_content_list(text("alpha"), "a.pdf", doc_id="doc-a")
+        assert await has_node(rag, "ALPHA")
+    finally:
+        await close(rag)

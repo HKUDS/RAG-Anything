@@ -9,9 +9,9 @@ A *vector-only* document has its chunks embedded and stored as usual, but its
 chunks are filtered out before entity/relation extraction, so nothing is
 written to the graph for it.
 
-State lives on the LightRAG instance, so every ``RAGAnything`` object that
-shares it (and every concurrent ingestion) sees the same controls. Every
-ingestion is one :class:`Ingestion`; the opt-out ends with it.
+Live registrations belong to the LightRAG instance, so every ``RAGAnything`` object that
+shares it (and every concurrent ingestion) sees the same controls. The opt-out
+also lives in document status metadata until LightRAG deletes the record.
 """
 
 from __future__ import annotations
@@ -19,6 +19,7 @@ from __future__ import annotations
 from typing import Any
 
 
+_VECTOR_ONLY = "raganything_vector_only"
 _ATTR = "_raganything_document_controls"
 
 
@@ -63,11 +64,46 @@ def _install_extraction_hook(lightrag: Any) -> bool:
     if original is None:  # not a LightRAG this hook knows how to guard
         return False
 
+    status = getattr(lightrag, "doc_status", None)
+
+    async def stored_opt_out(doc_id: str) -> bool:
+        if status is None:
+            return False
+        record = await status.get_by_id(doc_id)
+        return bool(record and (record.get("metadata") or {}).get(_VECTOR_ONLY))
+
+    if status is not None:
+        upsert = status.upsert
+
+        async def preserve_opt_out(data):
+            # LightRAG 1.4 replaces metadata even when resetting FAILED to PENDING.
+            # Write the flag with the status itself so deletion clears both.
+            records = data.copy()
+            for doc_id, record in data.items():
+                if is_vector_only(lightrag, doc_id) or await stored_opt_out(doc_id):
+                    records[doc_id] = {
+                        **record,
+                        "metadata": {
+                            **(record.get("metadata") or {}),
+                            _VECTOR_ONLY: True,
+                        },
+                    }
+            return await upsert(records)
+
+        status.upsert = preserve_opt_out
+
     async def guarded(chunks: dict[str, Any], *args: Any, **kwargs: Any) -> list:
+        doc_ids = {chunk.get("full_doc_id") for chunk in chunks.values()}
+        excluded = {
+            doc_id
+            for doc_id in doc_ids
+            if doc_id
+            and (is_vector_only(lightrag, doc_id) or await stored_opt_out(doc_id))
+        }
         selected = {
             chunk_id: chunk
             for chunk_id, chunk in chunks.items()
-            if not is_vector_only(lightrag, chunk.get("full_doc_id"))
+            if chunk.get("full_doc_id") not in excluded
         }
         if not selected:
             return []
@@ -104,7 +140,7 @@ class Ingestion:
         self.keys.append(key)
 
     def close(self) -> None:
-        """Release this ingestion; its opt-out ends with it."""
+        """Release only the live registrations for this ingestion."""
         controls = peek_controls(getattr(self.owner, "lightrag", None))
         if controls is not None and self in controls.groups:
             controls.groups.remove(self)
