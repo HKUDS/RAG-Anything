@@ -222,9 +222,10 @@ _HTML_COLSPAN_RE = re.compile(r"\bcolspan\s*=\s*['\"]?(\d+)", flags=re.IGNORECAS
 _HTML_THEAD_RE = re.compile(
     r"<thead\b[^>]*>(.*?)</thead\s*>", re.IGNORECASE | re.DOTALL
 )
-_HTML_ROW_SCOPE_RE = re.compile(
-    r"<th\b[^>]*\sscope\s*=\s*['\"]?row(?:group)?\b", re.IGNORECASE
+_HTML_HEADER_SCOPE_RE = re.compile(
+    r"<th\b[^>]*\sscope\s*=\s*['\"]?(row|col)(?:group)?\b", re.IGNORECASE
 )
+_HTML_DATA_CELL_RE = re.compile(r"<td\b[^>]*>(.*?)</td>", re.IGNORECASE | re.DOTALL)
 _HTML_TAG_STRIP_RE = re.compile(r"<[^>]+>")
 
 
@@ -351,13 +352,17 @@ def _html_header_row_count(body: str, rows: List[str]) -> int:
     if thead and not _HTML_TR_RE.search(body, 0, thead.start()):
         return len(_HTML_TR_RE.findall(thead.group(1)))
 
-    # Without a thead, a mix of th and td commonly represents indexed data.
     for index, row in enumerate(rows):
-        if (
-            not re.search(r"<th\b", row, re.IGNORECASE)
-            or re.search(r"<td\b", row, re.IGNORECASE)
-            or _HTML_ROW_SCOPE_RE.search(row)
-        ):
+        if not re.search(r"<th\b", row, re.IGNORECASE):
+            return index
+        scopes = {scope.lower() for scope in _HTML_HEADER_SCOPE_RE.findall(row)}
+        if "row" in scopes:
+            return index
+
+        # A column header can have an empty corner cell. Otherwise, mixed
+        # th/td rows may be data with row labels, even when the text repeats.
+        data_cells = _HTML_DATA_CELL_RE.findall(row)
+        if data_cells and ("col" not in scopes or any(c.strip() for c in data_cells)):
             return index
     return len(rows)
 

@@ -219,6 +219,15 @@ class TestMergeContinuedTables:
                 "<tr><th>Tea</th><td>42</td></tr>",
             ),
             (
+                '<tr><td></td><th scope="col">Orders</th></tr>',
+                '<tr><th scope="row">Tea</th><td>42</td></tr>',
+            ),
+            (
+                "<tr><td></td><th scope=colgroup>Orders</th></tr>"
+                "<tr><th>Item</th><th>Qty</th></tr>",
+                "<tr><th>Tea</th><td>42</td></tr>",
+            ),
+            (
                 "<thead><tr><td></td><th>Orders</th></tr>"
                 "<tr><th>Item</th><th>Qty</th></tr></thead>",
                 '<tr><th scope="row">Tea</th><td>42</td></tr>',
@@ -240,11 +249,8 @@ class TestMergeContinuedTables:
 
         assert merged["page_idx_end"] == 2
         assert merged["table_body"].count(record) == 3
-        if header:
-            assert merged["table_body"].count("<th>Item</th>") == 1
-            assert merged["table_body"].count("<th>Orders</th>") == header.count(
-                "<th>Orders</th>"
-            )
+        for label in ("Item", "Orders"):
+            assert merged["table_body"].count(label) == header.count(label)
 
 
 class TestConfigMergeContinuedTables:
