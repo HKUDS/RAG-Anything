@@ -236,6 +236,7 @@ class ProcessorMixin(
                     doc_parser.parse_office_doc,
                     doc_path=file_path,
                     output_dir=output_dir,
+                    method=parse_method,
                     **kwargs,
                 )
             else:
