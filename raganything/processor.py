@@ -610,7 +610,10 @@ class ProcessorMixin(
                     f"{status_error}"
                 )
 
-        if parser:
+        if parser and parser != self.config.parser:
+            # parse_document() uses the parser instance built for the old config, so switch the instance too
+            self.doc_parser = get_parser(parser)
+            self._parser_installation_checked = False
             self.config.parser = parser
 
         try:
