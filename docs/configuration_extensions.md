@@ -10,6 +10,20 @@ model raises a configuration error; it does not mark raw metadata as a successfu
 model description. `check_mineru_installation()` remains a deprecated alias for
 `check_parser_installation()`.
 
+## Per-call parser selection
+
+`process_document_complete_lightrag_api(..., parser="docling")` selects a parser
+for that call. Concurrent calls can use different parsers and the configured
+default is unchanged. For Office files, MinerU applies the selected `parse_method`
+to the PDF produced by LibreOffice.
+
+## Embedding dimensions in OpenAI-compatible examples
+
+Set `EMBEDDING_DIM` to the size of each vector. For an endpoint that accepts
+a `dimensions` request parameter, also set `EMBEDDING_SEND_DIM=true` to request
+that size. The examples omit the parameter by default. Use a fresh index when
+changing vector dimensions.
+
 ## Reranking retrieved chunks
 
 Pass an async `rerank_model_func` in `lightrag_kwargs` when creating

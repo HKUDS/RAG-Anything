@@ -209,6 +209,49 @@ class TestMergeContinuedTables:
         # Repeated header in second part should be stripped
         assert body.count("<th>Name</th>") == 1
 
+    @pytest.mark.parametrize(
+        "header, record",
+        [
+            ("", '<tr><th scope="row">Tea</th><td>42</td></tr>'),
+            ("", "<tr><th scope=rowgroup>Tea</th><th>42</th></tr>"),
+            (
+                "<tr><th>Item</th><th>Qty</th></tr>",
+                "<tr><th>Tea</th><td>42</td></tr>",
+            ),
+            (
+                '<tr><td></td><th scope="col">Orders</th></tr>',
+                '<tr><th scope="row">Tea</th><td>42</td></tr>',
+            ),
+            (
+                "<tr><td></td><th scope=colgroup>Orders</th></tr>"
+                "<tr><th>Item</th><th>Qty</th></tr>",
+                "<tr><th>Tea</th><td>42</td></tr>",
+            ),
+            (
+                "<thead><tr><td></td><th>Orders</th></tr>"
+                "<tr><th>Item</th><th>Qty</th></tr></thead>",
+                '<tr><th scope="row">Tea</th><td>42</td></tr>',
+            ),
+        ],
+    )
+    def test_html_keeps_repeated_records_with_row_headers(self, header, record):
+        pages = [
+            {
+                "type": "table",
+                "table_body": f"<table>{header}<tbody>{record}</tbody></table>",
+                "page_idx": page,
+                "table_caption": ["Table 1" if page == 0 else "Table 1 (continued)"],
+            }
+            for page in range(3)
+        ]
+
+        (merged,) = merge_continued_tables(pages)
+
+        assert merged["page_idx_end"] == 2
+        assert merged["table_body"].count(record) == 3
+        for label in ("Item", "Orders"):
+            assert merged["table_body"].count(label) == header.count(label)
+
 
 class TestConfigMergeContinuedTables:
     """Test configuration field for merge_continued_tables."""

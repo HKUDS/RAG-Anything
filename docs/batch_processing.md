@@ -339,6 +339,14 @@ guarantees one call per image or a particular speedup. Tune conservatively
 against provider rate limits and measure both call counts and stage timings on
 a small representative document.
 
+#### Vector-only batches
+
+Pass `extract_knowledge_graph=False` to `process_folder_complete` or
+`process_documents_with_rag_batch` to index a batch of new documents without
+creating graph nodes or edges. This applies to text and multimodal items alike.
+Captions, speech transcription and embeddings still run. The setting follows
+each document through retries and forced multimodal reprocessing until deletion.
+
 #### Reducing multimodal LLM call count
 
 Concurrency settings change wall clock, not how many LLM calls a page issues.

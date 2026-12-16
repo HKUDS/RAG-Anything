@@ -1050,6 +1050,17 @@ await rag.insert_content_list(
 `max_parallel_modal_items` 可独立控制描述生成并发，不影响 LightRAG 的文档插入并发。
 详见[调用次数配置](docs/batch_processing.md#reducing-multimodal-llm-call-count)。
 
+#### 8b. 仅写入向量索引
+
+新文档入库时设置 `extract_knowledge_graph=False`，系统会保存文本和多模态片段供向量检索，跳过图谱节点和关系的创建。图片描述和语音转写仍会执行。查询时使用 `mode="naive"` 检索这些片段。
+
+```python
+await rag.process_document_complete("report.pdf", extract_knowledge_graph=False)
+answer = await rag.aquery("报告的结论是什么？", mode="naive")
+```
+
+`insert_content_list`、`process_folder_complete` 和 `process_documents_with_rag_batch` 也支持该参数。新文档默认构建图谱。仅写入向量的设置会在自动重试、工作区重启和强制重跑多模态处理时保留。若要更改设置，请删除该文档后重新入库。使用此功能需要 LightRAG 1.4.x 的 `_process_extract_entities` 接口，存储后端需保留文档状态中的元数据。
+
 #### 9. 删除文档
 
 多个文档共用图表实体时，请使用 `RAGAnything.adelete_by_doc_id`。删除其中一份文档后，实体、向量和其余文档的引用仍可检索。删除最后一份文档时，实体也会删除。新入库的多模态片段按文档 ID 区分，内容完全相同的图表可以分别删除。
