@@ -159,25 +159,27 @@ async def _release(lightrag: Any, doc_id: str, owned: set[str]) -> set[str]:
     record = await status.get_by_id(doc_id)
     listed = (record or {}).get("chunks_list") or []
     owned.update(listed)
-    if not owned:
+    if record and not owned:
         return set()
 
     heirs: dict[str, tuple[str, str, str]] = {}  # the oldest other user
-    page = 1
+    page, seen_self = 1, False
     while True:
-        records, total = await status.get_docs_paginated(page=page, page_size=200)
+        # Sorted by id: a record updated meanwhile cannot move between pages.
+        records, total = await status.get_docs_paginated(
+            page=page, page_size=200, sort_field="id", sort_direction="asc"
+        )
+        seen_self = seen_self or any(other_id == doc_id for other_id, _ in records)
         ids = [other_id for other_id, _ in records if other_id != doc_id]
         # The listing is not enough: some backends (PostgreSQL) leave
         # chunks_list empty in it, so read the records themselves.
         others = await status.get_by_ids(ids) if ids else []
-        if len(others) != len(ids):
+        # A store may log its own failure and answer with nothing (OpenSearch);
+        # that is not proof that nobody else uses a chunk.
+        if len(others) != len(ids) or not all(others):
             raise RuntimeError("the status store did not return every record")
         for other_id, other in zip(ids, others):
-            if (
-                not other
-                or is_sealed(other)
-                or other.get("error_msg") == CANCELLED_MESSAGE
-            ):
+            if is_sealed(other) or other.get("error_msg") == CANCELLED_MESSAGE:
                 continue
             heir = (str(other.get("created_at")), other_id, other.get("file_path"))
             for chunk_id in owned.intersection(other.get("chunks_list") or []):
@@ -185,6 +187,8 @@ async def _release(lightrag: Any, doc_id: str, owned: set[str]) -> set[str]:
         if page * 200 >= total:
             break
         page += 1
+    if seen_self != bool(record):
+        raise RuntimeError("the status listing and the record disagree")
     if not heirs:
         return set()
 
@@ -532,7 +536,7 @@ class Ingestion:
             for g in (controls.live(doc_id) if controls else [])
             if g is not self and g.claimed and g.accepting_cancellation
         ]
-        if writing:
+        if writing and not any(g.delivered_elsewhere for g in writing):
             # The record may be theirs, half written: it was there before only
             # if it was there before them.
             self.preexisting = writing[0].preexisting
@@ -563,13 +567,13 @@ class Ingestion:
             return error
         if cancelled and self.preexisting is not None:
             # There before this ingestion started: leave its data as found.
-            await self._restore_record(doc_id)
-            if self.preexisting.get("status") in (
-                DocStatus.PENDING,
-                DocStatus.PROCESSING,
-                DocStatus.FAILED,
-            ):
-                # LightRAG would pick it up again on its own: keep it cancelled.
+            status = self.preexisting.get("status")
+            # A pending or processing record may be another run's work in
+            # progress (a direct LightRAG insert): leave it to that run.
+            if status not in (DocStatus.PENDING, DocStatus.PROCESSING):
+                await self._restore_record(doc_id)
+            if status == DocStatus.FAILED:
+                # LightRAG would retry it on its own: keep it cancelled.
                 try:
                     await seal_document(owner.lightrag, doc_id)
                 except Exception as exc:

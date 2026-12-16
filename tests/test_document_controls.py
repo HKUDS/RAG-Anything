@@ -1171,3 +1171,107 @@ async def test_sealed_document_is_not_extracted_if_its_content_survives(
         assert not await has_node(rag, "BETA")
     finally:
         await close(rag)
+
+
+@pytest.mark.asyncio
+async def test_a_later_submission_does_not_forget_the_delivered_document(rag, llm):
+    captions = [asyncio.Event() for _ in range(3)]
+    seen = []
+
+    async def call(prompt, system_prompt=None, **kwargs):
+        if "entity_info" in prompt:
+            number = len(seen)
+            seen.append(prompt)
+            if number < len(captions):
+                captions[number].set()
+            if number != 1:  # only the second submission gets an answer
+                await asyncio.Event().wait()
+        return await llm(prompt, system_prompt, **kwargs)
+
+    rag.llm_model_func = call
+    content = text("alpha") + [TABLE]
+
+    def submit(name, **kwargs):
+        return asyncio.create_task(
+            rag.insert_content_list(content, name, doc_id="doc-b", **kwargs)
+        )
+
+    try:
+        first = submit("z.pdf")
+        await asyncio.wait_for(captions[0].wait(), 30)
+        await asyncio.wait_for(submit("x.pdf"), 30)
+        third = submit("y.pdf", force_multimodal_reprocess=True)
+        await asyncio.wait_for(captions[2].wait(), 30)
+        for name, task in (("z.pdf", first), ("y.pdf", third)):
+            assert rag.cancel_document(name) is True
+            with pytest.raises(DocumentCancelledError):
+                await asyncio.wait_for(task, 30)
+
+        record = await rag.lightrag.doc_status.get_by_id("doc-b")
+        assert record["status"] == DocStatus.PROCESSED
+        assert await has_node(rag, "ALPHA")
+    finally:
+        await close(rag)
+
+
+@pytest.mark.asyncio
+async def test_cancelling_a_duplicate_does_not_seal_the_running_insert(rag, llm):
+    await rag._ensure_lightrag_initialized()
+    started, release = llm.state.gate("beta")
+    try:
+        original = asyncio.create_task(
+            rag.lightrag.ainsert(
+                "The beta company sells widgets.",
+                ids="doc-b",
+                file_paths="orig.pdf",
+            )
+        )
+        await asyncio.wait_for(started.wait(), 30)
+        duplicate = asyncio.create_task(
+            rag.insert_content_list(text("beta"), "again.pdf", doc_id="doc-b")
+        )
+        await asyncio.sleep(1)
+        assert rag.cancel_document("again.pdf") is True
+        with pytest.raises(DocumentCancelledError):
+            await asyncio.wait_for(duplicate, 30)
+        release.set()
+        await asyncio.wait_for(original, 30)
+
+        llm.state.gates.clear()
+        await rag.insert_content_list(text("gamma"), "c.pdf", doc_id="doc-c")
+        record = await rag.lightrag.doc_status.get_by_id("doc-b")
+        assert record["status"] == DocStatus.PROCESSED
+        assert await rag.lightrag.full_docs.get_by_id("doc-b")
+        assert await has_node(rag, "BETA")
+    finally:
+        release.set()
+        await close(rag)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("broken", ["records", "listing"])
+async def test_a_status_store_that_swallows_errors_deletes_nothing(
+    rag, llm, monkeypatch, broken
+):
+    try:
+        await rag._ensure_lightrag_initialized()
+        status = rag.lightrag.doc_status
+
+        # OpenSearch logs its own failures and answers with empty results.
+        async def no_records(ids):
+            return [None] * len(ids)
+
+        async def no_listing(*args, **kwargs):
+            return [], 0
+
+        if broken == "records":
+            monkeypatch.setattr(status, "get_by_ids", no_records)
+        else:
+            monkeypatch.setattr(status, "get_docs_paginated", no_listing)
+        await cancel_shared_text_document(rag, llm)
+
+        await assert_still_cancelled(rag, "doc-b")
+        assert (await rag.adelete_by_doc_id("doc-b"))["status"] == "failed"
+        assert await chunk_count(rag, "doc-a") >= 1
+    finally:
+        await close(rag)
