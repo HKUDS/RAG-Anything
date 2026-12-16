@@ -41,6 +41,7 @@ from contextvars import ContextVar
 from typing import Any, Awaitable, TypeVar
 
 from lightrag.exceptions import PipelineCancelledException
+from lightrag.utils import logger
 
 from raganything.base import DocStatus
 
@@ -71,6 +72,8 @@ class DocumentControls:
         # Cancelled documents whose data could not be deleted yet (LightRAG busy).
         self.kept: set[str] = set()
         self.hooked = False
+        # One hand-back of shared chunks at a time.
+        self.releasing = asyncio.Lock()
         # Futures of ingestions that are racing a stage against a cancel.
         self.waiters: set[asyncio.Future] = set()
         # Background retries of deletions LightRAG refused while it was busy.
@@ -102,6 +105,122 @@ def path_key(file_path: str | os.PathLike | None) -> str | None:
 def is_sealed(record: Any) -> bool:
     """Whether ``record`` is the status of a cancelled document that was kept."""
     return bool(record and (record.get("metadata") or {}).get(_CANCELLED))
+
+
+async def seal_document(lightrag: Any, doc_id: str) -> None:
+    """Keep LightRAG's automatic recovery away from a cancelled document.
+
+    LightRAG retries a failed document only while its content is stored: mark
+    the status, then drop the content.
+    """
+    status = lightrag.doc_status
+    record = await status.get_by_id(doc_id)
+    if not record:
+        return
+    metadata = {**(record.get("metadata") or {}), _CANCELLED: True}
+    await status.upsert(
+        {
+            doc_id: {
+                **record,
+                "status": DocStatus.FAILED,
+                "error_msg": CANCELLED_MESSAGE,
+                "metadata": metadata,
+            }
+        }
+    )
+    await status.index_done_callback()
+    await lightrag.full_docs.delete([doc_id])
+    await lightrag.full_docs.index_done_callback()
+
+
+async def release_shared_chunks(
+    lightrag: Any, doc_id: str, chunk_ids: Any = ()
+) -> set[str] | None:
+    """Hand the chunks ``doc_id`` shares back to the other documents using them.
+
+    Chunk ids are content hashes, so the last writer of an identical chunk
+    becomes its owner. ``chunk_ids`` adds chunks just written for ``doc_id``
+    that its status may no longer list. A cancelled document never inherits.
+    Returns the released ids (empty if none were shared), or ``None`` if
+    ownership could not be proven or restored.
+    """
+    try:
+        async with get_controls(lightrag).releasing:
+            return await _release(lightrag, doc_id, set(chunk_ids))
+    except Exception as exc:
+        logger.warning(
+            f"Could not prove chunk ownership for cancelled document {doc_id}: {exc}"
+        )
+        return None
+
+
+async def _release(lightrag: Any, doc_id: str, owned: set[str]) -> set[str]:
+    status = lightrag.doc_status
+    record = await status.get_by_id(doc_id)
+    listed = (record or {}).get("chunks_list") or []
+    owned.update(listed)
+    if not owned:
+        return set()
+
+    heirs: dict[str, tuple[str, str, str]] = {}  # the oldest other user
+    page = 1
+    while True:
+        records, total = await status.get_docs_paginated(page=page, page_size=200)
+        ids = [other_id for other_id, _ in records if other_id != doc_id]
+        # The listing is not enough: some backends (PostgreSQL) leave
+        # chunks_list empty in it, so read the records themselves.
+        others = await status.get_by_ids(ids) if ids else []
+        if len(others) != len(ids):
+            raise RuntimeError("the status store did not return every record")
+        for other_id, other in zip(ids, others):
+            if (
+                not other
+                or is_sealed(other)
+                or other.get("error_msg") == CANCELLED_MESSAGE
+            ):
+                continue
+            heir = (str(other.get("created_at")), other_id, other.get("file_path"))
+            for chunk_id in owned.intersection(other.get("chunks_list") or []):
+                heirs[chunk_id] = min(heirs.get(chunk_id, heir), heir)
+        if page * 200 >= total:
+            break
+        page += 1
+    if not heirs:
+        return set()
+
+    text_chunks, vectors = lightrag.text_chunks, lightrag.chunks_vdb
+    updates = {}
+    for chunk_id, row in zip(heirs, await text_chunks.get_by_ids(list(heirs))):
+        if not row:
+            continue
+        vector = await vectors.get_by_id(chunk_id)
+        owners = {row.get("full_doc_id"), (vector or {}).get("full_doc_id")}
+        if doc_id in owners:  # either store may have been written last
+            updates[chunk_id] = {
+                **row,
+                "full_doc_id": heirs[chunk_id][1],
+                "file_path": heirs[chunk_id][2],
+            }
+    if updates:
+        # The vector store first: if it fails, the text row still says who has
+        # to be replaced on the next attempt.
+        for storage in (vectors, text_chunks):
+            await storage.upsert(updates)
+            await storage.index_done_callback()
+
+    if record:
+        remaining = [chunk_id for chunk_id in listed if chunk_id not in heirs]
+        await status.upsert(
+            {
+                doc_id: {
+                    **record,
+                    "chunks_list": remaining,
+                    "chunks_count": len(remaining),
+                }
+            }
+        )
+        await status.index_done_callback()
+    return set(heirs)
 
 
 def peek_controls(lightrag: Any) -> DocumentControls | None:
@@ -291,6 +410,24 @@ def _install_extraction_hook(lightrag: Any, controls: DocumentControls) -> bool:
         owners: set[str] = set()
         for chunk_id, chunk in chunks.items():
             doc_id = chunk.get("full_doc_id")
+            if doc_id and doc_id not in owners and status is not None:
+                if is_sealed(await status.get_by_id(doc_id)):
+                    # LightRAG has just written its chunks again: take back the
+                    # content and the shared chunks, and extract nothing.
+                    try:
+                        await seal_document(lightrag, doc_id)
+                    except Exception as exc:
+                        logger.warning(f"Could not drop content of {doc_id}: {exc}")
+                    await release_shared_chunks(
+                        lightrag,
+                        doc_id,
+                        [
+                            key
+                            for key, value in chunks.items()
+                            if value.get("full_doc_id") == doc_id
+                        ],
+                    )
+                    raise PipelineCancelledException(CANCELLED_MESSAGE)
             owners.update(_keys(doc_id))
             if doc_id and _keys_cancelled(controls, [doc_id]):
                 raise PipelineCancelledException(CANCELLED_MESSAGE)
@@ -332,6 +469,8 @@ class Ingestion:
         self.accepting_cancellation = True
         self.cancelled = self.cleaned = False
         self.preexisting: dict[str, Any] | None = None
+        self.claimed = False  # ``preexisting`` is known
+        self.delivered_elsewhere = False  # another submission succeeded
         self._registered = False
         self._token = None
 
@@ -380,15 +519,26 @@ class Ingestion:
             return
         self.doc_id = doc_id
         record = await self.owner.lightrag.doc_status.get_by_id(doc_id)
-        if not record:
-            return
         if (
-            record.get("status") == DocStatus.FAILED
+            record
+            and record.get("status") == DocStatus.FAILED
             and record.get("error_msg") == CANCELLED_MESSAGE
         ):
             await self.owner._settle_cancelled_document(doc_id, self.keys)
-        else:
+            record = None
+        controls = peek_controls(self.owner.lightrag)
+        writing = [
+            g
+            for g in (controls.live(doc_id) if controls else [])
+            if g is not self and g.claimed and g.accepting_cancellation
+        ]
+        if writing:
+            # The record may be theirs, half written: it was there before only
+            # if it was there before them.
+            self.preexisting = writing[0].preexisting
+        elif record:
             self.preexisting = dict(record)
+        self.claimed = True
 
     async def failed(
         self, exc: Exception, doc_id: str | None, file_name: str
@@ -412,8 +562,18 @@ class Ingestion:
             self.cleaned = True
             return error
         if cancelled and self.preexisting is not None:
-            # Indexed before this ingestion started: leave it exactly as found.
+            # There before this ingestion started: leave its data as found.
             await self._restore_record(doc_id)
+            if self.preexisting.get("status") in (
+                DocStatus.PENDING,
+                DocStatus.PROCESSING,
+                DocStatus.FAILED,
+            ):
+                # LightRAG would pick it up again on its own: keep it cancelled.
+                try:
+                    await seal_document(owner.lightrag, doc_id)
+                except Exception as exc:
+                    owner.logger.warning(f"Could not seal cancelled {doc_id}: {exc}")
             self.cleaned = True
             return error
         if doc_id is not None:
@@ -431,6 +591,8 @@ class Ingestion:
 
     def _wanted_elsewhere(self, doc_id: str | None) -> bool:
         """Whether another running ingestion of ``doc_id`` was not cancelled."""
+        if self.delivered_elsewhere:
+            return True
         controls = peek_controls(self.owner.lightrag)
         return bool(controls and doc_id) and any(
             g is not self and not g.requested and not g.queued
@@ -472,6 +634,11 @@ class Ingestion:
     def begin_commit(self) -> None:
         """Stop accepting cancellation once rollback is no longer safe."""
         self.accepting_cancellation = False
+        controls = peek_controls(getattr(self.owner, "lightrag", None))
+        if controls is not None and self.doc_id:
+            for other in controls.live(self.doc_id):
+                if other is not self:
+                    other.delivered_elsewhere = True
 
 
 class DocumentControlMixin:
@@ -563,7 +730,7 @@ class DocumentControlMixin:
         LightRAG refuses deletions while its pipeline is busy; wait for it (a
         cancel of this ingestion ends the wait).
         """
-        if await self._release_shared_chunks(doc_id) is None:
+        if await release_shared_chunks(self.lightrag, doc_id) is None:
             raise RuntimeError(
                 f"The cancelled earlier run of {doc_id} may share chunks with another "
                 "document; delete it explicitly after resolving ownership"
@@ -595,12 +762,12 @@ class DocumentControlMixin:
         if not doc_id:
             return True
         try:
-            await self._seal_cancelled_document(doc_id)
+            await seal_document(self.lightrag, doc_id)
         except Exception as exc:
             self.logger.warning(
                 f"Could not protect cancelled document {doc_id} from retries: {exc}"
             )
-        shared = await self._release_shared_chunks(doc_id)
+        shared = await release_shared_chunks(self.lightrag, doc_id)
         if shared is None or shared:
             self.logger.warning(
                 f"Cancelled document {doc_id} shares chunks with another document; "
@@ -626,103 +793,6 @@ class DocumentControlMixin:
                 f"{result.get('message')}"
             )
         return False
-
-    async def _seal_cancelled_document(self, doc_id: str) -> None:
-        """Keep LightRAG's automatic recovery away from a cancelled document.
-
-        LightRAG retries a failed document only while its content is stored: mark
-        the status, then drop the content.
-        """
-        status = self.lightrag.doc_status
-        record = await status.get_by_id(doc_id)
-        if not record:
-            return
-        metadata = {**(record.get("metadata") or {}), _CANCELLED: True}
-        await status.upsert(
-            {
-                doc_id: {
-                    **record,
-                    "status": DocStatus.FAILED,
-                    "error_msg": CANCELLED_MESSAGE,
-                    "metadata": metadata,
-                }
-            }
-        )
-        await status.index_done_callback()
-        await self.lightrag.full_docs.delete([doc_id])
-        await self.lightrag.full_docs.index_done_callback()
-
-    async def _release_shared_chunks(self, doc_id: str) -> set[str] | None:
-        """Hand the chunks ``doc_id`` shares back to the other documents using them.
-
-        Chunk ids are content hashes, so the last writer of an identical chunk
-        becomes its owner. Returns the released ids (empty if none were shared),
-        or ``None`` if ownership could not be proven or restored.
-        """
-        try:
-            status = self.lightrag.doc_status
-            record = await status.get_by_id(doc_id)
-            owned = set((record or {}).get("chunks_list") or [])
-            if not owned:
-                return set()
-            heirs: dict[str, tuple[str, str, str]] = {}  # the oldest other user
-            page = 1
-            while True:
-                records, total = await status.get_docs_paginated(
-                    page=page, page_size=200
-                )
-                for other_id, other in records:
-                    if other_id == doc_id:
-                        continue
-                    field = (
-                        other.get
-                        if isinstance(other, dict)
-                        else lambda name, other=other: getattr(other, name, None)
-                    )
-                    heir = (str(field("created_at")), other_id, field("file_path"))
-                    for chunk_id in owned.intersection(field("chunks_list") or []):
-                        heirs[chunk_id] = min(heirs.get(chunk_id, heir), heir)
-                if page * 200 >= total:
-                    break
-                page += 1
-            if not heirs:
-                return set()
-
-            text_chunks = self.lightrag.text_chunks
-            rows = await text_chunks.get_by_ids(list(heirs))
-            updates = {
-                chunk_id: {
-                    **row,
-                    "full_doc_id": heirs[chunk_id][1],
-                    "file_path": heirs[chunk_id][2],
-                }
-                for chunk_id, row in zip(heirs, rows)
-                if row and row.get("full_doc_id") == doc_id
-            }
-            if updates:
-                # The vector store first: if it fails, the text row still says
-                # who has to be replaced on the next attempt.
-                for storage in (self.lightrag.chunks_vdb, text_chunks):
-                    await storage.upsert(updates)
-                    await storage.index_done_callback()
-
-            remaining = [c for c in record["chunks_list"] if c not in heirs]
-            await status.upsert(
-                {
-                    doc_id: {
-                        **record,
-                        "chunks_list": remaining,
-                        "chunks_count": len(remaining),
-                    }
-                }
-            )
-            await status.index_done_callback()
-            return set(heirs)
-        except Exception as exc:
-            self.logger.warning(
-                f"Could not prove chunk ownership for cancelled document {doc_id}: {exc}"
-            )
-            return None
 
     def _schedule_cleanup(self, doc_id: str) -> None:
         controls = get_controls(self.lightrag)
@@ -750,7 +820,7 @@ class DocumentControlMixin:
                 or record.get("error_msg") != CANCELLED_MESSAGE
             ):
                 return
-            if await self._release_shared_chunks(doc_id) is None:
+            if await release_shared_chunks(self.lightrag, doc_id) is None:
                 break
             result = await self.adelete_by_doc_id(doc_id)
             if result.get("status") in {"success", "not_found"}:
