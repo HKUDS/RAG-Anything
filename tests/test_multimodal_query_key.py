@@ -2,6 +2,7 @@
 
 import logging
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -112,7 +113,7 @@ class _QueryHarness(QueryMixin):
         return {"success": True}
 
     async def _process_multimodal_query_content(self, query, multimodal_content):
-        return f"enhanced: {query}"
+        return f"enhanced: {query}", True
 
     async def aquery(self, query, mode="mix", system_prompt=None, **kwargs):
         only_need_context = kwargs.get("only_need_context", False)
@@ -139,3 +140,48 @@ async def test_context_only_cache_entry_is_not_reused_as_a_generated_answer():
     assert context == "retrieved context"
     assert answer == "generated answer"
     assert harness.only_context_calls == [True, False]
+
+
+@pytest.fixture
+def caption_query():
+    query = QueryMixin()
+    query.logger = logging.getLogger(__name__)
+    query._ensure_lightrag_initialized = AsyncMock(return_value={"success": True})
+    caption = AsyncMock(return_value="The city is Oslo")
+    query.modal_processors = {"table": SimpleNamespace(modal_caption_func=caption)}
+
+    async def answer(prompt, **kwargs):
+        if "The city is Oslo" in prompt:
+            return "Oslo"
+        return "Uncertain"
+
+    query.lightrag = SimpleNamespace(aquery=answer, llm_response_cache=_MemoryCache())
+    return query, caption
+
+
+@pytest.mark.asyncio
+async def test_multimodal_answer_is_cached_after_caption_recovers(caption_query):
+    query, caption = caption_query
+    caption.side_effect = [RuntimeError("temporarily unavailable"), "The city is Oslo"]
+    content = [{"type": "table", "table_body": "city,population\nOslo,700000"}]
+
+    assert await query.aquery_with_multimodal("Which city?", content) == "Uncertain"
+    assert await query.aquery_with_multimodal("Which city?", content) == "Oslo"
+    assert await query.aquery_with_multimodal("Which city?", content) == "Oslo"
+    assert caption.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_multimodal_query_ignores_cached_answers_from_before_caption_retry(
+    caption_query,
+):
+    query, caption = caption_query
+    content = [{"type": "table", "table_body": "city,population\nOslo,700000"}]
+    # This is the persisted key for the input above before caption retry handling.
+    await query.lightrag.llm_response_cache.upsert(
+        {"multimodal_query:fa5a8841cd829bbd57e8522c1522ec11": {"return": "Uncertain"}}
+    )
+
+    assert await query.aquery_with_multimodal("Which city?", content) == "Oslo"
+    assert await query.aquery_with_multimodal("Which city?", content) == "Oslo"
+    caption.assert_awaited_once()

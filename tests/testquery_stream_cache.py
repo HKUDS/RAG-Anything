@@ -25,7 +25,7 @@ def query_harness():
     query.vision_model_func = None
     query._ensure_lightrag_initialized = AsyncMock(return_value={"success": True})
     query._process_multimodal_query_content = AsyncMock(
-        return_value="enhanced question"
+        return_value=("enhanced question", True)
     )
     return query, cache
 
