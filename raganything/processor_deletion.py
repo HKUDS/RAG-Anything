@@ -15,6 +15,8 @@ from raganything.modal_ownership import (
 )
 from typing import Any
 
+from raganything.document_controls import clear_cancelled
+
 
 class DocumentDeletionMixin:
     """Mixin responsible for cascading document deletion across storage and disk."""
@@ -147,6 +149,9 @@ class DocumentDeletionMixin:
                 "media_files_deleted": False,
                 "lightrag_result": None,
             }
+
+        # A deletion ends the "Cancelled by user" marker left for a failed document.
+        clear_cancelled(self.lightrag, doc_id)
 
         current_status = None
         if hasattr(self.lightrag, "doc_status") and self.lightrag.doc_status:
