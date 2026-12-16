@@ -15,7 +15,7 @@ from raganything.modal_ownership import (
 )
 from typing import Any
 
-from raganything.document_controls import clear_cancelled
+from raganything.document_controls import clear_cancelled, is_sealed
 
 
 class DocumentDeletionMixin:
@@ -156,6 +156,10 @@ class DocumentDeletionMixin:
         current_status = None
         if hasattr(self.lightrag, "doc_status") and self.lightrag.doc_status:
             current_status = await self.lightrag.doc_status.get_by_id(doc_id)
+
+        if is_sealed(current_status):
+            # A late LightRAG write may have listed shared chunks again.
+            await self._release_shared_chunks(doc_id)
 
         doc_exists = bool(current_status)
         if (

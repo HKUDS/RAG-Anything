@@ -1127,6 +1127,13 @@ thread, and a request LightRAG's LLM workers already sent for entity extraction
 (bounded by LightRAG's LLM timeout). `cancel_document` never sets LightRAG's
 workspace-wide `cancellation_requested` flag.
 
+A cancelled document that cannot be deleted stays failed across retries and
+workspace restarts: its stored content is dropped, so LightRAG's automatic recovery
+leaves it alone. Identical text produces the same chunk in LightRAG, so a cancelled
+document can share chunks with another one. Those chunks are handed back to the
+other document, and the cancelled record is kept until you delete it or submit the
+document again.
+
 A cancelled ingestion only removes what it wrote itself. A document that was already
 indexed when the cancelled ingestion started (a resubmission) is left exactly as it
 was. Cancelling by full path or `doc_id` affects that one ingestion; a bare file name

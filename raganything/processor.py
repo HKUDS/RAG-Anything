@@ -16,7 +16,6 @@ from raganything.base import DocStatus
 from raganything.modalprocessors import ModalCaptionError
 from raganything.document_context import document_context
 from raganything.document_controls import (
-    DocumentCancelledError,
     DocumentControlMixin,
     cancellable,
     is_cancelled,
@@ -1523,8 +1522,6 @@ class ProcessorMixin(
                 getattr(config, "multimodal_kg_extraction_mode", "legacy") or "legacy"
             )
         kg_mode = str(kg_mode).strip().lower()
-        if vector_only:
-            kg_mode = "skip"
         if kg_mode not in {"legacy", "packed", "per_item", "skip"}:
             self.logger.warning(
                 f"Unknown multimodal_kg_extraction_mode={kg_mode!r}; using legacy"

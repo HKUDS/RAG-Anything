@@ -519,8 +519,10 @@ async def test_cancelled_document_with_shared_text_chunk_is_kept_for_cleanup(rag
         kept = await rag.lightrag.doc_status.get_by_id("doc-b")
         assert kept["status"] == DocStatus.FAILED
         assert kept["error_msg"] == "Cancelled by user"
-        with pytest.raises(RuntimeError, match="shares chunks"):
-            await rag.insert_content_list(text("alpha"), "b.pdf", doc_id="doc-b")
+        # Submitting B again is a new request: its leftover goes, A keeps its own.
+        await rag.insert_content_list(text("alpha"), "b.pdf", doc_id="doc-b")
+        again = await rag.lightrag.doc_status.get_by_id("doc-b")
+        assert again["status"] == DocStatus.PROCESSED
         assert await chunk_count(rag, "doc-a") == readable_before
     finally:
         release.set()
@@ -753,4 +755,177 @@ async def test_busy_pipeline_defers_cleanup_until_lightrag_accepts(rag, llm):
         assert len(refusals) == 2
         assert not await has_node(rag, "BETA")
     finally:
+        await close(rag)
+
+
+async def cancel_shared_text_document(rag, llm):
+    """A is indexed, then B (same text plus a table) is cancelled mid-caption."""
+    started, _release = llm.state.gate("caption")  # never released
+    await rag.insert_content_list(text("alpha"), "a.pdf", doc_id="doc-a")
+    task = asyncio.create_task(
+        rag.insert_content_list(text("alpha") + [TABLE], "b.pdf", doc_id="doc-b")
+    )
+    await asyncio.wait_for(started.wait(), 30)
+    assert rag.cancel_document("doc-b") is True
+    with pytest.raises(DocumentCancelledError):
+        await asyncio.wait_for(task, 10)
+
+
+async def cancel_while_deletion_is_refused(rag, llm):
+    """B is cancelled while LightRAG is too busy to delete it."""
+    from lightrag.base import DeletionResult
+
+    async def busy(doc_id, *args, **kwargs):
+        return DeletionResult(
+            status="not_allowed", doc_id=doc_id, message="busy", status_code=403
+        )
+
+    started, release = llm.state.gate("beta")
+    await rag._ensure_lightrag_initialized()
+    rag.lightrag.adelete_by_doc_id = busy
+    task = asyncio.create_task(
+        rag.insert_content_list(text("beta"), "b.pdf", doc_id="doc-b")
+    )
+    await asyncio.wait_for(started.wait(), 30)
+    assert rag.cancel_document("doc-b") is True
+    release.set()
+    with pytest.raises(DocumentCancelledError):
+        await asyncio.wait_for(task, 10)
+
+
+def cancel_in_child(tmp_path, workspace, scenario):
+    async def run():
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            llm = make_llm()
+            rag = make_rag(tmp_path, monkeypatch, llm, workspace)
+            try:
+                await scenario(rag, llm)
+            finally:
+                await close(rag)
+
+    asyncio.run(run())
+
+
+async def run_in_new_process(tmp_path, rag, scenario):
+    child = multiprocessing.get_context("spawn").Process(
+        target=cancel_in_child,
+        args=(tmp_path, rag.lightrag_kwargs["workspace"], scenario),
+    )
+    child.start()
+    child.join(90)
+    if child.is_alive():
+        child.terminate()
+        child.join()
+    assert child.exitcode == 0
+
+
+async def assert_still_cancelled(rag, doc_id):
+    record = await rag.lightrag.doc_status.get_by_id(doc_id)
+    assert record["status"] == DocStatus.FAILED
+    assert record["error_msg"] == "Cancelled by user"
+
+
+async def assert_chunks_belong_to(rag, doc_id):
+    record = await rag.lightrag.doc_status.get_by_id(doc_id)
+    assert record["chunks_list"]
+    for chunk_id in record["chunks_list"]:
+        assert (await rag.lightrag.text_chunks.get_by_id(chunk_id))[
+            "full_doc_id"
+        ] == doc_id
+        assert (await rag.lightrag.chunks_vdb.get_by_id(chunk_id))[
+            "full_doc_id"
+        ] == doc_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restart", [False, True])
+async def test_cancellation_survives_recovery_and_releases_shared_chunks(
+    rag, llm, tmp_path, restart
+):
+    try:
+        if restart:
+            await run_in_new_process(tmp_path, rag, cancel_shared_text_document)
+        else:
+            await cancel_shared_text_document(rag, llm)
+
+        # An unrelated insert triggers LightRAG's automatic recovery.
+        await rag.insert_content_list(text("gamma"), "c.pdf", doc_id="doc-c")
+        await assert_still_cancelled(rag, "doc-b")
+        await assert_chunks_belong_to(rag, "doc-a")
+
+        # A late write of LightRAG's own cannot lift the cancellation either.
+        record = await rag.lightrag.doc_status.get_by_id("doc-b")
+        await rag.lightrag.doc_status.upsert(
+            {"doc-b": {**record, "error_msg": "content not found", "metadata": {}}}
+        )
+        await assert_still_cancelled(rag, "doc-b")
+
+        # Explicit cleanup of the cancelled record leaves the other document alone.
+        assert (await rag.adelete_by_doc_id("doc-b"))["status"] == "success"
+        await assert_chunks_belong_to(rag, "doc-a")
+    finally:
+        await close(rag)
+
+
+@pytest.mark.asyncio
+async def test_deferred_cancellation_survives_a_restart(rag, llm, tmp_path):
+    try:
+        await run_in_new_process(tmp_path, rag, cancel_while_deletion_is_refused)
+        await rag.insert_content_list(text("gamma"), "c.pdf", doc_id="doc-c")
+        await assert_still_cancelled(rag, "doc-b")
+        assert not await has_node(rag, "BETA")
+
+        # Submitting it again is a new request: the leftover goes, then it ingests.
+        await rag.insert_content_list(text("beta"), "b.pdf", doc_id="doc-b")
+        assert (await rag.lightrag.doc_status.get_by_id("doc-b"))["status"] == (
+            DocStatus.PROCESSED
+        )
+        assert await has_node(rag, "BETA")
+    finally:
+        await close(rag)
+
+
+@pytest.mark.asyncio
+async def test_unprovable_chunk_ownership_blocks_resubmission(rag, llm, monkeypatch):
+    try:
+        await rag._ensure_lightrag_initialized()
+
+        async def unavailable(*args, **kwargs):
+            raise RuntimeError("status listing unavailable")
+
+        monkeypatch.setattr(rag.lightrag.doc_status, "get_docs_paginated", unavailable)
+        await cancel_shared_text_document(rag, llm)
+
+        await assert_still_cancelled(rag, "doc-b")
+        with pytest.raises(RuntimeError, match="may share chunks"):
+            await rag.insert_content_list(text("alpha"), "b.pdf", doc_id="doc-b")
+        await assert_still_cancelled(rag, "doc-b")
+        assert await chunk_count(rag, "doc-a") >= 1
+    finally:
+        await close(rag)
+
+
+@pytest.mark.asyncio
+async def test_cancelling_one_submission_of_a_document_leaves_the_other(rag, llm):
+    started, release = llm.state.gate("beta")
+    try:
+        first = asyncio.create_task(
+            rag.insert_content_list(text("beta"), "one.pdf", doc_id="doc-b")
+        )
+        await asyncio.wait_for(started.wait(), 30)
+        second = asyncio.create_task(
+            rag.insert_content_list(text("beta"), "two.pdf", doc_id="doc-b")
+        )
+        await asyncio.sleep(0.5)  # the second one is waiting for the same text
+        assert rag.cancel_document("one.pdf") is True
+        release.set()
+
+        with pytest.raises(DocumentCancelledError):
+            await asyncio.wait_for(first, 30)
+        assert await asyncio.wait_for(second, 30) == "doc-b"
+        record = await rag.lightrag.doc_status.get_by_id("doc-b")
+        assert record["status"] == DocStatus.PROCESSED
+        assert await has_node(rag, "BETA")
+    finally:
+        release.set()
         await close(rag)
