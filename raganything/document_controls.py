@@ -165,9 +165,10 @@ async def _release(lightrag: Any, doc_id: str, owned: set[str]) -> set[str]:
     heirs: dict[str, tuple[str, str, str]] = {}  # the oldest other user
     page, seen_self = 1, False
     while True:
-        # Sorted by id: a record updated meanwhile cannot move between pages.
+        # Sorted by creation: a record updated meanwhile cannot move between
+        # pages (MongoDB would ignore "id" and sort by update time).
         records, total = await status.get_docs_paginated(
-            page=page, page_size=200, sort_field="id", sort_direction="asc"
+            page=page, page_size=200, sort_field="created_at", sort_direction="asc"
         )
         seen_self = seen_self or any(other_id == doc_id for other_id, _ in records)
         ids = [other_id for other_id, _ in records if other_id != doc_id]
