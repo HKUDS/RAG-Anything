@@ -1079,6 +1079,26 @@ chunks and main multimodal entities without further extraction. Optional
 `max_parallel_modal_items` controls caption concurrency independently of LightRAG's
 document-insert limit. See [call-count controls](docs/batch_processing.md#reducing-multimodal-llm-call-count).
 
+#### 8b. Vector-only ingestion
+
+Set `extract_knowledge_graph=False` when indexing a new document to store text
+and multimodal chunks for vector search without creating graph nodes or edges.
+Image captions and audio transcription still run. Query with `mode="naive"`
+to search the stored chunks.
+
+```python
+await rag.process_document_complete("report.pdf", extract_knowledge_graph=False)
+answer = await rag.aquery("What did the report conclude?", mode="naive")
+```
+
+The same option works with `insert_content_list`, `process_folder_complete`
+and `process_documents_with_rag_batch`. The default for new documents is to build
+the graph. A vector-only document keeps its setting across automatic retries,
+workspace restarts and forced multimodal reprocessing. To change the setting,
+delete that document and ingest it again. This option requires LightRAG 1.4.x
+with the `_process_extract_entities` hook and a store that preserves document
+status metadata.
+
 #### 9. Deleting Documents
 
 Use `adelete_by_doc_id` to perform a cascading deletion of a document across both LightRAG and RAG-Anything. Core graph, vector, and document-status deletion is delegated to `LightRAG.adelete_by_doc_id` first; RAG-Anything's internal multimodal completion cache, pre-registration placeholder (`doc-pre-<file_name>`), and optional parsed output directory on disk are cleaned up only after core deletion succeeds:

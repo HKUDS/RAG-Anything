@@ -43,6 +43,7 @@ class BatchMixin:
         file_extensions: Optional[List[str]] = None,
         recursive: bool = None,
         max_workers: int = None,
+        extract_knowledge_graph: bool | None = None,
     ):
         """
         Process all supported files in a folder
@@ -57,6 +58,8 @@ class BatchMixin:
             file_extensions: List of file extensions to process (optional)
             recursive: Whether to process folders recursively (optional)
             max_workers: Maximum number of workers for concurrent processing (optional)
+            extract_knowledge_graph: ``False`` indexes every file for vector
+                retrieval only, without graph extraction (optional)
         """
         if output_dir is None:
             output_dir = self.config.parser_output_dir
@@ -142,6 +145,7 @@ class BatchMixin:
                             if not is_in_subdir
                             else str(file_path.relative_to(folder_path_obj))
                         ),
+                        extract_knowledge_graph=extract_knowledge_graph,
                     )
                     return True, str(file_path), None
                 except Exception as e:
@@ -389,6 +393,7 @@ class BatchMixin:
                 "doc_id",
                 "file_name",
                 "force_multimodal_reprocess",
+                "extract_knowledge_graph",
             }
         }
 

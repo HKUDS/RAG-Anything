@@ -412,3 +412,95 @@ def test_office_parsing_isolated_for_same_stem_inputs(monkeypatch, tmp_path):
 
     assert first_result == first_content.ljust(100, b"!")
     assert second_result == second_content.ljust(100, b"!")
+
+
+def _stub_mineru_pdf_stage(monkeypatch, parser, tmp_path):
+    """Replace LibreOffice and the mineru subprocess, keep the real parse_pdf.
+
+    Returns the list that records the `method` of every mineru invocation."""
+    methods = []
+    converted_pdf = tmp_path / "converted.pdf"
+    converted_pdf.write_bytes(b"%PDF-1.4\n")
+
+    monkeypatch.setattr(
+        parser, "convert_office_to_pdf", lambda doc_path, output_dir=None: converted_pdf
+    )
+    monkeypatch.setattr(
+        parser,
+        "_run_mineru_command",
+        lambda **kwargs: methods.append(kwargs["method"]),
+    )
+    monkeypatch.setattr(
+        parser,
+        "_read_output_files",
+        lambda *args, **kwargs: (
+            [{"type": "text", "text": "office text", "page_idx": 0}],
+            None,
+        ),
+    )
+    return methods
+
+
+# Office files were always parsed with method="auto": the converted PDF was
+# handed to MinerU without the parse_method chosen by the caller.
+@pytest.mark.parametrize("suffix", [".docx", ".pptx", ".xlsx"])
+def test_mineru_office_document_uses_requested_parse_method(
+    monkeypatch, tmp_path, suffix
+):
+    parser = MineruParser()
+    methods = _stub_mineru_pdf_stage(monkeypatch, parser, tmp_path)
+    office_file = tmp_path / f"report{suffix}"
+    office_file.write_bytes(b"synthetic office document")
+
+    parser.parse_document(office_file, method="ocr", output_dir=str(tmp_path / "out"))
+
+    assert methods == ["ocr"]
+
+
+@pytest.mark.asyncio
+async def test_processor_passes_parse_method_to_mineru_for_office_documents(
+    monkeypatch, tmp_path
+):
+    import raganything.processor as processor_module
+
+    parser = MineruParser()
+    methods = _stub_mineru_pdf_stage(monkeypatch, parser, tmp_path)
+    monkeypatch.setattr(processor_module, "get_parser", lambda name: parser)
+
+    class DummyProcessor(processor_module.ProcessorMixin):
+        pass
+
+    async def fake_store_cached_result(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(
+        DummyProcessor, "_store_cached_result", fake_store_cached_result, raising=False
+    )
+    monkeypatch.setattr(
+        DummyProcessor,
+        "_generate_content_based_doc_id",
+        lambda self, content_list: "doc-fixed",
+        raising=False,
+    )
+
+    dummy = DummyProcessor()
+    dummy.config = type(
+        "Config",
+        (),
+        {
+            "parser": "mineru",
+            "parser_output_dir": str(tmp_path / "output"),
+            "parse_method": "auto",
+            "display_content_stats": False,
+            "use_full_path": False,
+        },
+    )()
+    dummy.logger = MagicMock()
+    dummy.parse_cache = None
+
+    office_file = tmp_path / "report.docx"
+    office_file.write_bytes(b"synthetic office document")
+
+    await dummy.parse_document(str(office_file), parse_method="ocr")
+
+    assert methods == ["ocr"]

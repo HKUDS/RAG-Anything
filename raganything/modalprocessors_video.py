@@ -35,7 +35,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from lightrag.utils import compute_mdhash_id
 
-from .modalprocessors import BaseModalProcessor
+from .modalprocessors import BaseModalProcessor, ModalCaptionError
 from .modalprocessors_audio import AudioModalProcessor, _resolve_asr_mode
 
 logger = logging.getLogger(__name__)
@@ -165,8 +165,16 @@ class VideoModalProcessor(BaseModalProcessor):
         if max_windows is not None and max_windows < 1:
             raise ValueError("max_windows must be greater than zero")
 
-        self.whisper_model_name = whisper_model or os.environ.get(
-            "WHISPER_MODEL", "base"
+        # Keep the raw whisper_model argument separate so lazy AudioModalProcessor
+        # creation does not mistake the local "base" fallback for an explicit
+        # whisper_model override in online/local/custom ASR modes.
+        self._whisper_model = whisper_model
+        env_asr_model = os.environ.get("ASR_MODEL", "").strip()
+        self.whisper_model_name = (
+            whisper_model
+            or (asr_model if asr_model else None)
+            or (env_asr_model if env_asr_model else None)
+            or os.environ.get("WHISPER_MODEL", "base")
         )
         self.whisper_device = whisper_device
         self.whisper_compute_type = whisper_compute_type
@@ -195,7 +203,7 @@ class VideoModalProcessor(BaseModalProcessor):
             self._audio_processor = AudioModalProcessor(
                 lightrag=self.lightrag,
                 modal_caption_func=self.modal_caption_func,
-                whisper_model=self.whisper_model_name,
+                whisper_model=self._whisper_model,
                 whisper_device=self.whisper_device,
                 whisper_compute_type=self.whisper_compute_type,
                 language=self.language,
@@ -398,13 +406,15 @@ class VideoModalProcessor(BaseModalProcessor):
                             f"If the frame is a solid color or otherwise minimal, "
                             f"still describe what is visible (e.g. the dominant color)."
                         )
-                        visual_desc = await self.modal_caption_func(
+                        visual_desc = await self._call_caption_model(
                             prompt,
                             image_data=image_base64,
                             system_prompt=self._prompt_templates[
                                 "IMAGE_ANALYSIS_SYSTEM"
                             ],
                         )
+                    except ModalCaptionError:
+                        raise
                     except Exception as e:
                         logger.warning(
                             f"Failed to describe frame at {mid_time:.1f}s: {e}"
@@ -419,6 +429,13 @@ class VideoModalProcessor(BaseModalProcessor):
             *(describe_one(start, end) for start, end in scenes),
             return_exceptions=True,
         )
+
+        # A failed vision-model call is transient: fail the item (after every
+        # frame task has finished and cleaned up) so it stays retryable,
+        # instead of indexing scenes without their visual description.
+        for result in results:
+            if isinstance(result, ModalCaptionError):
+                raise result
 
         scene_segments = []
         for result in results:
@@ -436,8 +453,12 @@ class VideoModalProcessor(BaseModalProcessor):
         try:
             return await self.audio_processor.atranscribe(audio_path)
         except Exception as e:
-            logger.warning(f"Audio transcription failed: {e}")
-            return []
+            # The track exists, so this is a failed ASR call (timeout, rate
+            # limit, outage). Dropping the speech would index the video
+            # without it and mark it complete; keep the item retryable.
+            raise ModalCaptionError(
+                f"{type(self).__name__} audio transcription failed: {e}"
+            ) from e
         finally:
             if os.path.exists(audio_path):
                 os.remove(audio_path)
@@ -629,6 +650,9 @@ class VideoModalProcessor(BaseModalProcessor):
 
             return merged_description, entity_info
 
+        except ModalCaptionError:
+            raise
+
         except Exception as e:
             logger.error(f"Error generating video description: {e}")
             fallback_entity = {
@@ -747,6 +771,9 @@ class VideoModalProcessor(BaseModalProcessor):
                 )
 
             return sections
+
+        except ModalCaptionError:
+            raise
 
         except Exception as e:
             logger.error(f"Error generating video sections: {e}")

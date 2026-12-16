@@ -706,3 +706,234 @@ class TestVideoDepsAvailable:
         assert vp.audio_processor.asr_mode == "custom"
         assert vp.audio_processor.asr_func is custom_fn
         assert vp.audio_processor.language == "en"
+
+
+class TestVideoProcessorAsrModelResolution:
+    """Verify lazy audio_processor creation matches AudioModalProcessor model resolution."""
+
+    @staticmethod
+    def _clear_asr_env(monkeypatch):
+        for var in (
+            "WHISPER_MODEL",
+            "ASR_MODEL",
+            "ASR_MODE",
+            "ASR_API_KEY",
+            "OPENAI_API_KEY",
+            "ASR_BASE_URL",
+            "OPENAI_BASE_URL",
+        ):
+            monkeypatch.delenv(var, raising=False)
+
+    def test_online_mode_defaults_to_whisper_1_and_honors_env_precedence(
+        self, monkeypatch
+    ):
+        self._clear_asr_env(monkeypatch)
+
+        vp_default = VideoModalProcessor(
+            lightrag=_FakeLightRAG(),
+            modal_caption_func=AsyncMock(),
+            asr_mode="online",
+            asr_api_key="sk-test",
+        )
+        assert vp_default.audio_processor.asr_model == "whisper-1"
+
+        # WHISPER_MODEL must not override online mode's whisper-1 default.
+        monkeypatch.setenv("WHISPER_MODEL", "medium")
+        vp_with_whisper_env = VideoModalProcessor(
+            lightrag=_FakeLightRAG(),
+            modal_caption_func=AsyncMock(),
+            asr_mode="online",
+            asr_api_key="sk-test",
+        )
+        assert vp_with_whisper_env.audio_processor.asr_model == "whisper-1"
+
+        # ASR_MODEL takes effect over the whisper-1 default and WHISPER_MODEL.
+        monkeypatch.setenv("ASR_MODEL", "gpt-4o-mini-transcribe")
+        vp_with_asr_env = VideoModalProcessor(
+            lightrag=_FakeLightRAG(),
+            modal_caption_func=AsyncMock(),
+            asr_mode="online",
+            asr_api_key="sk-test",
+        )
+        assert vp_with_asr_env.audio_processor.asr_model == "gpt-4o-mini-transcribe"
+
+        # Explicit whisper_model still works as fallback; explicit asr_model wins.
+        vp_explicit_whisper = VideoModalProcessor(
+            lightrag=_FakeLightRAG(),
+            modal_caption_func=AsyncMock(),
+            whisper_model="small",
+            asr_mode="online",
+            asr_api_key="sk-test",
+        )
+        assert vp_explicit_whisper.audio_processor.asr_model == "small"
+
+        vp_explicit_both = VideoModalProcessor(
+            lightrag=_FakeLightRAG(),
+            modal_caption_func=AsyncMock(),
+            whisper_model="small",
+            asr_mode="online",
+            asr_model="whisper-large-v3",
+            asr_api_key="sk-test",
+        )
+        assert vp_explicit_both.audio_processor.asr_model == "whisper-large-v3"
+
+    def test_local_and_custom_modes_preserve_explicit_asr_model(
+        self, tmp_path, monkeypatch
+    ):
+        self._clear_asr_env(monkeypatch)
+
+        vp_local = VideoModalProcessor(
+            lightrag=_FakeLightRAG(),
+            modal_caption_func=AsyncMock(),
+            asr_mode="local",
+            asr_model="large-v3",
+        )
+        assert vp_local.whisper_model_name == "large-v3"
+        assert vp_local.audio_processor.whisper_model_name == "large-v3"
+        assert vp_local.audio_processor.asr_model == "large-v3"
+
+        monkeypatch.setenv("WHISPER_MODEL", "medium")
+        vp_local_whisper_env = VideoModalProcessor(
+            lightrag=_FakeLightRAG(),
+            modal_caption_func=AsyncMock(),
+            asr_mode="local",
+        )
+        assert vp_local_whisper_env.whisper_model_name == "medium"
+        assert vp_local_whisper_env.audio_processor.whisper_model_name == "medium"
+        assert vp_local_whisper_env.audio_processor.asr_model == "medium"
+        monkeypatch.delenv("WHISPER_MODEL", raising=False)
+
+        vp_local_blank_whisper = VideoModalProcessor(
+            lightrag=_FakeLightRAG(),
+            modal_caption_func=AsyncMock(),
+            whisper_model="",
+            asr_mode="local",
+            asr_model="large-v3",
+        )
+        assert vp_local_blank_whisper.audio_processor.asr_model == "large-v3"
+
+        # Explicit whisper_model retains precedence over asr_model in local mode.
+        vp_local_both = VideoModalProcessor(
+            lightrag=_FakeLightRAG(),
+            modal_caption_func=AsyncMock(),
+            whisper_model="small",
+            asr_mode="local",
+            asr_model="large-v3",
+        )
+        assert vp_local_both.whisper_model_name == "small"
+        assert vp_local_both.audio_processor.asr_model == "small"
+
+        audio_path = tmp_path / "speech.wav"
+        audio_path.write_bytes(b"RIFF")
+        received = {}
+
+        def custom_asr(path, language=None, model=None):
+            received["model"] = model
+            return [{"start": 0.0, "end": 1.0, "text": "hello"}]
+
+        vp_custom = VideoModalProcessor(
+            lightrag=_FakeLightRAG(),
+            modal_caption_func=AsyncMock(),
+            asr_mode="custom",
+            asr_func=custom_asr,
+            asr_model="paraformer-v2",
+        )
+        assert vp_custom.whisper_model_name == "paraformer-v2"
+        assert vp_custom.audio_processor.asr_model == "paraformer-v2"
+        segments = vp_custom.audio_processor.transcribe(str(audio_path))
+        assert segments == [{"start": 0.0, "end": 1.0, "text": "hello"}]
+        assert received["model"] == "paraformer-v2"
+
+    def test_online_mode_sends_resolved_model_in_http_request(
+        self, tmp_path, monkeypatch
+    ):
+        import json
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        self._clear_asr_env(monkeypatch)
+        for proxy_var in (
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "NO_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+            "no_proxy",
+        ):
+            monkeypatch.delenv(proxy_var, raising=False)
+
+        captured_bodies = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers["Content-Length"])
+                captured_bodies.append((self.path, self.rfile.read(length)))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(
+                    json.dumps(
+                        {
+                            "segments": [
+                                {"start": 0.0, "end": 1.5, "text": "Video speech."}
+                            ]
+                        }
+                    ).encode()
+                )
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        audio_path = tmp_path / "track.wav"
+        audio_path.write_bytes(b"RIFF VIDEO AUDIO")
+        try:
+            vp = VideoModalProcessor(
+                lightrag=_FakeLightRAG(),
+                modal_caption_func=AsyncMock(),
+                asr_mode="online",
+                asr_api_key="test-only-placeholder",
+                asr_base_url=f"http://127.0.0.1:{server.server_port}/v1",
+            )
+            segments = vp.audio_processor.transcribe(str(audio_path))
+            assert segments == [{"start": 0.0, "end": 1.5, "text": "Video speech."}]
+            assert captured_bodies[0][0] == "/v1/audio/transcriptions"
+            assert b'name="model"\r\n\r\nwhisper-1' in captured_bodies[0][1]
+            assert b'name="model"\r\n\r\nbase' not in captured_bodies[0][1]
+        finally:
+            server.shutdown()
+            worker.join()
+            server.server_close()
+
+    def test_raganything_video_only_online_asr_uses_whisper_1(
+        self, tmp_path, monkeypatch
+    ):
+        from raganything.config import RAGAnythingConfig
+        from raganything.raganything import RAGAnything
+
+        self._clear_asr_env(monkeypatch)
+        monkeypatch.setattr(
+            "raganything.modalprocessors_video.importlib.util.find_spec",
+            lambda name: None if name == "faster_whisper" else object(),
+        )
+        cfg = RAGAnythingConfig(
+            working_dir=str(tmp_path / "rag_storage"),
+            enable_audio_processing=False,
+            enable_video_processing=True,
+            asr_mode="online",
+            asr_api_key="sk-online",
+        )
+        rag = RAGAnything(
+            lightrag=_FakeLightRAG(tokenizer=MagicMock()),
+            llm_model_func=AsyncMock(),
+            vision_model_func=AsyncMock(),
+            config=cfg,
+        )
+        rag.finalize_storages = AsyncMock()
+        rag._initialize_processors()
+        assert "audio" not in rag.modal_processors
+        assert "video" in rag.modal_processors
+        assert rag.modal_processors["video"].audio_processor.asr_model == "whisper-1"

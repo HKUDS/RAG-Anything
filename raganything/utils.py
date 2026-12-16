@@ -219,6 +219,13 @@ _HTML_CELL_RE = re.compile(
     r"<t[dh]\b([^>]*)>(.*?)</t[dh]>", flags=re.IGNORECASE | re.DOTALL
 )
 _HTML_COLSPAN_RE = re.compile(r"\bcolspan\s*=\s*['\"]?(\d+)", flags=re.IGNORECASE)
+_HTML_THEAD_RE = re.compile(
+    r"<thead\b[^>]*>(.*?)</thead\s*>", re.IGNORECASE | re.DOTALL
+)
+_HTML_HEADER_SCOPE_RE = re.compile(
+    r"<th\b[^>]*\sscope\s*=\s*['\"]?(row|col)(?:group)?\b", re.IGNORECASE
+)
+_HTML_DATA_CELL_RE = re.compile(r"<td\b[^>]*>(.*?)</td>", re.IGNORECASE | re.DOTALL)
 _HTML_TAG_STRIP_RE = re.compile(r"<[^>]+>")
 
 
@@ -339,6 +346,27 @@ def _html_row_signature(tr_html: str) -> Tuple[int, List[str]]:
     return col_count, norm_texts
 
 
+def _html_header_row_count(body: str, rows: List[str]) -> int:
+    """Count leading column headers, excluding row labels in the table body."""
+    thead = _HTML_THEAD_RE.search(body)
+    if thead and not _HTML_TR_RE.search(body, 0, thead.start()):
+        return len(_HTML_TR_RE.findall(thead.group(1)))
+
+    for index, row in enumerate(rows):
+        if not re.search(r"<th\b", row, re.IGNORECASE):
+            return index
+        scopes = {scope.lower() for scope in _HTML_HEADER_SCOPE_RE.findall(row)}
+        if "row" in scopes:
+            return index
+
+        # A column header can have an empty corner cell. Otherwise, mixed
+        # th/td rows may be data with row labels, even when the text repeats.
+        data_cells = _HTML_DATA_CELL_RE.findall(row)
+        if data_cells and ("col" not in scopes or any(c.strip() for c in data_cells)):
+            return index
+    return len(rows)
+
+
 def _try_merge_html_tables(prev_body: str, curr_body: str) -> Optional[str]:
     """Merge two HTML <table> blocks if their column counts match."""
     if "<table" not in prev_body.lower() or "<table" not in curr_body.lower():
@@ -358,12 +386,13 @@ def _try_merge_html_tables(prev_body: str, curr_body: str) -> Optional[str]:
         return None
 
     # Remove only explicit repeated header rows, never equal data rows.
+    header_count = min(
+        _html_header_row_count(prev_body, prev_trs),
+        _html_header_row_count(curr_body, curr_trs),
+    )
     start_idx = 0
     while (
-        start_idx < len(curr_trs)
-        and start_idx < len(prev_trs)
-        and re.search(r"<th\b", curr_trs[start_idx], re.IGNORECASE)
-        and curr_sigs[start_idx][1] == prev_sigs[start_idx][1]
+        start_idx < header_count and curr_sigs[start_idx][1] == prev_sigs[start_idx][1]
     ):
         start_idx += 1
 
