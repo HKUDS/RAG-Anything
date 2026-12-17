@@ -407,9 +407,10 @@ class RAGAnything(QueryMixin, ProcessorMixin, BatchMixin):
         async with self._initialization_lock:
             return await self._initialize_lightrag(require_parser=require_parser)
 
-    async def _initialize_lightrag(self, *, require_parser: bool):
+    async def _initialize_lightrag(self, *, require_parser: bool = True):
         """Initialize under the instance lock, leaving failed caches retryable."""
         try:
+            # Per-call overrides check their own parser before initialization.
             if require_parser and not self._parser_installation_checked:
                 if not self.doc_parser.check_installation():
                     error_msg = self._parser_installation_error_message(

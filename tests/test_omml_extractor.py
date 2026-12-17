@@ -76,6 +76,42 @@ class TestOmmlToLatex:
         )
         assert omml_to_latex(elem) == r"\frac{a}{b}"
 
+    @pytest.mark.parametrize(
+        ("fraction_type", "expected"),
+        [
+            ("bar", r"\frac{n}{k}"),
+            ("noBar", r"\genfrac{}{}{0pt}{}{n}{k}"),
+        ],
+    )
+    def test_fraction_type(self, fraction_type, expected):
+        # Word's binomial coefficient is a no-bar fraction: as \frac it read
+        # as n/k.
+        elem = _wrap_in_omath(
+            "<m:f>"
+            f'<m:fPr><m:type m:val="{fraction_type}"/></m:fPr>'
+            "<m:num><m:r><m:t>n</m:t></m:r></m:num>"
+            "<m:den><m:r><m:t>k</m:t></m:r></m:den>"
+            "</m:f>"
+        )
+        assert omml_to_latex(elem) == expected
+
+    @pytest.mark.parametrize(
+        ("phant_pr", "expected"),
+        [
+            ("", "x"),
+            ("<m:phantPr/>", "x"),
+            ("<m:phantPr><m:show/></m:phantPr>", "x"),
+            ('<m:phantPr><m:show m:val="1"/></m:phantPr>', "x"),
+            ('<m:phantPr><m:show m:val="0"/></m:phantPr>', r"\phantom{x}"),
+            ('<m:phantPr><m:show m:val="off"/></m:phantPr>', r"\phantom{x}"),
+        ],
+    )
+    def test_phantom_shows_its_base_unless_hidden(self, phant_pr, expected):
+        elem = _wrap_in_omath(
+            f"<m:phant>{phant_pr}<m:e><m:r><m:t>x</m:t></m:r></m:e></m:phant>"
+        )
+        assert omml_to_latex(elem) == expected
+
     def test_superscript(self):
         elem = _wrap_in_omath(
             "<m:sSup>"
@@ -230,6 +266,36 @@ class TestOmmlToLatex:
         )
         assert omml_to_latex(elem) == "[x]"
 
+    @pytest.mark.parametrize(
+        "beg,end,expected",
+        [
+            ("\u27e8", "\u27e9", r"\langle x\rangle"),
+            ("\u230a", "\u230b", r"\lfloor x\rfloor"),
+            ("\u2308", "\u2309", r"\lceil x\rceil"),
+        ],
+    )
+    def test_command_delimiters_are_separated_from_variables(self, beg, end, expected):
+        # \langle, \lfloor and \lceil are control words: a letter right after
+        # one extends its name, so "\langlex" is an undefined command.
+        elem = _wrap_in_omath(
+            "<m:d>"
+            f'<m:dPr><m:begChr m:val="{beg}"/><m:endChr m:val="{end}"/></m:dPr>'
+            "<m:e><m:r><m:t>x</m:t></m:r></m:e>"
+            "</m:d>"
+        )
+        assert omml_to_latex(elem).rstrip() == expected
+
+    def test_closing_command_delimiter_is_separated_from_the_next_run(self):
+        elem = _wrap_in_omath(
+            "<m:d>"
+            '<m:dPr><m:begChr m:val="\u27e8"/><m:endChr m:val="\u27e9"/></m:dPr>'
+            "<m:e><m:r><m:t>a</m:t></m:r></m:e>"
+            "<m:e><m:r><m:t>b</m:t></m:r></m:e>"
+            "</m:d>"
+            "<m:r><m:t>c</m:t></m:r>"
+        )
+        assert omml_to_latex(elem) == r"\langle a,b\rangle c"
+
     @pytest.mark.parametrize("revision", ["del", "moveFrom"])
     def test_tracked_deletion_inside_an_equation_is_left_out(self, revision):
         # x + y edited to x + z with track changes on
@@ -305,6 +371,26 @@ class TestOmmlToLatex:
         )
         assert omml_to_latex(elem) == r"\underline{x}"
 
+    @pytest.mark.parametrize("bar_pr", ["", "<m:barPr/>"])
+    def test_bar_without_position_is_an_underline_as_in_word(self, bar_pr):
+        # Without m:pos, Office's bar is at the bottom
+        # ([MS-OE376], note on ECMA-376 Part 4 7.1.2.84 pos).
+        elem = _wrap_in_omath(
+            f"<m:bar>{bar_pr}<m:e><m:r><m:t>x</m:t></m:r></m:e></m:bar>"
+        )
+        assert omml_to_latex(elem) == r"\underline{x}"
+
+    @pytest.mark.parametrize(
+        "group_pr",
+        ["", "<m:groupChrPr/>", '<m:groupChrPr><m:pos m:val="bot"/></m:groupChrPr>'],
+    )
+    def test_group_character_without_chr_is_a_bottom_brace(self, group_pr):
+        # ECMA-376 groupChrPr: when omitted, U+23DF is the character, at the bottom.
+        elem = _wrap_in_omath(
+            f"<m:groupChr>{group_pr}<m:e><m:r><m:t>a+b</m:t></m:r></m:e></m:groupChr>"
+        )
+        assert omml_to_latex(elem) == r"\underbrace{a+b}"
+
     def test_unicode_symbol_substitution(self):
         # ≤ should map to \leq.
         elem = _wrap_in_omath("<m:r><m:t>a\u2264b</m:t></m:r>")
@@ -362,6 +448,44 @@ class TestOmmlToLatex:
         )
         # A separator before a closing brace is harmless math whitespace.
         assert omml_to_latex(elem).replace(" ", "") == r"\frac{\infty}{x}"
+
+    @pytest.mark.parametrize(
+        ("border_box_pr", "expected"),
+        [
+            ("", r"\boxed{x}"),
+            ("<m:borderBoxPr/>", r"\boxed{x}"),
+            ('<m:borderBoxPr><m:hideTop m:val="1"/></m:borderBoxPr>', r"\boxed{x}"),
+            ("<m:borderBoxPr><m:strikeBLTR/></m:borderBoxPr>", r"\cancel{\boxed{x}}"),
+            (
+                "<m:borderBoxPr><m:hideTop/><m:hideBot/><m:hideLeft/><m:hideRight/>"
+                "<m:strikeBLTR/></m:borderBoxPr>",
+                r"\cancel{x}",
+            ),
+            (
+                "<m:borderBoxPr><m:hideTop/><m:hideBot/><m:hideLeft/><m:hideRight/>"
+                "<m:strikeTLBR/></m:borderBoxPr>",
+                r"\bcancel{x}",
+            ),
+            (
+                "<m:borderBoxPr><m:hideTop/><m:hideBot/><m:hideLeft/><m:hideRight/>"
+                '<m:strikeBLTR/><m:strikeTLBR m:val="1"/></m:borderBoxPr>',
+                r"\xcancel{x}",
+            ),
+            (
+                '<m:borderBoxPr><m:strikeBLTR m:val="0"/></m:borderBoxPr>',
+                r"\boxed{x}",
+            ),
+        ],
+    )
+    def test_border_box_draws_its_sides_and_strikes(self, border_box_pr, expected):
+        # Word's cancel is a border box with hidden sides and a strike; the
+        # box and the strike were both dropped, so a cancelled term read as
+        # a term that stays.
+        elem = _wrap_in_omath(
+            f"<m:borderBox>{border_box_pr}"
+            "<m:e><m:r><m:t>x</m:t></m:r></m:e></m:borderBox>"
+        )
+        assert omml_to_latex(elem) == expected
 
 
 def test_symbol_boundaries_survive_docx_extraction_and_enrichment(tmp_path):

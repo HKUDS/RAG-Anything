@@ -469,7 +469,14 @@ def _h_text(element: ET.Element) -> str:
 def _h_fraction(element: ET.Element) -> str:
     num = _first_child(element, "num")
     den = _first_child(element, "den")
-    return r"\frac{" + _convert_children(num) + "}{" + _convert_children(den) + "}"
+    # m:fPr/m:type noBar stacks the two parts with no line between them:
+    # Word's binomial coefficient is one inside parentheses.
+    cmd = r"\frac"
+    pr = _first_child(element, "fPr")
+    type_elem = _first_child(pr, "type") if pr is not None else None
+    if type_elem is not None and type_elem.get(_M + "val") == "noBar":
+        cmd = r"\genfrac{}{}{0pt}{}"
+    return cmd + "{" + _convert_children(num) + "}{" + _convert_children(den) + "}"
 
 
 def _h_superscript(element: ET.Element) -> str:
@@ -644,7 +651,21 @@ def _h_delimiter(element: ET.Element) -> str:
         if sep_elem is not None:
             sep = sep_elem.get(_M + "val", sep)
     inner = sep.join(_convert_children(e) for e in _children_by_tag(element, "e"))
-    return _delim_to_latex(beg) + inner + _delim_to_latex(end)
+    opening = _delim_to_latex(beg)
+    closing = _delim_to_latex(end)
+    # \langle, \lfloor, \lceil and their closing forms are control words, which
+    # consume the ASCII letters after them: ⟨x⟩ would read "\langlex". Separate
+    # them as _escape_text does for symbols; whatever follows the closing one
+    # is in another node, so it is always separated.
+    if (
+        opening[:1] == "\\"
+        and opening[-1:].isalpha()
+        and re.match(r"[A-Za-z]", inner[:1])
+    ):
+        opening += " "
+    if closing[:1] == "\\" and closing[-1:].isalpha():
+        closing += " "
+    return opening + inner + closing
 
 
 def _delim_to_latex(ch: str) -> str:
@@ -691,8 +712,10 @@ def _h_eq_array(element: ET.Element) -> str:
 
 def _h_bar(element: ET.Element) -> str:
     # m:bar — accent bar; pos="top" → overline, pos="bot" → underline.
+    # Without m:pos, Office draws the bar at the bottom ([MS-OE376], note on
+    # ECMA-376 Part 4 7.1.2.84 pos; the standard itself says top).
     pr = _first_child(element, "barPr")
-    pos = "top"
+    pos = "bot"
     if pr is not None:
         pos_elem = _first_child(pr, "pos")
         if pos_elem is not None:
@@ -728,13 +751,15 @@ def _h_group_chr(element: ET.Element) -> str:
     # m:groupChr — group expression with a character on top or bottom (e.g.
     # an over-brace). We emit the most common forms and fall through.
     pr = _first_child(element, "groupChrPr")
-    chr_val = ""
+    # ECMA-376 groupChrPr: when m:chr is omitted the character is U+23DF
+    # (BOTTOM CURLY BRACKET), placed at the bottom.
+    chr_val = "\u23df"
     pos = "top"
     if pr is not None:
         chr_elem = _first_child(pr, "chr")
         pos_elem = _first_child(pr, "pos")
         if chr_elem is not None:
-            chr_val = chr_elem.get(_M + "val", "")
+            chr_val = chr_elem.get(_M + "val", chr_val)
         if pos_elem is not None:
             pos = pos_elem.get(_M + "val", pos)
     base = _first_child(element, "e")
@@ -764,8 +789,44 @@ def _h_box(element: ET.Element) -> str:
     return _convert_children(_first_child(element, "e"))
 
 
+def _h_border_box(element: ET.Element) -> str:
+    # m:borderBox draws a box around its base. Word's "cancel" is a border
+    # box with all four sides hidden and a diagonal strike, so the sides and
+    # strikes in m:borderBoxPr decide the command.
+    body = _convert_children(_first_child(element, "e"))
+    pr = _first_child(element, "borderBoxPr")
+
+    def on(prop: str) -> bool:
+        child = _first_child(pr, prop) if pr is not None else None
+        if child is None:
+            return False
+        val = (child.get(_M + "val") or "on").strip().lower()
+        return val not in ("0", "off", "false")
+
+    hidden = all(on(side) for side in ("hideTop", "hideBot", "hideLeft", "hideRight"))
+    text = body if hidden else r"\boxed{" + body + "}"
+    up, down = on("strikeBLTR"), on("strikeTLBR")
+    if up and down:
+        return r"\xcancel{" + text + "}"
+    if up:
+        return r"\cancel{" + text + "}"
+    if down:
+        return r"\bcancel{" + text + "}"
+    return text
+
+
 def _h_phantom(element: ET.Element) -> str:
-    return r"\phantom{" + _convert_children(_first_child(element, "e")) + "}"
+    # A phantom shows its base unless m:phantPr/m:show is off: Word writes
+    # one with the base shown for \smash-like spacing, and only show off is
+    # \phantom (the space kept, the base hidden).
+    body = _convert_children(_first_child(element, "e"))
+    pr = _first_child(element, "phantPr")
+    show = _first_child(pr, "show") if pr is not None else None
+    if show is not None:
+        val = (show.get(_M + "val") or "on").strip().lower()
+        if val in ("0", "off", "false"):
+            return r"\phantom{" + body + "}"
+    return body
 
 
 def _h_removed(element: ET.Element) -> str:
@@ -803,6 +864,7 @@ _HANDLERS: Dict[str, Any] = {
     "limLow": _h_lim_low,
     "limUpp": _h_lim_upp,
     "box": _h_box,
+    "borderBox": _h_border_box,
     "phant": _h_phantom,
     "del": _h_removed,
     "moveFrom": _h_removed,

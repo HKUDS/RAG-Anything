@@ -9,7 +9,7 @@ import base64
 import argparse
 from functools import partial
 from lightrag.llm.openai import openai_complete_if_cache, openai_embed
-from lightrag.utils import EmbeddingFunc
+from lightrag.utils import EmbeddingFunc, get_env_value
 from lightrag.kg.shared_storage import initialize_pipeline_status
 from lightrag import LightRAG
 from raganything.modalprocessors import (
@@ -183,6 +183,7 @@ async def initialize_rag(api_key: str, base_url: str = None):
         embedding_func=EmbeddingFunc(
             embedding_dim=embedding_dim,
             max_token_size=8192,
+            send_dimensions=get_env_value("EMBEDDING_SEND_DIM", False, bool),
             func=partial(
                 openai_embed.func,
                 model=embedding_model,

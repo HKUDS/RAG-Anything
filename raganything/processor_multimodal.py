@@ -15,6 +15,7 @@ from lightrag.utils import compute_mdhash_id
 from raganything.base import DocStatus
 from raganything.modalprocessors import ModalCaptionError
 from raganything.document_context import skip_kg_for
+from raganything.document_controls import is_vector_only
 from raganything.modal_ownership import (
     caption_node,
     modal_chunk_id,
@@ -139,9 +140,10 @@ class MultimodalIngestMixin:
             self.logger.warning("Falling back to individual multimodal processing")
             config = getattr(self, "config", None)
             mode = getattr(config, "multimodal_kg_extraction_mode", "legacy")
-            token = skip_kg_for.set(
-                self.lightrag if str(mode).strip().lower() == "skip" else None
+            skip_kg = str(mode).strip().lower() == "skip" or await is_vector_only(
+                self.lightrag, doc_id
             )
+            token = skip_kg_for.set(self.lightrag if skip_kg else None)
             try:
                 await self._process_multimodal_content_individual(
                     multimodal_items, file_path, doc_id
@@ -248,7 +250,8 @@ class MultimodalIngestMixin:
                 doc_id, multimodal_chunk_ids
             )
 
-        if all_chunk_results:
+        # A vector-only document keeps its chunks but writes nothing to the graph.
+        if all_chunk_results and not await is_vector_only(self.lightrag, doc_id):
             from lightrag.operate import merge_nodes_and_edges
 
             (
@@ -623,6 +626,55 @@ class MultimodalIngestMixin:
             self.logger.error(f"Error storing chunks to storage: {e}")
             raise
 
+    async def _store_multimodal_entities_to_full_entities(
+        self, entities_to_store: dict[str, Any], doc_id: str
+    ):
+        """Store multimodal main entities to full_entities storage."""
+        try:
+            current_doc_entities = await self.lightrag.full_entities.get_by_id(doc_id)
+
+            if current_doc_entities is None:
+                entity_names = [
+                    entity_data["entity_name"]
+                    for entity_data in entities_to_store.values()
+                ]
+                doc_entities_data = {
+                    "entity_names": entity_names,
+                    "count": len(entity_names),
+                    "update_time": int(time.time()),
+                }
+            else:
+                existing_entity_names = list(
+                    current_doc_entities.get("entity_names", [])
+                )
+                seen_entity_names = set(existing_entity_names)
+
+                for entity_data in entities_to_store.values():
+                    entity_name = entity_data["entity_name"]
+                    if entity_name not in seen_entity_names:
+                        existing_entity_names.append(entity_name)
+                        seen_entity_names.add(entity_name)
+
+                doc_entities_data = {
+                    **current_doc_entities,
+                    "entity_names": existing_entity_names,
+                    "count": len(existing_entity_names),
+                    "update_time": int(time.time()),
+                }
+
+            await self.lightrag.full_entities.upsert({doc_id: doc_entities_data})
+            await self.lightrag.full_entities.index_done_callback()
+
+            self.logger.debug(
+                f"Added {len(entities_to_store)} multimodal main entities to full_entities for doc {doc_id}"
+            )
+
+        except Exception as e:
+            self.logger.error(
+                f"Error storing multimodal entities to full_entities: {e}"
+            )
+            raise
+
     async def _store_multimodal_main_entities(
         self,
         multimodal_data_list: list[dict[str, Any]],
@@ -778,7 +830,12 @@ class MultimodalIngestMixin:
             existing_chunks_count = current_doc_status.get("chunks_count", 0)
 
             already_listed = set(existing_chunks_list)
-            new_chunk_ids = [cid for cid in chunk_ids if cid not in already_listed]
+            new_chunk_ids = []
+            for cid in chunk_ids:
+                if cid not in already_listed:
+                    already_listed.add(cid)
+                    new_chunk_ids.append(cid)
+
             if not new_chunk_ids:
                 self.logger.debug(
                     f"All {len(chunk_ids)} multimodal chunks already listed "

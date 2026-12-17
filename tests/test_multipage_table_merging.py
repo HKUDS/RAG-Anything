@@ -209,6 +209,49 @@ class TestMergeContinuedTables:
         # Repeated header in second part should be stripped
         assert body.count("<th>Name</th>") == 1
 
+    @pytest.mark.parametrize(
+        "header, record",
+        [
+            ("", '<tr><th scope="row">Tea</th><td>42</td></tr>'),
+            ("", "<tr><th scope=rowgroup>Tea</th><th>42</th></tr>"),
+            (
+                "<tr><th>Item</th><th>Qty</th></tr>",
+                "<tr><th>Tea</th><td>42</td></tr>",
+            ),
+            (
+                '<tr><td></td><th scope="col">Orders</th></tr>',
+                '<tr><th scope="row">Tea</th><td>42</td></tr>',
+            ),
+            (
+                "<tr><td></td><th scope=colgroup>Orders</th></tr>"
+                "<tr><th>Item</th><th>Qty</th></tr>",
+                "<tr><th>Tea</th><td>42</td></tr>",
+            ),
+            (
+                "<thead><tr><td></td><th>Orders</th></tr>"
+                "<tr><th>Item</th><th>Qty</th></tr></thead>",
+                '<tr><th scope="row">Tea</th><td>42</td></tr>',
+            ),
+        ],
+    )
+    def test_html_keeps_repeated_records_with_row_headers(self, header, record):
+        pages = [
+            {
+                "type": "table",
+                "table_body": f"<table>{header}<tbody>{record}</tbody></table>",
+                "page_idx": page,
+                "table_caption": ["Table 1" if page == 0 else "Table 1 (continued)"],
+            }
+            for page in range(3)
+        ]
+
+        (merged,) = merge_continued_tables(pages)
+
+        assert merged["page_idx_end"] == 2
+        assert merged["table_body"].count(record) == 3
+        for label in ("Item", "Orders"):
+            assert merged["table_body"].count(label) == header.count(label)
+
 
 class TestConfigMergeContinuedTables:
     """Test configuration field for merge_continued_tables."""
@@ -236,15 +279,82 @@ def test_same_page_or_unlabelled_tables_remain_separate():
     assert len(merge_continued_tables([table, {**table, "page_idx": 1}])) == 2
 
 
-def test_different_numbered_table_does_not_continue_previous_table():
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        ("Table 1", "Table 2 (continued)"),
+        ("_Table 1_", "Table 2 (continued)"),
+        ("Table 1", "_Table 2 (continued)_"),
+        ("附Table 1", "附Table 2 (continued)"),
+    ],
+)
+def test_different_numbered_table_does_not_continue_previous_table(first, second):
     table = {
         "type": "table",
         "table_body": "| A | B |\n|---|---|\n|1|2|",
         "page_idx": 0,
-        "table_caption": ["Table 1"],
+        "table_caption": [first],
     }
-    other = {**table, "page_idx": 1, "table_caption": ["Table 2 (continued)"]}
+    other = {**table, "page_idx": 1, "table_caption": [second]}
     assert len(merge_continued_tables([table, other])) == 2
+
+
+@pytest.mark.parametrize(
+    ("caption", "label", "next_caption"),
+    [
+        ("Table 1", "Table 2 (continued)", ""),
+        ("Table 1", "Table 2 (cont.)", "Table 1 (continued)"),
+        ("表 1", "表 2（续）", "续表"),
+        ("Table 1a", "Table 1b (continued)", ""),
+        ("Table 2.1", "Table 2.2 (continued)", ""),
+    ],
+)
+def test_conflicting_continuation_text_preserves_both_tables(
+    caption, label, next_caption
+):
+    first = {
+        "type": "table",
+        "table_body": "| A | B |\n|---|---|\n|1|2|",
+        "page_idx": 0,
+        "table_caption": [caption],
+    }
+    marker = {"type": "text", "text": label, "page_idx": 1}
+    second = {
+        "type": "table",
+        "table_body": "| A | B |\n|---|---|\n|3|4|",
+        "page_idx": 1,
+    }
+    if next_caption:
+        second["table_caption"] = [next_caption]
+    blocks = [first, marker, second]
+    assert merge_continued_tables(blocks) == blocks
+
+
+def test_consumed_label_constrains_only_its_own_table():
+    def table(page):
+        return {
+            "type": "table",
+            "table_body": f"| A | B |\n|---|---|\n|{page}|2|",
+            "page_idx": page,
+        }
+
+    def label(number, page):
+        return {"type": "text", "text": f"Table {number} (continued)", "page_idx": page}
+
+    conflict = label(2, 2)
+    blocks = [
+        table(0),
+        label(1, 1),
+        table(1),
+        conflict,
+        table(2),
+        label(2, 3),
+        table(3),
+    ]
+    first, marker, second = merge_continued_tables(blocks)
+    assert (first["page_idx"], first["page_idx_end"]) == (0, 1)
+    assert marker == conflict
+    assert (second["page_idx"], second["page_idx_end"]) == (2, 3)
 
 
 @pytest.mark.parametrize(
