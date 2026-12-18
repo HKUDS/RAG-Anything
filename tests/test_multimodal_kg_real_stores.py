@@ -51,6 +51,35 @@ TABLE = {
 
 
 @pytest.mark.asyncio
+async def test_insert_content_list_with_unavailable_parser(
+    frontdoor_rag, monkeypatch, tmp_path
+):
+    rag = frontdoor_rag
+    monkeypatch.setattr(rag.doc_parser, "check_installation", lambda: False)
+    raw_file = tmp_path / "raw.pdf"
+    raw_file.write_bytes(b"%PDF-1.5\n")
+    text = "This passage documents quarterly revenue."
+
+    try:
+        await rag.insert_content_list(
+            [{"type": "text", "text": text, "page_idx": 0}, TABLE],
+            file_path="sales.pdf",
+            doc_id="doc-preparsed",
+        )
+        assert await rag.is_document_fully_processed("doc-preparsed")
+        status = await rag.lightrag.doc_status.get_by_id("doc-preparsed")
+        chunks = await rag.lightrag.text_chunks.get_by_ids(status["chunks_list"])
+        assert any(chunk and text in chunk["content"] for chunk in chunks)
+        entities = await rag.lightrag.full_entities.get_by_id("doc-preparsed")
+        assert "Sales (table)" in entities["entity_names"]
+
+        with pytest.raises(RuntimeError, match="not properly installed"):
+            await rag.process_document_complete(str(raw_file))
+    finally:
+        await close_frontdoor(rag)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["legacy", "packed", "per_item", "skip"])
 async def test_public_insertion_tracks_and_deletes_all_mode_chunks(frontdoor_rag, mode):
     rag = frontdoor_rag
