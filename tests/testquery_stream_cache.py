@@ -1,6 +1,6 @@
 import logging
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -75,6 +75,21 @@ async def test_streaming_ignores_preexisting_cached_text(query_harness):
     )
     assert [token async for token in result] == ["fresh"]
     cache.get_by_id.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_disabled_cache_skips_media_fingerprinting_and_flush(query_harness):
+    query, cache = query_harness
+    cache.global_config["enable_llm_cache"] = False
+    query.lightrag.aquery.return_value = "answer"
+    query._fingerprint_local_file = Mock(return_value="digest")
+
+    content = [{"type": "image", "img_path": "chart.png"}]
+    assert await query.aquery_with_multimodal("question", content) == "answer"
+    query._fingerprint_local_file.assert_not_called()
+    cache.get_by_id.assert_not_awaited()
+    cache.upsert.assert_not_awaited()
+    cache.index_done_callback.assert_not_awaited()
 
 
 @pytest.mark.asyncio
