@@ -369,47 +369,44 @@ class ContextExtractor:
         Returns:
             Truncated context text
         """
-        if not context:
+        budget = self.config.max_context_tokens
+        if not context or budget <= 0:
             return ""
 
-        # Use tokenizer if available for accurate token counting
         if self.tokenizer:
             tokens = self.tokenizer.encode(context)
-            if len(tokens) <= self.config.max_context_tokens:
+            if len(tokens) <= budget:
                 return context
-
-            # Truncate to max tokens and decode back to text
-            truncated_tokens = tokens[: self.config.max_context_tokens]
-            truncated_text = self.tokenizer.decode(truncated_tokens)
-
-            # Try to end at a sentence boundary
-            last_period = truncated_text.rfind(".")
-            last_newline = truncated_text.rfind("\n")
-
-            if last_period > len(truncated_text) * 0.8:
-                return truncated_text[: last_period + 1]
-            elif last_newline > len(truncated_text) * 0.8:
-                return truncated_text[:last_newline]
-            else:
-                return truncated_text + "..."
+            truncated = self.tokenizer.decode(tokens[:budget])
         else:
-            # Fallback to character-based truncation if no tokenizer
-            if len(context) <= self.config.max_context_tokens:
+            # Use characters as the budget unit when no tokenizer is available.
+            if len(context) <= budget:
                 return context
+            truncated = context[:budget]
 
-            # Simple truncation - fallback when no tokenizer available
-            truncated = context[: self.config.max_context_tokens]
+        def count(text: str) -> int:
+            return len(self.tokenizer.encode(text)) if self.tokenizer else len(text)
 
-            # Try to end at a sentence boundary
-            last_period = truncated.rfind(".")
-            last_newline = truncated.rfind("\n")
+        last_period = truncated.rfind(".")
+        last_newline = truncated.rfind("\n")
+        marker = "..."
+        if last_period > len(truncated) * 0.8:
+            truncated = truncated[: last_period + 1]
+        elif last_newline > len(truncated) * 0.8:
+            truncated = truncated[:last_newline]
+        else:
+            # Count the final text and marker together: adding the marker
+            # can change how the tokenizer encodes the last characters.
+            prefix = truncate_text(
+                truncated,
+                budget,
+                lambda text: count(text + marker) if text else 0,
+                "",
+            )
+            if prefix.strip():
+                return prefix + marker
 
-            if last_period > len(truncated) * 0.8:
-                return truncated[: last_period + 1]
-            elif last_newline > len(truncated) * 0.8:
-                return truncated[:last_newline]
-            else:
-                return truncated + "..."
+        return truncate_text(truncated, budget, count, "")
 
 
 class BaseModalProcessor:
