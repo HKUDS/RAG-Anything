@@ -1114,22 +1114,20 @@ class QueryMixin:
         citations = []
         seen = set()
         pattern = re.compile(
-            rf"(?:Table Image Path:|table_img_path:|image_path:|{_IMAGE_PATH_LABEL})[ \t]*([^\r\n]+)",
+            rf"(?:(?P<table>Table Image Path:|table_img_path:|"
+            rf"(?:Table Analysis:|表格分析：)[ \t]*\r?\n[ \t]*{_IMAGE_PATH_LABEL})"
+            rf"|image_path:|{_IMAGE_PATH_LABEL})[ \t]*(?P<path>[^\r\n]+)",
             re.IGNORECASE,
         )
         for source in sources:
             for match in pattern.finditer(source):
-                path = match.group(1).strip()
+                path = match.group("path").strip()
                 if len(path) >= 2 and path[0] == path[-1] and path[0] in ('"', "'"):
                     path = path[1:-1]
                 if not path or path.lower() == "none" or path in seen:
                     continue
                 seen.add(path)
-                kind = (
-                    "table_image"
-                    if match.group(0).lower().startswith(("table image", "table_img"))
-                    else "image"
-                )
+                kind = "table_image" if match.group("table") else "image"
                 citations.append({"type": kind, "path": path})
         return citations
 
