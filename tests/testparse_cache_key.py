@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from raganything.callbacks import CallbackManager
 from raganything.processor import ProcessorMixin
 from raganything.parser import DoclingParser, MineruParser, PaddleOCRParser
 
@@ -78,6 +79,51 @@ async def test_parse_cache_reuses_unchanged_file(tmp_path):
 
     assert processor.doc_parser.calls == 1
     assert second_result == first_result
+
+
+@pytest.mark.asyncio
+async def test_parse_cache_forwards_all_custom_parser_options(tmp_path):
+    class CustomParser:
+        def parse_document(self, file_path, output_base, legacy_cache_key, **kwargs):
+            return [{"type": "text", "text": f"{output_base}-{legacy_cache_key}"}]
+
+    processor = _make_processor(tmp_path)
+    processor.doc_parser = CustomParser()
+    document = tmp_path / "document.txt"
+    document.write_text("source document", encoding="utf-8")
+
+    content, _ = await processor.parse_document(
+        str(document), output_base="backend", legacy_cache_key="version"
+    )
+
+    assert content == [{"type": "text", "text": "backend-version"}]
+
+
+@pytest.mark.asyncio
+async def test_unresolvable_output_directory_preserves_parse_error_callback(tmp_path):
+    class FailingParser:
+        def parse_document(self, **kwargs):
+            raise OSError("parser could not create the output directory")
+
+    processor = _make_processor(tmp_path)
+    processor.doc_parser = FailingParser()
+    processor.callback_manager = CallbackManager()
+    processor.callback_manager.enable_event_log()
+    document = tmp_path / "document.txt"
+    document.write_text("source document", encoding="utf-8")
+    output = tmp_path / "loop"
+    try:
+        output.symlink_to(output, target_is_directory=True)
+    except OSError:
+        pytest.skip("This platform does not allow symbolic link creation")
+
+    with pytest.raises(OSError, match="parser could not create"):
+        await processor.parse_document(str(document), output_dir=output)
+
+    assert [event.event_type for event in processor.callback_manager.event_log] == [
+        "on_parse_start",
+        "on_parse_error",
+    ]
 
 
 @pytest.mark.asyncio
@@ -318,6 +364,57 @@ async def test_mineru_parse_cache_recreates_removed_image(tmp_path, monkeypatch)
 
     assert image.is_file()
     assert restored == first
+    assert len(calls) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy_cache", [False, True])
+async def test_mineru_parse_cache_honors_output_directory(
+    tmp_path, monkeypatch, legacy_cache
+):
+    processor = _make_processor(tmp_path)
+    processor.config.parser = "mineru"
+    processor.doc_parser = MineruParser()
+    monkeypatch.chdir(tmp_path)
+    calls = []
+
+    def run_mineru(input_path, output_dir, method="auto", **kwargs):
+        calls.append(input_path)
+        stem = Path(input_path).stem
+        out = Path(output_dir) / stem / method
+        (out / "images").mkdir(parents=True, exist_ok=True)
+        (out / "images" / "figure.png").write_bytes(b"parsed image")
+        (out / f"{stem}_content_list.json").write_text(
+            json.dumps([{"type": "image", "img_path": "images/figure.png"}]),
+            encoding="utf-8",
+        )
+
+    monkeypatch.setattr(processor.doc_parser, "_run_mineru_command", run_mineru)
+    document = tmp_path / "document.pdf"
+    document.write_bytes(b"synthetic PDF for a stubbed MinerU process")
+
+    first = await processor.parse_document(str(document))
+    first_image = Path(first[0][0]["img_path"])
+    default_dir = tmp_path / "output"
+    assert first_image.is_relative_to(default_dir)
+    assert first_image.is_file()
+    if legacy_cache:
+        # Simulate a persisted entry written before the directory was part of the key.
+        (entry,) = processor.parse_cache.entries.values()
+        legacy_key = processor._generate_cache_key(document)
+        processor.parse_cache.entries = {legacy_key: entry}
+    assert await processor.parse_document(str(document)) == first
+
+    second_dir = tmp_path / "another-output"
+    second = await processor.parse_document(str(document), output_dir="another-output")
+    second_image = Path(second[0][0]["img_path"])
+    assert second_image.is_relative_to(second_dir)
+    assert second_image.is_file()
+    assert first_image.is_file()
+    assert (
+        await processor.parse_document(str(document), output_dir=second_dir) == second
+    )
+    assert await processor.parse_document(str(document)) == first
     assert len(calls) == 2
 
 

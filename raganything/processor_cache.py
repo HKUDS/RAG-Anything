@@ -120,8 +120,23 @@ class ProcessorCacheMixin:
         content_signature = "\n".join(content_hash_data)
         return compute_mdhash_id(content_signature, prefix="doc-")
 
+    @staticmethod
+    def _cache_key_for_output_dir(cache_key: str, output_base: Path | None) -> str:
+        """Keep persisted artifact locations independent across output directories."""
+        if output_base is None:
+            return cache_key
+        identity = json.dumps([cache_key, str(output_base)])
+        return hashlib.md5(identity.encode()).hexdigest()
+
     async def _get_cached_result(
-        self, cache_key: str, file_path: Path, parse_method: str = None, **kwargs
+        self,
+        cache_key: str,
+        file_path: Path,
+        parse_method: str = None,
+        *,
+        output_base: Path | None,
+        legacy_cache_key: str,
+        parser_kwargs: dict[str, Any],
     ) -> tuple[list[dict[str, Any]], str] | None:
         """
         Get cached parsing result if available and valid
@@ -130,7 +145,9 @@ class ProcessorCacheMixin:
             cache_key: Cache key to look up
             file_path: Path to the file for mtime check
             parse_method: Parse method used
-            **kwargs: Additional parser parameters
+            output_base: Resolved directory for parser artifacts, if any
+            legacy_cache_key: Key used before the directory was part of the cache key
+            parser_kwargs: Additional parser parameters
 
         Returns:
             tuple[List[Dict[str, Any]], str] | None: (content_list, doc_id) or None if not found/invalid
@@ -140,6 +157,8 @@ class ProcessorCacheMixin:
 
         try:
             cached_data = await self.parse_cache.get_by_id(cache_key)
+            if not cached_data and legacy_cache_key != cache_key:
+                cached_data = await self.parse_cache.get_by_id(legacy_cache_key)
             if not cached_data:
                 return None
 
@@ -158,10 +177,19 @@ class ProcessorCacheMixin:
             if getattr(self.config, "merge_continued_tables", False):
                 current_config["merge_continued_tables"] = True
 
-            current_config.update(self._relevant_parser_kwargs(kwargs))
+            current_config.update(self._relevant_parser_kwargs(parser_kwargs))
 
             if cached_config != current_config:
                 self.logger.debug(f"Cache invalid - config changed: {cache_key}")
+                return None
+
+            # Cached media paths point to artifacts in the original output directory.
+            requested_output_dir = str(output_base) if output_base is not None else ""
+            cached_output_dir = cached_data.get("output_dir") or ""
+            if cached_output_dir != requested_output_dir:
+                self.logger.debug(
+                    f"Cache invalid - output directory changed: {cache_key}"
+                )
                 return None
 
             content_list = cached_data.get("content_list", [])
@@ -189,7 +217,6 @@ class ProcessorCacheMixin:
                                 f"Cache invalid - missing media file: {media_path}"
                             )
                             return None
-                cached_output_dir = cached_data.get("output_dir")
                 cached_parsed_dirs = cached_data.get("parsed_output_dirs") or []
                 extra_pairs = None
                 if cached_output_dir and cached_parsed_dirs:
