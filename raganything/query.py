@@ -731,11 +731,19 @@ class QueryMixin:
             content.get("image_footnote", content.get("img_footnote", []))
         )
 
+        parts = []
+        if captions:
+            parts.append(f"Image captions: {', '.join(captions)}")
+        if footnotes:
+            parts.append(f"Image footnotes: {', '.join(footnotes)}")
+
         if image_path and Path(image_path).exists():
             # If image exists, use vision model to generate description
             image_base64 = processor._encode_image_to_base64(image_path)
             if image_base64:
                 prompt = self._prompt_templates["QUERY_IMAGE_DESCRIPTION"]
+                if parts:
+                    prompt = "\n".join([prompt, *parts])
                 description = await processor.modal_caption_func(
                     prompt,
                     image_data=image_base64,
@@ -744,14 +752,8 @@ class QueryMixin:
                 return description
 
         # If image doesn't exist or processing failed, use existing information
-        parts = []
         if image_path:
-            parts.append(f"Image path: {image_path}")
-        if captions:
-            parts.append(f"Image captions: {', '.join(captions)}")
-        if footnotes:
-            parts.append(f"Image footnotes: {', '.join(footnotes)}")
-
+            parts.insert(0, f"Image path: {image_path}")
         return "; ".join(parts) if parts else "Image content information incomplete"
 
     async def _describe_table_for_query(
