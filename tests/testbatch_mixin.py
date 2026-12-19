@@ -82,6 +82,27 @@ def folder_harness(monkeypatch, tmp_path):
     return harness
 
 
+def test_process_folder_excludes_nested_configured_output(tmp_path, folder_harness):
+    output_dir = Path(folder_harness.config.parser_output_dir)
+    output_dir.mkdir()
+    (output_dir / "parser-result.txt").write_text("Old parse result", encoding="utf-8")
+
+    source_subdir = tmp_path / "more"
+    source_subdir.mkdir()
+    nested_source = source_subdir / "notes.txt"
+    nested_source.write_text("More input", encoding="utf-8")
+
+    asyncio.run(
+        folder_harness.process_folder_complete(str(tmp_path), display_stats=False)
+    )
+
+    processed = {
+        call.args[0]
+        for call in folder_harness.process_document_complete.await_args_list
+    }
+    assert processed == {str(tmp_path / "document.txt"), str(nested_source)}
+
+
 @pytest.mark.parametrize("max_workers", [0, -1])
 @pytest.mark.parametrize("use_config", [False, True])
 def test_process_folder_rejects_nonpositive_workers(
