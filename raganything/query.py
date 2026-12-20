@@ -203,7 +203,8 @@ class QueryMixin:
                             "img_path",
                             "image_path",
                             "file_path",
-                        ] and isinstance(value, str):
+                        ] and isinstance(value, (str, Path)):
+                            value = str(value)
                             file_fingerprint = self._fingerprint_local_file(value)
                             if file_fingerprint is not None:
                                 normalized_item[f"{key}_sha256"] = file_fingerprint
