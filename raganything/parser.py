@@ -2315,6 +2315,7 @@ class MineruParser(Parser):
         doc_path: Union[str, Path],
         output_dir: Optional[str] = None,
         lang: Optional[str] = None,
+        method: str = "auto",
         **kwargs,
     ) -> List[Dict[str, Any]]:
         """
@@ -2329,6 +2330,7 @@ class MineruParser(Parser):
             doc_path: Path to the document file (.doc, .docx, .ppt, .pptx, .xls, .xlsx)
             output_dir: Output directory path
             lang: Document language for OCR optimization
+            method: Parsing method for the converted PDF (auto, txt, ocr)
             **kwargs: Additional parameters for mineru command
 
         Returns:
@@ -2340,7 +2342,11 @@ class MineruParser(Parser):
 
             # Parse the converted PDF
             return self.parse_pdf(
-                pdf_path=pdf_path, output_dir=output_dir, lang=lang, **kwargs
+                pdf_path=pdf_path,
+                output_dir=output_dir,
+                method=method,
+                lang=lang,
+                **kwargs,
             )
 
         except Exception as e:
@@ -2386,7 +2392,9 @@ class MineruParser(Parser):
                 f"Warning: Office document detected ({ext}). "
                 f"MinerU 2.0 requires conversion to PDF first."
             )
-            return self.parse_office_doc(file_path, output_dir, lang, **kwargs)
+            return self.parse_office_doc(
+                file_path, output_dir, lang, method=method, **kwargs
+            )
         elif ext in self.TEXT_FORMATS:
             return self.parse_text_file(file_path, output_dir, lang, **kwargs)
         elif ext in HTML_FILE_EXTENSIONS:

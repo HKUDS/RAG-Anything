@@ -425,7 +425,12 @@ class QueryMixin:
                 )
 
             # Streaming results are single-use async iterators; never cache them as full answers.
-            use_cache = not kwargs.get("stream", False)
+            cache = getattr(self.lightrag, "llm_response_cache", None)
+            use_cache = (
+                not kwargs.get("stream", False)
+                and cache
+                and cache.global_config.get("enable_llm_cache", True)
+            )
 
             # Generate cache key for multimodal query
             cache_key = None
@@ -438,33 +443,15 @@ class QueryMixin:
                     **kwargs,
                 )
 
-            # Check cache if available and enabled
-            cached_result = None
-            if (
-                use_cache
-                and hasattr(self, "lightrag")
-                and self.lightrag
-                and hasattr(self.lightrag, "llm_response_cache")
-                and self.lightrag.llm_response_cache
-            ):
-                if self.lightrag.llm_response_cache.global_config.get(
-                    "enable_llm_cache", True
-                ):
-                    try:
-                        cached_result = (
-                            await self.lightrag.llm_response_cache.get_by_id(cache_key)
+                try:
+                    cached_result = await cache.get_by_id(cache_key)
+                    if isinstance(cached_result, dict) and cached_result.get("return"):
+                        self.logger.info(
+                            f"Multimodal query cache hit: {cache_key[:16]}..."
                         )
-                        if cached_result and isinstance(cached_result, dict):
-                            result_content = cached_result.get("return")
-                            if result_content:
-                                self.logger.info(
-                                    f"Multimodal query cache hit: {cache_key[:16]}..."
-                                )
-                                return result_content
-                    except Exception as e:
-                        self.logger.debug(
-                            f"Error accessing multimodal query cache: {e}"
-                        )
+                        return cached_result["return"]
+                except Exception as e:
+                    self.logger.debug(f"Error accessing multimodal query cache: {e}")
 
             # Process multimodal content to generate enhanced query text
             (
@@ -481,50 +468,28 @@ class QueryMixin:
                 enhanced_query, mode=mode, system_prompt=system_prompt, **kwargs
             )
 
-            # Save to cache if available and enabled
-            if (
-                isinstance(result, str)
-                and use_cache
-                and descriptions_complete
-                and hasattr(self, "lightrag")
-                and self.lightrag
-                and hasattr(self.lightrag, "llm_response_cache")
-                and self.lightrag.llm_response_cache
-            ):
-                if self.lightrag.llm_response_cache.global_config.get(
-                    "enable_llm_cache", True
-                ):
-                    try:
-                        # Create cache entry for multimodal query
-                        cache_entry = {
-                            "return": result,
-                            "cache_type": "multimodal_query",
-                            "original_query": query,
-                            "multimodal_content_count": len(multimodal_content),
-                            "mode": mode,
-                        }
-
-                        await self.lightrag.llm_response_cache.upsert(
-                            {cache_key: cache_entry}
-                        )
-                        self.logger.info(
-                            f"Saved multimodal query result to cache: {cache_key[:16]}..."
-                        )
-                    except Exception as e:
-                        self.logger.debug(
-                            f"Error saving multimodal query to cache: {e}"
-                        )
+            # A partial answer must not prevent a later description retry.
+            cache_answer = use_cache and descriptions_complete
+            if cache_answer and isinstance(result, str):
+                try:
+                    cache_entry = {
+                        "return": result,
+                        "cache_type": "multimodal_query",
+                        "original_query": query,
+                        "multimodal_content_count": len(multimodal_content),
+                        "mode": mode,
+                    }
+                    await cache.upsert({cache_key: cache_entry})
+                    self.logger.info(
+                        f"Saved multimodal query result to cache: {cache_key[:16]}..."
+                    )
+                except Exception as e:
+                    self.logger.debug(f"Error saving multimodal query to cache: {e}")
 
             # Ensure cache is persisted to disk
-            if (
-                use_cache
-                and hasattr(self, "lightrag")
-                and self.lightrag
-                and hasattr(self.lightrag, "llm_response_cache")
-                and self.lightrag.llm_response_cache
-            ):
+            if cache_answer:
                 try:
-                    await self.lightrag.llm_response_cache.index_done_callback()
+                    await cache.index_done_callback()
                 except Exception as e:
                     self.logger.debug(f"Error persisting multimodal query cache: {e}")
 
