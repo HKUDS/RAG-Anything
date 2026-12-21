@@ -300,20 +300,19 @@ def _try_merge_markdown_tables(prev_body: str, curr_body: str) -> Optional[str]:
 
     prev_header_norm = [c.lower() for c in prev_rows[0]]
 
-    # Filter curr_lines: drop separator lines and drop repeated header row if it matches prev_rows[0]
+    # Only the header delimiter is structural. Later rows of dashes can
+    # represent missing values in every column.
     appended_lines: List[str] = []
-    checked_first_non_sep = False
-    for line, cells in zip(curr_lines, curr_rows):
-        if _is_md_separator_row(cells):
+    for index, (line, cells) in enumerate(zip(curr_lines, curr_rows)):
+        if index < 2 and _is_md_separator_row(cells):
             continue
-        if not checked_first_non_sep:
-            checked_first_non_sep = True
-            if (
-                len(curr_rows) > 1
-                and _is_md_separator_row(curr_rows[1])
-                and [c.lower() for c in cells] == prev_header_norm
-            ):
-                continue
+        if (
+            index == 0
+            and len(curr_rows) > 1
+            and _is_md_separator_row(curr_rows[1])
+            and [c.lower() for c in cells] == prev_header_norm
+        ):
+            continue
         appended_lines.append(line)
 
     if not appended_lines:

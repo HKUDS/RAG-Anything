@@ -31,7 +31,7 @@ class TestMergeContinuedTables:
             },
             {
                 "type": "table",
-                "table_body": "| Column A | Column B |\n| --- | --- |\n| row 2 A | row 2 B |",
+                "table_body": "| Column A | Column B |\n| --- | --- |\n| -- | -- |\n| row 2 A | row 2 B |",
                 "table_caption": ["Financial Summary (continued)"],
                 "page_idx": 1,
             },
@@ -48,6 +48,9 @@ class TestMergeContinuedTables:
         assert "row 2 A" in table["table_body"]
         # Repeated header in second part should be deduplicated
         assert table["table_body"].count("Column A") == 1
+        # Missing values in the body are data, even when every cell is dashes.
+        assert table["table_body"].count("| --- | --- |") == 1
+        assert "| -- | -- |\n| row 2 A | row 2 B |" in table["table_body"]
 
     def test_merge_across_ignorable_continuation_text(self):
         content_list = [
