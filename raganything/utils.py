@@ -207,8 +207,8 @@ _CONTINUATION_MARKER_RE = re.compile(
     r"table\s*\d*.*\(?\bcont(?:inued)?\b\.?\)?"
     r"|.*\bcont(?:inued\b|\.).*"
     r"|continued(?:\s+from\s+previous\s+page|\s+on\s+next\s+page)?"
-    r"|续表.*"
-    r"|.*[(（]续[)）].*"
+    r"|[续續]表.*"
+    r"|.*[(（][续續][)）].*"
     r"|表\s*\d+.*续.*"
     r")$"
 )

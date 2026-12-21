@@ -398,6 +398,62 @@ def test_words_starting_with_cont_do_not_mark_continuation(caption):
     assert len(merge_continued_tables([first, second])) == 2
 
 
+@pytest.mark.parametrize(
+    ("caption", "continued_caption"),
+    [
+        ("綜合財務狀況表", "綜合財務狀況表（續）"),
+        ("表 1", "表 1 (續)"),
+        ("表 1", "續表 1"),
+        ("合并资产负债表", "合并资产负债表（续）"),
+        ("Table 1", "Table 1 (continued)"),
+    ],
+)
+def test_traditional_chinese_continuation_captions_merge(
+    caption, continued_caption
+):
+    first = {
+        "type": "table",
+        "table_body": "| A | B |\n|---|---|\n|1|2|",
+        "page_idx": 0,
+        "table_caption": [caption],
+    }
+    second = {
+        **first,
+        "table_body": "| A | B |\n|---|---|\n|3|4|",
+        "page_idx": 1,
+        "table_caption": [continued_caption],
+    }
+    (merged,) = merge_continued_tables([first, second])
+    assert merged["page_idx_end"] == 1
+    assert "|3|4|" in merged["table_body"]
+    assert merged["table_caption"] == [caption]
+
+
+@pytest.mark.parametrize(
+    ("caption", "continued_caption"),
+    [
+        ("表 1", "表 2（續）"),
+        ("表 1", "表 1 持續經營"),
+    ],
+)
+def test_traditional_chinese_non_continuation_captions_stay_separate(
+    caption, continued_caption
+):
+    first = {
+        "type": "table",
+        "table_body": "| A | B |\n|---|---|\n|1|2|",
+        "page_idx": 0,
+        "table_caption": [caption],
+    }
+    second = {
+        **first,
+        "table_body": "| A | B |\n|---|---|\n|3|4|",
+        "page_idx": 1,
+        "table_caption": [continued_caption],
+    }
+    assert len(merge_continued_tables([first, second])) == 2
+
+
 def test_merged_table_keeps_both_page_images_in_stored_chunk():
     from raganything.processor import ProcessorMixin
 
