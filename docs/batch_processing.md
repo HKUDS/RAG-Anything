@@ -150,8 +150,8 @@ Pass `dry_run=True` to preview the parse plan without initializing LightRAG or i
 python -m raganything.batch_parser examples/sample_docs/ --output ./output --workers 4
 
 # With specific parser
-python -m raganything.batch_parser examples/sample_docs/ --parser mineru --method auto
-python -m raganything.batch_parser examples/sample_docs/ --parser paddleocr --method ocr
+python -m raganything.batch_parser examples/sample_docs/ --output ./output --parser mineru --method auto
+python -m raganything.batch_parser examples/sample_docs/ --output ./output --parser paddleocr --method ocr
 
 # Without progress bar
 python -m raganything.batch_parser examples/sample_docs/ --output ./output --no-progress
