@@ -284,6 +284,26 @@ def test_markdown_table_with_angle_bracket_placeholders_stays_markdown(placehold
     assert "rows omitted for LLM context window budget; total rows: 20" in truncated
 
 
+@pytest.mark.parametrize(
+    "comment",
+    [
+        "<!-- old row\n<tr><td>obsolete</td></tr> -->",
+        "<!-- <table><tr><td>obsolete</td></tr></table> -->",
+    ],
+)
+def test_html_table_budget_ignores_commented_out_rows(comment):
+    from raganything.token_budget import truncate_table
+
+    header = "<tr><th>City</th></tr>"
+    body = f"<table>{comment}{header}" + "<tr><td>Paris</td></tr>" * 30 + "</table>"
+    assert truncate_table(body, len(body), len) == body
+    result = truncate_table(body, 200, len)
+    assert len(result) <= 200
+    assert "obsolete" not in result
+    assert header in result and "Paris" in result
+    assert "total rows: 30" in result
+
+
 def test_real_nested_and_empty_html_tables_still_raise():
     from raganything.token_budget import TokenBudgetError, truncate_table
 

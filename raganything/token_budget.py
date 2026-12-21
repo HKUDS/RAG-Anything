@@ -2,6 +2,7 @@
 
 import re
 
+_HTML_COMMENT_RE = re.compile(r"<!--.*?(?:-->|\Z)", re.DOTALL)
 _TABLE_OPEN_RE = re.compile(r"<table(?=[\s>/])", re.IGNORECASE)
 _TR_RE = re.compile(r"<tr(?=[\s>/])[^>]*>.*?</tr\s*>", re.IGNORECASE | re.DOTALL)
 _THEAD_RE = re.compile(
@@ -71,18 +72,21 @@ def _html_header_row_count(body, rows):
 def truncate_table(body, budget, count_tokens):
     if budget <= 0 or count_tokens(body) <= budget:
         return body
-    table_tags = _TABLE_OPEN_RE.findall(body)
+    # A commented-out row would become visible when rebuilt without its
+    # surrounding comment. Ignore it before counting tables or finding rows.
+    html = _HTML_COMMENT_RE.sub("", body) if "<!--" in body else body
+    table_tags = _TABLE_OPEN_RE.findall(html)
     if table_tags:
         if len(table_tags) != 1:
             raise TokenBudgetError(
                 "Split nested or multiple tables before applying a token budget"
             )
-        rows = _TR_RE.findall(body)
+        rows = _TR_RE.findall(html)
         if not rows:
             raise TokenBudgetError("HTML table has no complete rows to retain")
-        header_count = _html_header_row_count(body, rows)
+        header_count = _html_header_row_count(html, rows)
         header, data = "".join(rows[:header_count]), rows[header_count:]
-        caption = _CAPTION_RE.search(body)
+        caption = _CAPTION_RE.search(html)
 
         def render(n):
             omitted = len(data) - n
