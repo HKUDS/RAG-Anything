@@ -20,6 +20,30 @@ class TestMergeContinuedTables:
         ]
         assert merge_continued_tables(single) == single
 
+    def test_continuation_follows_all_html_row_groups(self):
+        header = "<thead><tr><th>Month</th></tr></thead>"
+        first = "<tbody><tr><td>January</td></tr></tbody>"
+        second = "<tbody><tr><td>February</td></tr></tbody>"
+        third = "<tbody><tr><td>March</td></tr></tbody>"
+        tables = [
+            {
+                "type": "table",
+                "page_idx": 0,
+                "table_body": f"<table>{header}{first}{second}</table>",
+            },
+            {
+                "type": "table",
+                "page_idx": 1,
+                "table_caption": ["Continued"],
+                "table_body": f"<table>{header}{third}</table>",
+            },
+        ]
+
+        (merged,) = merge_continued_tables(tables)
+        body = merged["table_body"]
+        assert body.count("Month") == 1
+        assert body.index("January") < body.index("February") < body.index("March")
+
     def test_merge_two_page_markdown_table_with_repeated_header(self):
         content_list = [
             {

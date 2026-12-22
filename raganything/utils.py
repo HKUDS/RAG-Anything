@@ -401,9 +401,10 @@ def _try_merge_html_tables(prev_body: str, curr_body: str) -> Optional[str]:
         return prev_body
 
     insertion = "\n".join(remaining_trs)
-    close_tbody = re.search(r"</tbody\s*>", prev_body, flags=re.IGNORECASE)
-    if close_tbody:
-        pos = close_tbody.start()
+    # A table may have several row groups. Continue after the last one.
+    close_tbodies = list(re.finditer(r"</tbody\s*>", prev_body, flags=re.IGNORECASE))
+    if close_tbodies:
+        pos = close_tbodies[-1].start()
         return f"{prev_body[:pos]}{insertion}\n{prev_body[pos:]}"
 
     close_table = re.search(r"</table\s*>", prev_body, flags=re.IGNORECASE)
