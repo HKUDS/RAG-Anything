@@ -45,7 +45,11 @@ class MultimodalIngestMixin:
         pipeline_status_lock: Any | None = None,
         force_reprocess: bool = False,
     ):
-        """Process multimodal content using specialized processors."""
+        """Process multimodal content using specialized processors.
+
+        ``file_path`` is stored as given: callers pass the document's resolved
+        file reference, the same one its text chunks are stored under.
+        """
         if not multimodal_items:
             self.logger.debug("No multimodal content to process")
             return
@@ -171,8 +175,6 @@ class MultimodalIngestMixin:
         self, multimodal_items: list[dict[str, Any]], file_path: str, doc_id: str
     ):
         """Process multimodal content individually (fallback method)."""
-        file_name = self._get_file_reference(file_path)
-
         all_chunk_results = []
         multimodal_chunk_ids = []
         failed_count = 0
@@ -208,7 +210,7 @@ class MultimodalIngestMixin:
                     ) = await processor.process_multimodal_content(
                         modal_content=item,
                         content_type=content_type,
-                        file_path=file_name,
+                        file_path=file_path,
                         item_info=item_info,
                         batch_mode=True,
                         doc_id=doc_id,
@@ -275,7 +277,7 @@ class MultimodalIngestMixin:
                 relation_chunks_storage=self.lightrag.relation_chunks,
                 current_file_number=1,
                 total_files=1,
-                file_path=file_name,
+                file_path=file_path,
             )
 
             await self.lightrag._insert_done()
@@ -474,14 +476,13 @@ class MultimodalIngestMixin:
             chunk_id = modal_chunk_id(formatted_chunk_content, doc_id)
             data["chunk_id"] = chunk_id
             tokens = len(self.lightrag.tokenizer.encode(formatted_chunk_content))
-            file_ref = self._get_file_reference(file_path)
 
             chunks[chunk_id] = {
                 "content": formatted_chunk_content,
                 "tokens": tokens,
                 "full_doc_id": doc_id,
                 "chunk_order_index": chunk_order_index,
-                "file_path": file_ref,
+                "file_path": file_path,
                 "llm_cache_list": [],
                 "is_multimodal": True,
                 "modal_entity_name": entity_info["entity_name"],
@@ -788,7 +789,6 @@ class MultimodalIngestMixin:
             pipeline_status,
             pipeline_status_lock,
         ) = await self._lightrag_pipeline_status_and_lock()
-        file_ref = self._get_file_reference(file_path)
 
         await merge_modal_graph(
             merge_nodes_and_edges,
@@ -806,7 +806,7 @@ class MultimodalIngestMixin:
             relation_chunks_storage=self.lightrag.relation_chunks,
             current_file_number=1,
             total_files=1,
-            file_path=file_ref,
+            file_path=file_path,
         )
 
         await self.lightrag._insert_done()
