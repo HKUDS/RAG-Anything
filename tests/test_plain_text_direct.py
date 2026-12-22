@@ -125,6 +125,19 @@ class TestMarkdownCodeFences:
             },
         ]
 
+    def test_inline_triple_backticks_do_not_open_a_fence(self, tmp_path):
+        (tmp_path / "diagram.png").write_bytes(PNG)
+        document = tmp_path / "doc.md"
+        document.write_text(
+            "```pip install x``` installs it.\n\n## Usage\n\n![Chart](diagram.png)\n"
+        )
+
+        blocks = MineruParser().parse_text_file(document)
+
+        assert [block["type"] for block in blocks] == ["text", "text", "image"]
+        assert blocks[0]["text"] == "```pip install x``` installs it."
+        assert blocks[1]["text_level"] == 2
+
     @pytest.mark.parametrize("marker", ["`", "~"])
     def test_longer_closing_fence_with_whitespace_is_accepted(self, marker):
         code = f"{marker * 4}markdown\n# Literal\n  {marker * 5}"

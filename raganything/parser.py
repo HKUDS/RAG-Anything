@@ -1164,9 +1164,11 @@ class Parser:
         inline_end = 0
         inline_offset = 0
         image_starts: set[int] = set()
-        fence_re = re.compile(r"^(`{3,}|~{3,})")
+        # A backtick fence's info string cannot contain a backtick, so a line
+        # like ```cmd``` is inline code, not an opening fence (CommonMark).
+        fence_re = re.compile(r"^(`{3,}(?=[^`]*$)|~{3,})")
         heading_re = re.compile(r"^(#{1,6})\s+(.+)$")
-        block_start_re = re.compile(r"^(?:#{1,6}\s+|`{3,}|~{3,})")
+        block_start_re = re.compile(r"^(?:#{1,6}\s+|`{3,}(?=[^`]*$)|~{3,})")
         for index, line in enumerate(lines):
             stripped = line.strip()
             if is_markdown:
