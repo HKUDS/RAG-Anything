@@ -1941,9 +1941,9 @@ class MineruParser(Parser):
             if not path.is_file():
                 return ""
             try:
-                with open(path, "r", encoding="utf-8") as f:
+                with open(path, "r", encoding="utf-8-sig") as f:
                     return f.read()
-            except OSError as e:
+            except (OSError, UnicodeDecodeError) as e:
                 cls.logger.warning(f"Could not read markdown file {path}: {e}")
                 return ""
 
@@ -1959,7 +1959,7 @@ class MineruParser(Parser):
             try:
 
                 def load_json(path: Path) -> Any:
-                    with open(path, "r", encoding="utf-8") as f:
+                    with open(path, "r", encoding="utf-8-sig") as f:
                         return json.load(f)
 
                 try:
