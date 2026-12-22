@@ -115,6 +115,24 @@ def test_table_large_markdown_structure_preserved():
     assert proc._count_tokens(truncated) <= 65
 
 
+@pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"])
+def test_markdown_budget_never_splits_a_cell_at_a_unicode_separator(newline):
+    from raganything.token_budget import truncate_table
+
+    rows = [
+        "| Name | Value |",
+        "| --- | --- |",
+        "| A\u2028B | 42 |",
+        "| C | " + "x" * 200 + " |",
+    ]
+    result = truncate_table(newline.join(rows) + newline, 120, len)
+
+    assert result.startswith("\n".join(rows[:3]) + "\n")
+    assert "1 rows omitted" in result
+    assert "total rows: 2" in result
+    assert len(result) <= 120
+
+
 def test_table_large_html_structure_preserved():
     lr = create_mock_lightrag()
     proc = TableModalProcessor(

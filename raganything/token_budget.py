@@ -103,7 +103,10 @@ def truncate_table(body, budget, count_tokens):
 
         return _fit_rows(data, render, budget, count_tokens)
 
-    lines = body.splitlines()
+    # Markdown ends rows only at CR/LF. splitlines() also cuts cells at U+2028.
+    lines = re.split(r"\r\n?|\n", body)
+    if not lines[-1]:
+        lines.pop()
     if len(lines) >= 2 and "|" in lines[0] and re.fullmatch(r"[\s|:\-]+", lines[1]):
         header, data = "\n".join(lines[:2]), lines[2:]
 
@@ -118,6 +121,7 @@ def truncate_table(body, budget, count_tokens):
 
         return _fit_rows(data, render, budget, count_tokens)
 
+    lines = body.splitlines()
     if len(lines) > 1:
         header, data = lines[0], lines[1:]
 
