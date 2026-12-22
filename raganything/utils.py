@@ -208,6 +208,8 @@ _CONTINUATION_MARKER_RE = re.compile(
     r"|.*\bcont(?:inued\b|\.).*"
     r"|continued(?:\s+from\s+previous\s+page|\s+on\s+next\s+page)?"
     r"|续表.*"
+    r"|續表(?:\s*\d+(?:[.-]\d+)*[a-z]?)?"
+    r"|.*[(（]續[)）]"
     r"|.*[(（]续[)）].*"
     r"|表\s*\d+.*续.*"
     r")$"
@@ -433,6 +435,11 @@ def _can_merge_table_captions(
     """Return False if curr_captions introduces a different explicit table title."""
     if not curr_captions:
         return True
+    # A trailing 續 marks continuation, but the preceding title still matters.
+    for caption in curr_captions:
+        match = re.fullmatch(r"(.+?)[(（]續[)）]", caption.strip())
+        if match and match[1].strip() not in prev_captions:
+            return False
     if all(_is_continuation_caption(c) for c in curr_captions):
         return True
     prev_norm = {c.strip().lower() for c in prev_captions if c.strip()}
@@ -528,9 +535,7 @@ def merge_continued_tables(content_list: List[Dict[str, Any]]) -> List[Dict[str,
         numbers = _table_numbers(prev_captions + markers)
         if item is merged_table:
             numbers.update(merged_numbers)
-        if len(numbers) > 1 or not _can_merge_table_captions(
-            prev_captions, curr_captions
-        ):
+        if len(numbers) > 1 or not _can_merge_table_captions(prev_captions, markers):
             i += 1
             continue
 
