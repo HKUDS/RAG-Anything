@@ -349,6 +349,23 @@ creating graph nodes or edges. This applies to text and multimodal items alike.
 Captions, speech transcription and embeddings still run. The setting follows
 each document through retries and forced multimodal reprocessing until deletion.
 
+#### Cancelling a batch item
+
+While a batch is running, call `rag.cancel_document(full_path)` from another
+task. Prefer a full path when different folders contain files with the same
+name. A request accepted for one file leaves the others running.
+
+- `process_folder_complete` includes the cancelled file in its failure log when
+  statistics are enabled.
+- `process_documents_with_rag_batch` registers files for cancellation during
+  the RAG stage after batch parsing. The file's entry in `rag_results` has
+  `status="cancelled"` and `processed=False`.
+
+If LightRAG is busy, cleanup can run in the background. A new submission of the
+same document waits for pending cleanup. Finalizing the stores stops outstanding
+cleanup tasks. A cancelled record retained because it shared text with another
+document can be deleted explicitly or cleared by resubmitting the file.
+
 #### Reducing multimodal LLM call count
 
 Concurrency settings change wall clock, not how many LLM calls a page issues.

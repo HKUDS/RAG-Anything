@@ -15,7 +15,12 @@ from lightrag.utils import compute_mdhash_id
 from raganything.base import DocStatus
 from raganything.modalprocessors import ModalCaptionError
 from raganything.document_context import skip_kg_for
-from raganything.document_controls import is_vector_only
+from raganything.document_controls import (
+    DocumentCancelledError,
+    cancellable,
+    is_vector_only,
+    raise_if_cancelled,
+)
 from raganything.modal_ownership import (
     caption_node,
     modal_chunk_id,
@@ -88,6 +93,7 @@ class MultimodalIngestMixin:
                             f"Document {doc_id} multimodal content is already processed"
                         )
                         if existing_doc_status.get("status") == DocStatus.HANDLING:
+                            self._begin_document_commit()
                             await self._mark_multimodal_processing_complete(doc_id)
                         return
 
@@ -117,6 +123,7 @@ class MultimodalIngestMixin:
                 multimodal_items=multimodal_items, file_path=file_path, doc_id=doc_id
             )
 
+            self._begin_document_commit()
             await self._mark_multimodal_processing_complete(doc_id)
 
             log_message = "Multimodal content processing complete"
@@ -136,6 +143,8 @@ class MultimodalIngestMixin:
                     doc_id=doc_id,
                 )
 
+        except DocumentCancelledError:
+            raise
         except ModalCaptionError as error:
             await self._mark_multimodal_failed(doc_id, file_path, error)
             raise
@@ -152,12 +161,15 @@ class MultimodalIngestMixin:
                 await self._process_multimodal_content_individual(
                     multimodal_items, file_path, doc_id
                 )
+            except DocumentCancelledError:
+                raise
             except Exception as fallback_error:
                 await self._mark_multimodal_failed(doc_id, file_path, fallback_error)
                 raise
             finally:
                 skip_kg_for.reset(token)
 
+            self._begin_document_commit()
             await self._mark_multimodal_processing_complete(doc_id)
 
     async def _mark_multimodal_failed(self, doc_id, file_path, error):
@@ -187,6 +199,7 @@ class MultimodalIngestMixin:
         next_order = existing_chunks_count
 
         for i, item in enumerate(multimodal_items):
+            raise_if_cancelled(self.lightrag, doc_id, file_path)
             try:
                 content_type = item.get("type", "unknown")
                 self.logger.info(
@@ -207,14 +220,18 @@ class MultimodalIngestMixin:
                         enhanced_caption,
                         entity_info,
                         chunk_results,
-                    ) = await processor.process_multimodal_content(
-                        modal_content=item,
-                        content_type=content_type,
-                        file_path=file_path,
-                        item_info=item_info,
-                        batch_mode=True,
-                        doc_id=doc_id,
-                        chunk_order_index=next_order,
+                    ) = await cancellable(
+                        self.lightrag,
+                        (doc_id, file_path),
+                        processor.process_multimodal_content(
+                            modal_content=item,
+                            content_type=content_type,
+                            file_path=file_path,
+                            item_info=item_info,
+                            batch_mode=True,
+                            doc_id=doc_id,
+                            chunk_order_index=next_order,
+                        ),
                     )
 
                     if entity_info and entity_info.get("chunk_ids"):
@@ -239,6 +256,8 @@ class MultimodalIngestMixin:
                         f"No suitable processor found for {content_type} type content"
                     )
 
+            except DocumentCancelledError:
+                raise
             except Exception as e:
                 failed_count += 1
                 if first_error is None:
@@ -288,6 +307,7 @@ class MultimodalIngestMixin:
             ) from first_error
 
         self.logger.info("Individual multimodal content processing complete")
+        self._begin_document_commit()
         await self._mark_multimodal_processing_complete(doc_id)
 
     def _modal_description_only_text(self, data: dict[str, Any]) -> str:

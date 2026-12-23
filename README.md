@@ -1101,6 +1101,32 @@ delete that document and ingest it again. This option requires LightRAG 1.4.x
 with the `_process_extract_entities` hook and a store that preserves document
 status metadata.
 
+#### 8c. Per-document cancellation
+
+To stop a queued or running ingestion, call `cancel_document` from another
+task using the document ID or full file path. Use a path before parsing if the
+document ID has not been assigned yet.
+
+```python
+accepted = rag.cancel_document("doc-report")
+```
+
+`True` means the cancellation request was accepted. `False` means no matching
+task can still be cancelled. A file name that matches multiple paths raises
+`ValueError`. The cancelled single-document call raises
+`raganything.DocumentCancelledError`. Other files in a batch keep running.
+See [cancelling a batch item](docs/batch_processing.md#cancelling-a-batch-item).
+
+Cancellation stops waiting for the parser or model. A parser thread or an
+entity extraction request already sent by LightRAG may finish in the background.
+Its result is discarded. Other stages stop at their next checkpoint.
+
+Cancelling a resubmission preserves the previously indexed document. If you
+cancel a retry after a failed ingestion, shared text chunks point back to the
+other document so search results cite the correct file. A retained cancellation
+record stays failed with `Cancelled by user` across restarts. You can explicitly
+delete it or submit the file again.
+
 #### 9. Deleting Documents
 
 Use `adelete_by_doc_id` to perform a cascading deletion of a document across both LightRAG and RAG-Anything. Core graph, vector, and document-status deletion is delegated to `LightRAG.adelete_by_doc_id` first; RAG-Anything's internal multimodal completion cache, pre-registration placeholder (`doc-pre-<file_name>`), and optional parsed output directory on disk are cleaned up only after core deletion succeeds:
@@ -1221,6 +1247,8 @@ RAGANYTHING_PUBLIC_ASSET_STRIP_PREFIX=/var/rag/output
 After parsing, each non-empty `img_path`, `table_img_path`, or `equation_img_path` may gain a sibling field `*_public_url` while the original path stays on disk for local processing. See [#272](https://github.com/HKUDS/RAG-Anything/issues/272).
 
 > **Scope today**: this mapping runs in the MinerU parser path only. Other parsers (e.g. Docling) keep working but will not produce `*_public_url` fields until the helper is wired into their content_list post-processing as well. If only one of the two env vars is set, RAG-Anything logs a warning and skips URL attachment.
+
+On a MinerU parse-cache hit, the returned public URLs reflect the current asset host and strip prefix. Removing the mapping removes those URLs on the next read. Local paths and document IDs stay the same. Images read directly from Markdown keep their local paths.
 
 ### Parser Configuration
 
