@@ -64,6 +64,13 @@ def _restore_latex_escapes(value: Any) -> Any:
     return value
 
 
+def _unescape_quotes(value: str) -> str:
+    # For text matched by the string patterns in _extract_fields_with_regex,
+    # where every " is part of a \" pair. Only \" is decoded: other backslashes,
+    # \\ included, are often LaTeX in these replies (\theta, a \\ row break)
+    return value.replace('\\"', '"')
+
+
 class ModalCaptionError(RuntimeError):
     """The caption model failed to describe a multimodal item.
 
@@ -825,27 +832,31 @@ class BaseModalProcessor:
 
         # Extract detailed_description
         desc_match = re.search(
-            r'"detailed_description":\s*"([^"]*(?:\\.[^"]*)*)"', response, re.DOTALL
+            r'"detailed_description":\s*"((?:\\.|[^"\\])*)"', response, re.DOTALL
         )
-        description = desc_match.group(1) if desc_match else ""
+        description = _unescape_quotes(desc_match.group(1)) if desc_match else ""
 
         # Extract entity_name
-        name_match = re.search(r'"entity_name":\s*"([^"]*(?:\\.[^"]*)*)"', response)
+        name_match = re.search(r'"entity_name":\s*"((?:\\.|[^"\\])*)"', response)
         entity_name = (
-            name_match.group(1)
+            _unescape_quotes(name_match.group(1))
             if name_match
             else f"entity_{compute_mdhash_id(response)}"
         )
 
         # Extract entity_type
-        type_match = re.search(r'"entity_type":\s*"([^"]*(?:\\.[^"]*)*)"', response)
-        entity_type = type_match.group(1) if type_match else "unknown"
+        type_match = re.search(r'"entity_type":\s*"((?:\\.|[^"\\])*)"', response)
+        entity_type = _unescape_quotes(type_match.group(1)) if type_match else "unknown"
 
         # Extract summary
         summary_match = re.search(
-            r'"summary":\s*"([^"]*(?:\\.[^"]*)*)"', response, re.DOTALL
+            r'"summary":\s*"((?:\\.|[^"\\])*)"', response, re.DOTALL
         )
-        summary = summary_match.group(1) if summary_match else description[:100]
+        summary = (
+            _unescape_quotes(summary_match.group(1))
+            if summary_match
+            else description[:100]
+        )
 
         return {
             "detailed_description": description,

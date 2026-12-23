@@ -1094,6 +1094,13 @@ class Parser:
         # keep resolving, as it did before decoding was introduced.
         decoded = urllib.parse.unquote(inner)
         candidates = [decoded] if decoded == inner else [decoded, inner]
+        # Prefer existing literal filenames such as figure#1.png. For a URL
+        # suffix, split before decoding so %23 remains part of the filename.
+        local_path = inner.partition("#")[0].partition("?")[0]
+        if local_path and local_path != inner:
+            candidates.append(urllib.parse.unquote(local_path))
+            if candidates[-1] != local_path:
+                candidates.append(local_path)
         for candidate in candidates:
             path = Path(candidate)
             if not path.is_absolute():
@@ -1164,9 +1171,11 @@ class Parser:
         inline_end = 0
         inline_offset = 0
         image_starts: set[int] = set()
-        fence_re = re.compile(r"^(`{3,}|~{3,})")
+        # A backtick fence's info string cannot contain a backtick, so a line
+        # like ```cmd``` is inline code, not an opening fence (CommonMark).
+        fence_re = re.compile(r"^(`{3,}(?=[^`]*$)|~{3,})")
         heading_re = re.compile(r"^(#{1,6})\s+(.+)$")
-        block_start_re = re.compile(r"^(?:#{1,6}\s+|`{3,}|~{3,})")
+        block_start_re = re.compile(r"^(?:#{1,6}\s+|`{3,}(?=[^`]*$)|~{3,})")
         for index, line in enumerate(lines):
             stripped = line.strip()
             if is_markdown:
@@ -1941,9 +1950,9 @@ class MineruParser(Parser):
             if not path.is_file():
                 return ""
             try:
-                with open(path, "r", encoding="utf-8") as f:
+                with open(path, "r", encoding="utf-8-sig") as f:
                     return f.read()
-            except OSError as e:
+            except (OSError, UnicodeDecodeError) as e:
                 cls.logger.warning(f"Could not read markdown file {path}: {e}")
                 return ""
 
@@ -1959,7 +1968,7 @@ class MineruParser(Parser):
             try:
 
                 def load_json(path: Path) -> Any:
-                    with open(path, "r", encoding="utf-8") as f:
+                    with open(path, "r", encoding="utf-8-sig") as f:
                         return json.load(f)
 
                 try:

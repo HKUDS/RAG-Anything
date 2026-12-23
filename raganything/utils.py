@@ -208,6 +208,8 @@ _CONTINUATION_MARKER_RE = re.compile(
     r"|.*\bcont(?:inued\b|\.).*"
     r"|continued(?:\s+from\s+previous\s+page|\s+on\s+next\s+page)?"
     r"|续表.*"
+    r"|續表(?:\s*\d+(?:[.-]\d+)*[a-z]?)?"
+    r"|.*[(（]續[)）]"
     r"|.*[(（]续[)）].*"
     r"|表\s*\d+.*续.*"
     r")$"
@@ -300,20 +302,19 @@ def _try_merge_markdown_tables(prev_body: str, curr_body: str) -> Optional[str]:
 
     prev_header_norm = [c.lower() for c in prev_rows[0]]
 
-    # Filter curr_lines: drop separator lines and drop repeated header row if it matches prev_rows[0]
+    # Only the header delimiter is structural. Later rows of dashes can
+    # represent missing values in every column.
     appended_lines: List[str] = []
-    checked_first_non_sep = False
-    for line, cells in zip(curr_lines, curr_rows):
-        if _is_md_separator_row(cells):
+    for index, (line, cells) in enumerate(zip(curr_lines, curr_rows)):
+        if index < 2 and _is_md_separator_row(cells):
             continue
-        if not checked_first_non_sep:
-            checked_first_non_sep = True
-            if (
-                len(curr_rows) > 1
-                and _is_md_separator_row(curr_rows[1])
-                and [c.lower() for c in cells] == prev_header_norm
-            ):
-                continue
+        if (
+            index == 0
+            and len(curr_rows) > 1
+            and _is_md_separator_row(curr_rows[1])
+            and [c.lower() for c in cells] == prev_header_norm
+        ):
+            continue
         appended_lines.append(line)
 
     if not appended_lines:
@@ -401,9 +402,10 @@ def _try_merge_html_tables(prev_body: str, curr_body: str) -> Optional[str]:
         return prev_body
 
     insertion = "\n".join(remaining_trs)
-    close_tbody = re.search(r"</tbody\s*>", prev_body, flags=re.IGNORECASE)
-    if close_tbody:
-        pos = close_tbody.start()
+    # A table may have several row groups. Continue after the last one.
+    close_tbodies = list(re.finditer(r"</tbody\s*>", prev_body, flags=re.IGNORECASE))
+    if close_tbodies:
+        pos = close_tbodies[-1].start()
         return f"{prev_body[:pos]}{insertion}\n{prev_body[pos:]}"
 
     close_table = re.search(r"</table\s*>", prev_body, flags=re.IGNORECASE)
@@ -433,6 +435,11 @@ def _can_merge_table_captions(
     """Return False if curr_captions introduces a different explicit table title."""
     if not curr_captions:
         return True
+    # A trailing 續 marks continuation, but the preceding title still matters.
+    for caption in curr_captions:
+        match = re.fullmatch(r"(.+?)[(（]續[)）]", caption.strip())
+        if match and match[1].strip() not in prev_captions:
+            return False
     if all(_is_continuation_caption(c) for c in curr_captions):
         return True
     prev_norm = {c.strip().lower() for c in prev_captions if c.strip()}
@@ -528,9 +535,7 @@ def merge_continued_tables(content_list: List[Dict[str, Any]]) -> List[Dict[str,
         numbers = _table_numbers(prev_captions + markers)
         if item is merged_table:
             numbers.update(merged_numbers)
-        if len(numbers) > 1 or not _can_merge_table_captions(
-            prev_captions, curr_captions
-        ):
+        if len(numbers) > 1 or not _can_merge_table_captions(prev_captions, markers):
             i += 1
             continue
 
