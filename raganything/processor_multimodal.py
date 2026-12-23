@@ -15,6 +15,12 @@ from lightrag.utils import compute_mdhash_id
 from raganything.base import DocStatus
 from raganything.modalprocessors import ModalCaptionError
 from raganything.document_context import skip_kg_for
+from raganything.document_controls import (
+    DocumentCancelledError,
+    cancellable,
+    is_vector_only,
+    raise_if_cancelled,
+)
 from raganything.modal_ownership import (
     caption_node,
     modal_chunk_id,
@@ -44,7 +50,11 @@ class MultimodalIngestMixin:
         pipeline_status_lock: Any | None = None,
         force_reprocess: bool = False,
     ):
-        """Process multimodal content using specialized processors."""
+        """Process multimodal content using specialized processors.
+
+        ``file_path`` is stored as given: callers pass the document's resolved
+        file reference, the same one its text chunks are stored under.
+        """
         if not multimodal_items:
             self.logger.debug("No multimodal content to process")
             return
@@ -83,6 +93,7 @@ class MultimodalIngestMixin:
                             f"Document {doc_id} multimodal content is already processed"
                         )
                         if existing_doc_status.get("status") == DocStatus.HANDLING:
+                            self._begin_document_commit()
                             await self._mark_multimodal_processing_complete(doc_id)
                         return
 
@@ -112,6 +123,7 @@ class MultimodalIngestMixin:
                 multimodal_items=multimodal_items, file_path=file_path, doc_id=doc_id
             )
 
+            self._begin_document_commit()
             await self._mark_multimodal_processing_complete(doc_id)
 
             log_message = "Multimodal content processing complete"
@@ -131,6 +143,8 @@ class MultimodalIngestMixin:
                     doc_id=doc_id,
                 )
 
+        except DocumentCancelledError:
+            raise
         except ModalCaptionError as error:
             await self._mark_multimodal_failed(doc_id, file_path, error)
             raise
@@ -139,19 +153,23 @@ class MultimodalIngestMixin:
             self.logger.warning("Falling back to individual multimodal processing")
             config = getattr(self, "config", None)
             mode = getattr(config, "multimodal_kg_extraction_mode", "legacy")
-            token = skip_kg_for.set(
-                self.lightrag if str(mode).strip().lower() == "skip" else None
+            skip_kg = str(mode).strip().lower() == "skip" or await is_vector_only(
+                self.lightrag, doc_id
             )
+            token = skip_kg_for.set(self.lightrag if skip_kg else None)
             try:
                 await self._process_multimodal_content_individual(
                     multimodal_items, file_path, doc_id
                 )
+            except DocumentCancelledError:
+                raise
             except Exception as fallback_error:
                 await self._mark_multimodal_failed(doc_id, file_path, fallback_error)
                 raise
             finally:
                 skip_kg_for.reset(token)
 
+            self._begin_document_commit()
             await self._mark_multimodal_processing_complete(doc_id)
 
     async def _mark_multimodal_failed(self, doc_id, file_path, error):
@@ -169,8 +187,6 @@ class MultimodalIngestMixin:
         self, multimodal_items: list[dict[str, Any]], file_path: str, doc_id: str
     ):
         """Process multimodal content individually (fallback method)."""
-        file_name = self._get_file_reference(file_path)
-
         all_chunk_results = []
         multimodal_chunk_ids = []
         failed_count = 0
@@ -183,6 +199,7 @@ class MultimodalIngestMixin:
         next_order = existing_chunks_count
 
         for i, item in enumerate(multimodal_items):
+            raise_if_cancelled(self.lightrag, doc_id, file_path)
             try:
                 content_type = item.get("type", "unknown")
                 self.logger.info(
@@ -203,14 +220,18 @@ class MultimodalIngestMixin:
                         enhanced_caption,
                         entity_info,
                         chunk_results,
-                    ) = await processor.process_multimodal_content(
-                        modal_content=item,
-                        content_type=content_type,
-                        file_path=file_name,
-                        item_info=item_info,
-                        batch_mode=True,
-                        doc_id=doc_id,
-                        chunk_order_index=next_order,
+                    ) = await cancellable(
+                        self.lightrag,
+                        (doc_id, file_path),
+                        processor.process_multimodal_content(
+                            modal_content=item,
+                            content_type=content_type,
+                            file_path=file_path,
+                            item_info=item_info,
+                            batch_mode=True,
+                            doc_id=doc_id,
+                            chunk_order_index=next_order,
+                        ),
                     )
 
                     if entity_info and entity_info.get("chunk_ids"):
@@ -235,6 +256,8 @@ class MultimodalIngestMixin:
                         f"No suitable processor found for {content_type} type content"
                     )
 
+            except DocumentCancelledError:
+                raise
             except Exception as e:
                 failed_count += 1
                 if first_error is None:
@@ -248,7 +271,8 @@ class MultimodalIngestMixin:
                 doc_id, multimodal_chunk_ids
             )
 
-        if all_chunk_results:
+        # A vector-only document keeps its chunks but writes nothing to the graph.
+        if all_chunk_results and not await is_vector_only(self.lightrag, doc_id):
             from lightrag.operate import merge_nodes_and_edges
 
             (
@@ -272,7 +296,7 @@ class MultimodalIngestMixin:
                 relation_chunks_storage=self.lightrag.relation_chunks,
                 current_file_number=1,
                 total_files=1,
-                file_path=file_name,
+                file_path=file_path,
             )
 
             await self.lightrag._insert_done()
@@ -283,6 +307,7 @@ class MultimodalIngestMixin:
             ) from first_error
 
         self.logger.info("Individual multimodal content processing complete")
+        self._begin_document_commit()
         await self._mark_multimodal_processing_complete(doc_id)
 
     def _modal_description_only_text(self, data: dict[str, Any]) -> str:
@@ -471,14 +496,13 @@ class MultimodalIngestMixin:
             chunk_id = modal_chunk_id(formatted_chunk_content, doc_id)
             data["chunk_id"] = chunk_id
             tokens = len(self.lightrag.tokenizer.encode(formatted_chunk_content))
-            file_ref = self._get_file_reference(file_path)
 
             chunks[chunk_id] = {
                 "content": formatted_chunk_content,
                 "tokens": tokens,
                 "full_doc_id": doc_id,
                 "chunk_order_index": chunk_order_index,
-                "file_path": file_ref,
+                "file_path": file_path,
                 "llm_cache_list": [],
                 "is_multimodal": True,
                 "modal_entity_name": entity_info["entity_name"],
@@ -623,6 +647,55 @@ class MultimodalIngestMixin:
             self.logger.error(f"Error storing chunks to storage: {e}")
             raise
 
+    async def _store_multimodal_entities_to_full_entities(
+        self, entities_to_store: dict[str, Any], doc_id: str
+    ):
+        """Store multimodal main entities to full_entities storage."""
+        try:
+            current_doc_entities = await self.lightrag.full_entities.get_by_id(doc_id)
+
+            if current_doc_entities is None:
+                entity_names = [
+                    entity_data["entity_name"]
+                    for entity_data in entities_to_store.values()
+                ]
+                doc_entities_data = {
+                    "entity_names": entity_names,
+                    "count": len(entity_names),
+                    "update_time": int(time.time()),
+                }
+            else:
+                existing_entity_names = list(
+                    current_doc_entities.get("entity_names", [])
+                )
+                seen_entity_names = set(existing_entity_names)
+
+                for entity_data in entities_to_store.values():
+                    entity_name = entity_data["entity_name"]
+                    if entity_name not in seen_entity_names:
+                        existing_entity_names.append(entity_name)
+                        seen_entity_names.add(entity_name)
+
+                doc_entities_data = {
+                    **current_doc_entities,
+                    "entity_names": existing_entity_names,
+                    "count": len(existing_entity_names),
+                    "update_time": int(time.time()),
+                }
+
+            await self.lightrag.full_entities.upsert({doc_id: doc_entities_data})
+            await self.lightrag.full_entities.index_done_callback()
+
+            self.logger.debug(
+                f"Added {len(entities_to_store)} multimodal main entities to full_entities for doc {doc_id}"
+            )
+
+        except Exception as e:
+            self.logger.error(
+                f"Error storing multimodal entities to full_entities: {e}"
+            )
+            raise
+
     async def _store_multimodal_main_entities(
         self,
         multimodal_data_list: list[dict[str, Any]],
@@ -736,7 +809,6 @@ class MultimodalIngestMixin:
             pipeline_status,
             pipeline_status_lock,
         ) = await self._lightrag_pipeline_status_and_lock()
-        file_ref = self._get_file_reference(file_path)
 
         await merge_modal_graph(
             merge_nodes_and_edges,
@@ -754,7 +826,7 @@ class MultimodalIngestMixin:
             relation_chunks_storage=self.lightrag.relation_chunks,
             current_file_number=1,
             total_files=1,
-            file_path=file_ref,
+            file_path=file_path,
         )
 
         await self.lightrag._insert_done()
@@ -778,7 +850,12 @@ class MultimodalIngestMixin:
             existing_chunks_count = current_doc_status.get("chunks_count", 0)
 
             already_listed = set(existing_chunks_list)
-            new_chunk_ids = [cid for cid in chunk_ids if cid not in already_listed]
+            new_chunk_ids = []
+            for cid in chunk_ids:
+                if cid not in already_listed:
+                    already_listed.add(cid)
+                    new_chunk_ids.append(cid)
+
             if not new_chunk_ids:
                 self.logger.debug(
                     f"All {len(chunk_ids)} multimodal chunks already listed "

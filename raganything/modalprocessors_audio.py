@@ -32,7 +32,7 @@ import uuid
 
 from lightrag.utils import compute_mdhash_id
 
-from .modalprocessors import BaseModalProcessor
+from .modalprocessors import BaseModalProcessor, ModalCaptionError
 
 logger = logging.getLogger(__name__)
 
@@ -539,6 +539,23 @@ class AudioModalProcessor(BaseModalProcessor):
             result = await result
         return self._normalize_segments(result)
 
+    async def _transcribe_for_ingest(self, audio_path: str) -> List[Dict[str, Any]]:
+        """Transcribe for ingestion, marking ASR failures as ``ModalCaptionError``.
+
+        A missing file is permanent and keeps its own error. Any other failure
+        (timeout, rate limit, unreachable endpoint) is a failed model call, so
+        the item must stay unprocessed and retryable instead of being indexed
+        as its raw dict.
+        """
+        try:
+            return await self.atranscribe(audio_path)
+        except FileNotFoundError:
+            raise
+        except Exception as exc:
+            raise ModalCaptionError(
+                f"{type(self).__name__} transcription failed: {exc}"
+            ) from exc
+
     def _format_timestamp(self, seconds: float) -> str:
         """Format seconds to HH:MM:SS or MM:SS."""
         h = int(seconds // 3600)
@@ -609,7 +626,7 @@ class AudioModalProcessor(BaseModalProcessor):
                     f"No audio path provided in modal_content: {modal_content}"
                 )
 
-            segments = await self.atranscribe(audio_path)
+            segments = await self._transcribe_for_ingest(audio_path)
             if not segments:
                 raise RuntimeError(f"No speech detected in audio: {audio_path}")
 
@@ -629,6 +646,9 @@ class AudioModalProcessor(BaseModalProcessor):
             }
 
             return transcription, entity_info
+
+        except ModalCaptionError:
+            raise
 
         except Exception as e:
             logger.error(f"Error generating audio transcription: {e}")
@@ -669,7 +689,7 @@ class AudioModalProcessor(BaseModalProcessor):
                     f"No audio path provided in modal_content: {modal_content}"
                 )
 
-            segments = await self.atranscribe(audio_path)
+            segments = await self._transcribe_for_ingest(audio_path)
             if not segments:
                 raise RuntimeError(f"No speech detected in audio: {audio_path}")
 
@@ -707,6 +727,9 @@ class AudioModalProcessor(BaseModalProcessor):
                 )
 
             return sections
+
+        except ModalCaptionError:
+            raise
 
         except Exception as e:
             logger.error(f"Error generating audio sections: {e}")

@@ -208,6 +208,8 @@ _CONTINUATION_MARKER_RE = re.compile(
     r"|.*\bcont(?:inued\b|\.).*"
     r"|continued(?:\s+from\s+previous\s+page|\s+on\s+next\s+page)?"
     r"|续表.*"
+    r"|續表(?:\s*\d+(?:[.-]\d+)*[a-z]?)?"
+    r"|.*[(（]續[)）]"
     r"|.*[(（]续[)）].*"
     r"|表\s*\d+.*续.*"
     r")$"
@@ -219,6 +221,13 @@ _HTML_CELL_RE = re.compile(
     r"<t[dh]\b([^>]*)>(.*?)</t[dh]>", flags=re.IGNORECASE | re.DOTALL
 )
 _HTML_COLSPAN_RE = re.compile(r"\bcolspan\s*=\s*['\"]?(\d+)", flags=re.IGNORECASE)
+_HTML_THEAD_RE = re.compile(
+    r"<thead\b[^>]*>(.*?)</thead\s*>", re.IGNORECASE | re.DOTALL
+)
+_HTML_HEADER_SCOPE_RE = re.compile(
+    r"<th\b[^>]*\sscope\s*=\s*['\"]?(row|col)(?:group)?\b", re.IGNORECASE
+)
+_HTML_DATA_CELL_RE = re.compile(r"<td\b[^>]*>(.*?)</td>", re.IGNORECASE | re.DOTALL)
 _HTML_TAG_STRIP_RE = re.compile(r"<[^>]+>")
 
 
@@ -293,20 +302,19 @@ def _try_merge_markdown_tables(prev_body: str, curr_body: str) -> Optional[str]:
 
     prev_header_norm = [c.lower() for c in prev_rows[0]]
 
-    # Filter curr_lines: drop separator lines and drop repeated header row if it matches prev_rows[0]
+    # Only the header delimiter is structural. Later rows of dashes can
+    # represent missing values in every column.
     appended_lines: List[str] = []
-    checked_first_non_sep = False
-    for line, cells in zip(curr_lines, curr_rows):
-        if _is_md_separator_row(cells):
+    for index, (line, cells) in enumerate(zip(curr_lines, curr_rows)):
+        if index < 2 and _is_md_separator_row(cells):
             continue
-        if not checked_first_non_sep:
-            checked_first_non_sep = True
-            if (
-                len(curr_rows) > 1
-                and _is_md_separator_row(curr_rows[1])
-                and [c.lower() for c in cells] == prev_header_norm
-            ):
-                continue
+        if (
+            index == 0
+            and len(curr_rows) > 1
+            and _is_md_separator_row(curr_rows[1])
+            and [c.lower() for c in cells] == prev_header_norm
+        ):
+            continue
         appended_lines.append(line)
 
     if not appended_lines:
@@ -339,6 +347,27 @@ def _html_row_signature(tr_html: str) -> Tuple[int, List[str]]:
     return col_count, norm_texts
 
 
+def _html_header_row_count(body: str, rows: List[str]) -> int:
+    """Count leading column headers, excluding row labels in the table body."""
+    thead = _HTML_THEAD_RE.search(body)
+    if thead and not _HTML_TR_RE.search(body, 0, thead.start()):
+        return len(_HTML_TR_RE.findall(thead.group(1)))
+
+    for index, row in enumerate(rows):
+        if not re.search(r"<th\b", row, re.IGNORECASE):
+            return index
+        scopes = {scope.lower() for scope in _HTML_HEADER_SCOPE_RE.findall(row)}
+        if "row" in scopes:
+            return index
+
+        # A column header can have an empty corner cell. Otherwise, mixed
+        # th/td rows may be data with row labels, even when the text repeats.
+        data_cells = _HTML_DATA_CELL_RE.findall(row)
+        if data_cells and ("col" not in scopes or any(c.strip() for c in data_cells)):
+            return index
+    return len(rows)
+
+
 def _try_merge_html_tables(prev_body: str, curr_body: str) -> Optional[str]:
     """Merge two HTML <table> blocks if their column counts match."""
     if "<table" not in prev_body.lower() or "<table" not in curr_body.lower():
@@ -358,12 +387,13 @@ def _try_merge_html_tables(prev_body: str, curr_body: str) -> Optional[str]:
         return None
 
     # Remove only explicit repeated header rows, never equal data rows.
+    header_count = min(
+        _html_header_row_count(prev_body, prev_trs),
+        _html_header_row_count(curr_body, curr_trs),
+    )
     start_idx = 0
     while (
-        start_idx < len(curr_trs)
-        and start_idx < len(prev_trs)
-        and re.search(r"<th\b", curr_trs[start_idx], re.IGNORECASE)
-        and curr_sigs[start_idx][1] == prev_sigs[start_idx][1]
+        start_idx < header_count and curr_sigs[start_idx][1] == prev_sigs[start_idx][1]
     ):
         start_idx += 1
 
@@ -372,9 +402,10 @@ def _try_merge_html_tables(prev_body: str, curr_body: str) -> Optional[str]:
         return prev_body
 
     insertion = "\n".join(remaining_trs)
-    close_tbody = re.search(r"</tbody\s*>", prev_body, flags=re.IGNORECASE)
-    if close_tbody:
-        pos = close_tbody.start()
+    # A table may have several row groups. Continue after the last one.
+    close_tbodies = list(re.finditer(r"</tbody\s*>", prev_body, flags=re.IGNORECASE))
+    if close_tbodies:
+        pos = close_tbodies[-1].start()
         return f"{prev_body[:pos]}{insertion}\n{prev_body[pos:]}"
 
     close_table = re.search(r"</table\s*>", prev_body, flags=re.IGNORECASE)
@@ -385,24 +416,30 @@ def _try_merge_html_tables(prev_body: str, curr_body: str) -> Optional[str]:
     return None
 
 
+def _table_numbers(labels: List[str]) -> set[str]:
+    """Read explicit identifiers from captions or standalone continuation labels."""
+    return {
+        match.group(1).lower()
+        for label in labels
+        if (
+            match := re.search(
+                r"(?:table|表)\s*(\d+(?:[.-]\d+)*(?:[a-z](?![a-z]))?)", label, re.I
+            )
+        )
+    }
+
+
 def _can_merge_table_captions(
     prev_captions: List[str], curr_captions: List[str]
 ) -> bool:
     """Return False if curr_captions introduces a different explicit table title."""
-    previous_ids = {
-        m.group(1)
-        for caption in prev_captions
-        if (m := re.search(r"(?:table|表)\s*(\d+)", caption, re.IGNORECASE))
-    }
-    current_ids = {
-        m.group(1)
-        for caption in curr_captions
-        if (m := re.search(r"(?:table|表)\s*(\d+)", caption, re.IGNORECASE))
-    }
-    if previous_ids and current_ids and previous_ids.isdisjoint(current_ids):
-        return False
     if not curr_captions:
         return True
+    # A trailing 續 marks continuation, but the preceding title still matters.
+    for caption in curr_captions:
+        match = re.fullmatch(r"(.+?)[(（]續[)）]", caption.strip())
+        if match and match[1].strip() not in prev_captions:
+            return False
     if all(_is_continuation_caption(c) for c in curr_captions):
         return True
     prev_norm = {c.strip().lower() for c in prev_captions if c.strip()}
@@ -430,7 +467,7 @@ def merge_continued_tables(content_list: List[Dict[str, Any]]) -> List[Dict[str,
     2. All intervening items in ``content_list`` are empty text blocks or continuation
        markers (e.g. ``"Table 1 (continued)"``, ``"续表"``).
     3. A caption or intervening label explicitly marks continuation.
-       The second table does not carry a conflicting table caption (e.g. ``"Table 2"``).
+       Explicit table numbers in captions and intervening labels must agree.
     4. Their table bodies (HTML ``<table>`` or Markdown pipe tables) have matching
        column counts. Repeated header rows at the top of the continuation table
        are automatically deduplicated.
@@ -444,6 +481,10 @@ def merge_continued_tables(content_list: List[Dict[str, Any]]) -> List[Dict[str,
         dict(item) if isinstance(item, dict) else item for item in content_list
     ]
 
+    # A standalone label disappears after a merge, but its number still
+    # constrains the next page of the same table.
+    merged_table = None
+    merged_numbers: set[str] = set()
     i = 0
     while i < len(result):
         item = result[i]
@@ -491,7 +532,10 @@ def merge_continued_tables(content_list: List[Dict[str, Any]]) -> List[Dict[str,
         if not any(_is_continuation_caption(text) for text in markers):
             i += 1
             continue
-        if not _can_merge_table_captions(prev_captions, curr_captions):
+        numbers = _table_numbers(prev_captions + markers)
+        if item is merged_table:
+            numbers.update(merged_numbers)
+        if len(numbers) > 1 or not _can_merge_table_captions(prev_captions, markers):
             i += 1
             continue
 
@@ -543,6 +587,7 @@ def merge_continued_tables(content_list: List[Dict[str, Any]]) -> List[Dict[str,
 
         # Remove the ignorable intervening blocks and the merged continuation table,
         # then stay at index i so 3+ page tables continue merging seamlessly.
+        merged_table, merged_numbers = item, numbers
         del result[i + 1 : j + 1]
 
     return result

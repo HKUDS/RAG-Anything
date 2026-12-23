@@ -76,6 +76,51 @@ async def test_aquery_return_multimodal_context(tmp_path):
     assert result["multimodal_context"][0]["type"] == "image"
 
 
+@pytest.mark.parametrize("language", ["en", "zh", "zh-tw"])
+@pytest.mark.parametrize("encoded", [False, True])
+def test_table_chunk_cites_first_and_following_pages_as_tables(language, encoded):
+    import json
+    from raganything.prompt_manager import prompt_templates_for_language
+    from raganything.query import QueryMixin
+
+    table = prompt_templates_for_language(language)["table_chunk"].format(
+        table_img_path="/page 1.png\nTable Image Path: /page 2.png",
+        table_caption="Revenue",
+        table_body="",
+        table_footnote="",
+        enhanced_caption="",
+    )
+    content = f"{table}\nImage Path: /chart.png"
+    context = json.dumps({"content": content}) if encoded else content
+    assert QueryMixin().extract_multimodal_citations(context) == [
+        {"type": "table_image", "path": "/page 1.png"},
+        {"type": "table_image", "path": "/page 2.png"},
+        {"type": "image", "path": "/chart.png"},
+    ]
+
+
+def test_mixed_citation_sources_keep_order_and_deduplicate():
+    import json
+
+    from raganything.query import QueryMixin
+
+    image_a = "Image Path: /docs/A.png"
+    image_b = "Image Path: /docs/B.png"
+    context = "\n".join(
+        [
+            image_a,
+            json.dumps({"content": image_b + "\nCaption: B"}),
+            json.dumps({"description": image_a}),
+            "Table Image Path: /docs/C.png",
+        ]
+    )
+    assert QueryMixin().extract_multimodal_citations(context) == [
+        {"type": "image", "path": "/docs/A.png"},
+        {"type": "image", "path": "/docs/B.png"},
+        {"type": "table_image", "path": "/docs/C.png"},
+    ]
+
+
 @pytest.mark.parametrize("encoded", [False, True])
 def test_citation_paths_keep_punctuation_and_json_escapes(encoded):
     import json

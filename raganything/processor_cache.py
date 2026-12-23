@@ -16,7 +16,7 @@ from typing import Any
 
 from lightrag.utils import compute_mdhash_id
 
-from raganything.asset_urls import MEDIA_PATH_FIELDS
+from raganything.asset_urls import MEDIA_PATH_FIELDS, attach_public_media_urls
 from raganything.parse_options import relevant_parser_kwargs
 from raganything.parser import Parser
 from raganything.utils import resolve_document_images
@@ -27,6 +27,24 @@ AUDIO_FILE_EXTENSIONS = frozenset(
 VIDEO_FILE_EXTENSIONS = frozenset(
     {".mp4", ".mov", ".webm", ".avi", ".mkv", ".flv", ".wmv", ".m4v"}
 )
+
+
+def _refresh_mineru_urls(item: dict[str, Any]) -> dict[str, Any]:
+    """Reapply the current asset mapping without mutating cached results."""
+    if not isinstance(item, dict):
+        return item
+    local_fields = [
+        field
+        for field in MEDIA_PATH_FIELDS
+        if isinstance(item.get(field), str) and Path(item[field]).is_absolute()
+    ]
+    if not local_fields:
+        return item
+    refreshed = item.copy()
+    for field in local_fields:
+        refreshed.pop(f"{field}_public_url", None)
+    attach_public_media_urls(refreshed)
+    return refreshed
 
 
 class ProcessorCacheMixin:
@@ -189,6 +207,12 @@ class ProcessorCacheMixin:
                                 f"Cache invalid - missing media file: {media_path}"
                             )
                             return None
+                # Direct Markdown images are local on a cache miss, even with MinerU selected.
+                if (
+                    self.config.parser == "mineru"
+                    and file_path.suffix.lower() not in Parser.TEXT_FORMATS
+                ):
+                    content_list = [_refresh_mineru_urls(item) for item in content_list]
                 cached_output_dir = cached_data.get("output_dir")
                 cached_parsed_dirs = cached_data.get("parsed_output_dirs") or []
                 extra_pairs = None

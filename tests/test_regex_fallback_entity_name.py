@@ -1,3 +1,5 @@
+import pytest
+
 from raganything.modalprocessors import (
     BaseModalProcessor,
     EquationModalProcessor,
@@ -32,3 +34,56 @@ def test_truncated_responses_get_distinct_entity_names():
     equation = processor(EquationModalProcessor)
     names = {equation._parse_equation_response(r)[1]["entity_name"] for r in TRUNCATED}
     assert len(names) == 2
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (r"Titled \"Revenue\" by quarter", 'Titled "Revenue" by quarter'),
+        (r"a \\\"b\" c", r'a \\"b" c'),
+        (r"ends with a backslash \\", r"ends with a backslash \\"),
+        (r"x = \frac{\theta}{2}", r"x = \frac{\theta}{2}"),
+        (r"1 & 0 \\ 0 & 1", r"1 & 0 \\ 0 & 1"),
+    ],
+    ids=[
+        "escaped-quote",
+        "backslash-then-quote",
+        "trailing-backslash",
+        "latex",
+        "latex-row-break",
+    ],
+)
+def test_regex_fallback_reads_escaped_description(value, expected):
+    result = processor(BaseModalProcessor)._robust_json_parse(
+        '{"detailed_description": "' + value + '", "entity_info": {"entity_na'
+    )
+    assert result["detailed_description"] == expected
+
+
+def test_regex_fallback_reads_complete_reply_with_latex():
+    # \pi is not a valid JSON escape and strategy 3 turns \" into \\", so no JSON
+    # strategy parses this reply and the regex fallback reads it
+    result = processor(BaseModalProcessor)._robust_json_parse(
+        r'{"detailed_description": "The \"Euler\" identity e^{i\pi} + 1 = 0",'
+        r' "entity_info": {"entity_name": "\"Euler\" identity", "entity_type":'
+        r' "equation", "summary": "The \"most beautiful\" equation, with \pi"}}'
+    )
+    assert result == {
+        "detailed_description": r'The "Euler" identity e^{i\pi} + 1 = 0',
+        "entity_info": {
+            "entity_name": '"Euler" identity',
+            "entity_type": "equation",
+            "summary": r'The "most beautiful" equation, with \pi',
+        },
+    }
+
+
+def test_non_json_latex_commands_are_not_python_string_escapes():
+    result = processor(BaseModalProcessor)._robust_json_parse(
+        r'{"detailed_description": "Plot \"A\" uses \alpha, \theta, \varphi and \pi",'
+        r' "entity_info": {"entity_name": "Plot A"}}'
+    )
+    assert (
+        result["detailed_description"]
+        == r'Plot "A" uses \alpha, \theta, \varphi and \pi'
+    )
