@@ -187,6 +187,8 @@ class QueryMixin:
         """
         # Create a normalized representation of the query parameters
         cache_data = {
+            # Ignore pre-retry cache entries, which may contain partial answers.
+            "version": 2,
             "query": query.strip(),
             "mode": mode,
         }
@@ -454,9 +456,10 @@ class QueryMixin:
                     self.logger.debug(f"Error accessing multimodal query cache: {e}")
 
             # Process multimodal content to generate enhanced query text
-            enhanced_query = await self._process_multimodal_query_content(
-                query, multimodal_content
-            )
+            (
+                enhanced_query,
+                descriptions_complete,
+            ) = await self._process_multimodal_query_content(query, multimodal_content)
 
             self.logger.info(
                 f"Generated enhanced query length: {len(enhanced_query)} characters"
@@ -467,8 +470,9 @@ class QueryMixin:
                 enhanced_query, mode=mode, system_prompt=system_prompt, **kwargs
             )
 
-            # Save to cache if available and enabled
-            if use_cache and isinstance(result, str):
+            # A partial answer must not prevent a later description retry.
+            cache_answer = use_cache and descriptions_complete
+            if cache_answer and isinstance(result, str):
                 try:
                     cache_entry = {
                         "return": result,
@@ -485,7 +489,7 @@ class QueryMixin:
                     self.logger.debug(f"Error saving multimodal query to cache: {e}")
 
             # Ensure cache is persisted to disk
-            if use_cache:
+            if cache_answer:
                 try:
                     await cache.index_done_callback()
                 except Exception as e:
@@ -639,7 +643,7 @@ class QueryMixin:
 
     async def _process_multimodal_query_content(
         self, base_query: str, multimodal_content: List[Dict[str, Any]]
-    ) -> str:
+    ) -> tuple[str, bool]:
         """
         Process multimodal query content to generate enhanced query text
 
@@ -648,11 +652,12 @@ class QueryMixin:
             multimodal_content: List of multimodal content
 
         Returns:
-            str: Enhanced query text
+            The enhanced query and whether it can be used to cache an answer.
         """
         self.logger.info("Starting multimodal query content processing...")
 
         enhanced_parts = [f"User query: {base_query}"]
+        descriptions_complete = True
 
         for i, content in enumerate(multimodal_content):
             content = normalize_chart_item(content)
@@ -667,9 +672,13 @@ class QueryMixin:
 
                 if processor:
                     # Generate content description
-                    description = await self._generate_query_content_description(
+                    (
+                        description,
+                        succeeded,
+                    ) = await self._generate_query_content_description(
                         processor, content, content_type
                     )
+                    descriptions_complete = descriptions_complete and succeeded
                     enhanced_parts.append(
                         f"\nRelated {content_type} content: {description}"
                     )
@@ -682,6 +691,7 @@ class QueryMixin:
 
             except Exception as e:
                 self.logger.error(f"Error processing multimodal content: {str(e)}")
+                descriptions_complete = False
                 # Continue processing other content
                 continue
 
@@ -689,11 +699,11 @@ class QueryMixin:
         enhanced_query += self._prompt_templates["QUERY_ENHANCEMENT_SUFFIX"]
 
         self.logger.info("Multimodal query content processing completed")
-        return enhanced_query
+        return enhanced_query, descriptions_complete
 
     async def _generate_query_content_description(
         self, processor, content: Dict[str, Any], content_type: str
-    ) -> str:
+    ) -> tuple[str, bool]:
         """
         Generate content description for query
 
@@ -703,23 +713,26 @@ class QueryMixin:
             content_type: Content type
 
         Returns:
-            str: Content description
+            The content description and whether it was generated without an error.
         """
         try:
             if content_type == "image":
-                return await self._describe_image_for_query(processor, content)
+                description = await self._describe_image_for_query(processor, content)
             elif content_type == "table":
-                return await self._describe_table_for_query(processor, content)
+                description = await self._describe_table_for_query(processor, content)
             elif content_type == "equation":
-                return await self._describe_equation_for_query(processor, content)
+                description = await self._describe_equation_for_query(
+                    processor, content
+                )
             else:
-                return await self._describe_generic_for_query(
+                description = await self._describe_generic_for_query(
                     processor, content, content_type
                 )
-
         except Exception as e:
             self.logger.error(f"Error generating {content_type} description: {str(e)}")
-            return f"{content_type} content: {str(content)[:100]}"
+            return f"{content_type} content: {str(content)[:100]}", False
+
+        return description, True
 
     async def _describe_image_for_query(
         self, processor, content: Dict[str, Any]

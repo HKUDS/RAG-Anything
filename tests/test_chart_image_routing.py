@@ -111,7 +111,7 @@ async def test_chart_query_uses_the_image_path(chart, image_processor):
     query.modal_processors = {"image": processor}
     before = copy.deepcopy(chart)
 
-    answer = await query._process_multimodal_query_content(
+    answer, descriptions_complete = await query._process_multimodal_query_content(
         "How much was Q2 revenue?", [chart]
     )
 
@@ -122,6 +122,7 @@ async def test_chart_query_uses_the_image_path(chart, image_processor):
     assert "Q1 20; Q2 35" in prompt
     assert "USD millions" in prompt
     assert "35" in answer
+    assert descriptions_complete
     assert chart == before
 
 
