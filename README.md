@@ -1103,45 +1103,29 @@ status metadata.
 
 #### 8c. Per-document cancellation
 
-With LightRAG 1.4.x one pipeline serves every document of a workspace.
-`cancel_document` stops one of them without touching the others.
+To stop a queued or running ingestion, call `cancel_document` from another
+task using the document ID or full file path. Use a path before parsing if the
+document ID has not been assigned yet.
 
 ```python
-# Cancel one queued or running document (by doc_id, full path or file reference).
-# Returns False if nothing for it is active.
-rag.cancel_document("report.pdf")
+accepted = rag.cancel_document("doc-report")
 ```
 
-A cancelled ingestion raises `raganything.DocumentCancelledError`. Batch helpers
-keep going with the other files: `process_documents_with_rag_batch` reports the
-file as `"status": "cancelled"` and `process_folder_complete` lists it in its
-failed files. The cancelled document is marked failed with `"Cancelled by user"`
-and what it had already written is removed with `adelete_by_doc_id`. If LightRAG
-refuses that deletion because it is busy with other documents, the failed record is
-deleted in the background as soon as LightRAG accepts it (pending retries are
-dropped by `finalize_storages()`).
+`True` means the cancellation request was accepted. `False` means no matching
+task can still be cancelled. A file name that matches multiple paths raises
+`ValueError`. The cancelled single-document call raises
+`raganything.DocumentCancelledError`. Other files in a batch keep running.
+See [cancelling a batch item](docs/batch_processing.md#cancelling-a-batch-item).
 
-The stages that wait on an LLM (entity extraction, multimodal captioning and
-extraction) and the parser return immediately on cancel, and their results are
-discarded; the other stages stop at their next checkpoint. Two things cannot be
-aborted from outside and end on their own, with their output discarded: the parser
-thread, and a request LightRAG's LLM workers already sent for entity extraction
-(bounded by LightRAG's LLM timeout). `cancel_document` never sets LightRAG's
-workspace-wide `cancellation_requested` flag.
+Cancellation stops waiting for the parser or model. A parser thread or an
+entity extraction request already sent by LightRAG may finish in the background.
+Its result is discarded. Other stages stop at their next checkpoint.
 
-A cancelled document that cannot be deleted stays failed across retries and
-workspace restarts: its stored content is dropped, so LightRAG's automatic recovery
-leaves it alone. Identical text produces the same chunk in LightRAG, so a cancelled
-document can share chunks with another one. Those chunks are handed back to the
-other document, and the cancelled record is kept until you delete it or submit the
-document again.
-
-A cancelled ingestion only removes what it wrote itself. A document that was already
-indexed when the cancelled ingestion started (a resubmission) is left exactly as it
-was. Cancelling by full path or `doc_id` affects that one ingestion; a bare file name
-shared by different files (the same basename in different folders) raises
-`ValueError` instead of stopping both. Submitting a document again while the deletion
-of its earlier cancelled run is still deferred waits for that deletion first.
+Cancelling a resubmission preserves the previously indexed document. If you
+cancel a retry after a failed ingestion, shared text chunks point back to the
+other document so search results cite the correct file. A retained cancellation
+record stays failed with `Cancelled by user` across restarts. You can explicitly
+delete it or submit the file again.
 
 #### 9. Deleting Documents
 

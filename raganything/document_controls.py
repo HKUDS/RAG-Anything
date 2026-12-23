@@ -577,6 +577,7 @@ class Ingestion:
                 # LightRAG would retry it on its own: keep it cancelled.
                 try:
                     await seal_document(owner.lightrag, doc_id)
+                    await release_shared_chunks(owner.lightrag, doc_id)
                 except Exception as exc:
                     owner.logger.warning(f"Could not seal cancelled {doc_id}: {exc}")
             self.cleaned = True

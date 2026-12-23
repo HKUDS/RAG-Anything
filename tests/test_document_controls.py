@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 import numpy as np
 import pytest
+from lightrag import QueryParam
 from lightrag.utils import EmbeddingFunc, Tokenizer
 
 from raganything import DocumentCancelledError, RAGAnything, RAGAnythingConfig
@@ -1052,7 +1053,10 @@ async def test_cancelling_both_submissions_one_after_the_other(rag, llm):
 
 
 @pytest.mark.asyncio
-async def test_cancelled_retry_of_a_failed_document_stays_cancelled(rag, llm):
+@pytest.mark.parametrize("shared_text", [False, True])
+async def test_cancelled_retry_of_a_failed_document_stays_cancelled(
+    rag, llm, shared_text
+):
     async def broken(prompt, system_prompt=None, **kwargs):
         if "entity_info" in prompt:
             raise RuntimeError("caption model down")
@@ -1061,6 +1065,8 @@ async def test_cancelled_retry_of_a_failed_document_stays_cancelled(rag, llm):
     rag.llm_model_func = broken
     content = text("beta") + [TABLE]
     try:
+        if shared_text:
+            await rag.insert_content_list(text("beta"), "a.pdf", doc_id="doc-a")
         with pytest.raises(Exception, match="multimodal"):
             await rag.insert_content_list(content, "b.pdf", doc_id="doc-b")
         for processor in rag.modal_processors.values():
@@ -1076,7 +1082,16 @@ async def test_cancelled_retry_of_a_failed_document_stays_cancelled(rag, llm):
 
         await rag.insert_content_list(text("gamma"), "c.pdf", doc_id="doc-c")
         await assert_still_cancelled(rag, "doc-b")
-        assert await chunk_count(rag, "doc-b") >= 1  # what was indexed stays
+        if shared_text:
+            await assert_chunks_belong_to(rag, "doc-a")
+            result = await rag.lightrag.aquery_data(
+                "beta", QueryParam(mode="naive", enable_rerank=False)
+            )
+            sources = {ref["file_path"] for ref in result["data"]["references"]}
+            assert "a.pdf" in sources
+            assert "b.pdf" not in sources
+        else:
+            assert await chunk_count(rag, "doc-b") >= 1  # what was indexed stays
     finally:
         await close(rag)
 
