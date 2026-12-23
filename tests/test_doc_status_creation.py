@@ -339,7 +339,7 @@ async def test_compatibility_multimodal_cache_prevents_repeat_processing(
     )
     processor.callback_manager = None
 
-    async def fake_ensure_lightrag_initialized():
+    async def fake_ensure_lightrag_initialized(*, require_parser=True):
         return {"success": True}
 
     called = {"batch": 0}
