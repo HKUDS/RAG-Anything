@@ -116,6 +116,47 @@ def harness(monkeypatch, tmp_path):
     return h
 
 
+@pytest.mark.parametrize("folder", [False, True])
+@pytest.mark.parametrize("cancel_first", [False, True])
+def test_finished_batch_file_can_be_retried_while_next_file_runs(
+    harness, monkeypatch, folder, cancel_first
+):
+    other = harness.document.with_name("other.txt")
+    other.write_text("Another document", encoding="utf-8")
+    process = harness.process_document_complete
+    seen = []
+    cancellations = []
+    retried = []
+
+    async def process_and_retry(file_path, **kwargs):
+        seen.append(file_path)
+        if len(seen) == 1:
+            if cancel_first:
+                cancellations.append(harness.cancel_document(file_path))
+        else:
+            # The first worker has finished. A late cancel must not affect a
+            # new submission of that file while the batch is still open.
+            cancellations.append(harness.cancel_document(seen[0]))
+            await process(seen[0])
+            retried.append(seen[0])
+        await process(file_path, **kwargs)
+
+    monkeypatch.setattr(harness, "process_document_complete", process_and_retry)
+    if folder:
+        asyncio.run(
+            harness.process_folder_complete(
+                str(other.parent), file_extensions=["txt"], max_workers=1
+            )
+        )
+    else:
+        harness.run(paths=[str(harness.document), str(other)])
+
+    assert len(seen) == 2
+    assert cancellations == ([True, False] if cancel_first else [False])
+    assert retried == [seen[0]]
+    assert len(harness.lightrag.full_docs.entries) == 2
+
+
 def test_failed_rag_insert_is_retried_without_reparsing(harness):
     h = harness
     h.insert_error = RuntimeError("temporary LLM failure")
