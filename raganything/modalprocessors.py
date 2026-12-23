@@ -9,6 +9,7 @@ Includes:
 - GenericModalProcessor: Processor for other modal content
 """
 
+import ast
 import re
 import json
 from typing import Dict, Any, Tuple, List, Optional
@@ -718,7 +719,14 @@ class BaseModalProcessor:
             if result:
                 return result
 
-        # Strategy 4: Fallback to regex field extraction
+        # Strategy 4: Python-literal dicts (single quotes, True/None), which
+        # small local models often emit instead of JSON
+        for json_candidate in self._extract_all_json_candidates(response):
+            result = self._try_parse_python_literal(json_candidate)
+            if result:
+                return result
+
+        # Strategy 5: Fallback to regex field extraction
         return self._extract_fields_with_regex(response)
 
     def _extract_all_json_candidates(self, response: str) -> list:
@@ -787,6 +795,20 @@ class BaseModalProcessor:
         try:
             parsed = json.loads(json_str)
         except (json.JSONDecodeError, ValueError):
+            return None
+        return _restore_latex_escapes(parsed)
+
+    def _try_parse_python_literal(self, text: str) -> Optional[dict]:
+        """Parse a Python dict literal; None if it is not a plain dict"""
+        # Leave malformed double-quoted JSON to the regex fallback. Python
+        # string escapes would turn LaTeX commands into control characters.
+        if not re.match(r"\s*\{\s*'", text):
+            return None
+        try:
+            parsed = ast.literal_eval(text.strip())
+        except (ValueError, SyntaxError, MemoryError, RecursionError):
+            return None
+        if not isinstance(parsed, dict):
             return None
         return _restore_latex_escapes(parsed)
 

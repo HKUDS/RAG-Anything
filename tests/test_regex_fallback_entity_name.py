@@ -76,3 +76,14 @@ def test_regex_fallback_reads_complete_reply_with_latex():
             "summary": r'The "most beautiful" equation, with \pi',
         },
     }
+
+
+def test_non_json_latex_commands_are_not_python_string_escapes():
+    result = processor(BaseModalProcessor)._robust_json_parse(
+        r'{"detailed_description": "Plot \"A\" uses \alpha, \theta, \varphi and \pi",'
+        r' "entity_info": {"entity_name": "Plot A"}}'
+    )
+    assert (
+        result["detailed_description"]
+        == r'Plot "A" uses \alpha, \theta, \varphi and \pi'
+    )
