@@ -1094,6 +1094,13 @@ class Parser:
         # keep resolving, as it did before decoding was introduced.
         decoded = urllib.parse.unquote(inner)
         candidates = [decoded] if decoded == inner else [decoded, inner]
+        # Prefer existing literal filenames such as figure#1.png. For a URL
+        # suffix, split before decoding so %23 remains part of the filename.
+        local_path = inner.partition("#")[0].partition("?")[0]
+        if local_path and local_path != inner:
+            candidates.append(urllib.parse.unquote(local_path))
+            if candidates[-1] != local_path:
+                candidates.append(local_path)
         for candidate in candidates:
             path = Path(candidate)
             if not path.is_absolute():
