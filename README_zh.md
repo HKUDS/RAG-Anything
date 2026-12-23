@@ -598,6 +598,8 @@ await rag.process_folder_complete(
 
 使用增强批量解析器 `BatchParser` 时，每个输入文件都会在 `output_dir` 下分配独立的输出目录，格式为 `<文件名>_<路径哈希>/`。路径哈希取自输入文件的绝对路径，因此不同目录中的同名文件不会共享批处理输出目录；同一个文件重复处理时也会使用稳定的位置。
 
+使用 MinerU 解析缓存时，返回的图片链接会按当前的 `RAGANYTHING_PUBLIC_ASSET_BASE_URL` 和 `RAGANYTHING_PUBLIC_ASSET_STRIP_PREFIX` 重新生成。移除映射后，再次读取时不再返回旧链接。本地路径和文档 ID 保持不变。直接读取的 Markdown 图片继续使用本地路径。
+
 #### 4. 自定义模态处理器
 
 ```python

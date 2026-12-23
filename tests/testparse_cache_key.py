@@ -381,3 +381,21 @@ async def test_parse_cache_preserves_remote_media_references(tmp_path, media_pat
 
     assert await processor.parse_document(str(document)) == first
     assert processor.doc_parser.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_direct_markdown_cache_preserves_local_image_paths(tmp_path, monkeypatch):
+    processor = _make_processor(tmp_path)
+    processor.config.parser = "mineru"
+    processor.doc_parser = MineruParser()
+    monkeypatch.setenv("RAGANYTHING_PUBLIC_ASSET_BASE_URL", "https://assets.example")
+    monkeypatch.setenv("RAGANYTHING_PUBLIC_ASSET_STRIP_PREFIX", str(tmp_path))
+    image = tmp_path / "figure.png"
+    image.write_bytes(b"\x89PNG\r\n\x1a\n" + bytes(16))
+    document = tmp_path / "example.md"
+    document.write_text("![Figure](figure.png?v=2#chart)", encoding="utf-8")
+
+    first, doc_id = await processor.parse_document(str(document))
+    assert first[0]["img_path"] == str(image)
+    assert "img_path_public_url" not in first[0]
+    assert await processor.parse_document(str(document)) == (first, doc_id)

@@ -207,7 +207,11 @@ class ProcessorCacheMixin:
                                 f"Cache invalid - missing media file: {media_path}"
                             )
                             return None
-                if self.config.parser == "mineru":
+                # Direct Markdown images are local on a cache miss, even with MinerU selected.
+                if (
+                    self.config.parser == "mineru"
+                    and file_path.suffix.lower() not in Parser.TEXT_FORMATS
+                ):
                     content_list = [_refresh_mineru_urls(item) for item in content_list]
                 cached_output_dir = cached_data.get("output_dir")
                 cached_parsed_dirs = cached_data.get("parsed_output_dirs") or []

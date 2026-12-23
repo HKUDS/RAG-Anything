@@ -1222,6 +1222,8 @@ After parsing, each non-empty `img_path`, `table_img_path`, or `equation_img_pat
 
 > **Scope today**: this mapping runs in the MinerU parser path only. Other parsers (e.g. Docling) keep working but will not produce `*_public_url` fields until the helper is wired into their content_list post-processing as well. If only one of the two env vars is set, RAG-Anything logs a warning and skips URL attachment.
 
+On a MinerU parse-cache hit, the returned public URLs reflect the current asset host and strip prefix. Removing the mapping removes those URLs on the next read. Local paths and document IDs stay the same. Images read directly from Markdown keep their local paths.
+
 ### Parser Configuration
 
 The parser is chosen when `RAGAnything` is created: set `RAGAnythingConfig(parser=...)` to `"mineru"` (default), `"docling"`, or `"paddleocr"`, or use the `PARSER` environment variable (command-line tools: `--parser`). It cannot be switched per `process_document_complete()` call.
