@@ -18,6 +18,7 @@ from raganything.parser import (  # noqa: E402
     PaddleOCRParser,
     Parser,
 )
+from raganything.utils import separate_content  # noqa: E402
 
 # Image references only become image blocks for real image files.
 PNG = b"\x89PNG\r\n\x1a\n"
@@ -72,6 +73,45 @@ class TestTextToContentBlocks:
         # A heading directly followed by text (no blank line) still becomes
         # its own block, with the text as a separate paragraph.
         assert blocks[3]["text"] == "Section body."
+
+    def test_markdown_closing_hashes_stay_out_of_image_section_paths(self, tmp_path):
+        (tmp_path / "diagram.png").write_bytes(PNG)
+        document = tmp_path / "report.md"
+        document.write_text(
+            "# Report ####\n" "## Results\t### \t\n" "![Revenue chart](diagram.png)\n",
+            encoding="utf-8",
+        )
+
+        blocks = MineruParser().parse_document(document)
+        _, images = separate_content(blocks)
+
+        assert [image["_section_path"] for image in images] == ["Report > Results"]
+
+    @pytest.mark.parametrize(
+        "title,expected",
+        [
+            ("Learning C#", "Learning C#"),
+            (r"Escaped \###", r"Escaped \###"),
+            ("Title ## suffix", "Title ## suffix"),
+            ("Title ###\N{NO-BREAK SPACE}", "Title ###"),
+            ("\N{NO-BREAK SPACE}###", "###"),
+        ],
+    )
+    def test_markdown_heading_preserves_literal_hashes(self, tmp_path, title, expected):
+        document = tmp_path / "report.md"
+        document.write_text(f"## {title}\n", encoding="utf-8")
+
+        assert MineruParser().parse_document(document) == [
+            {"type": "text", "text": expected, "text_level": 2, "page_idx": 0}
+        ]
+
+    def test_markdown_heading_with_only_closing_hashes_adds_no_text(self, tmp_path):
+        document = tmp_path / "report.md"
+        document.write_text("## ###\n\nBody.\n", encoding="utf-8")
+
+        assert MineruParser().parse_document(document) == [
+            {"type": "text", "text": "Body.", "page_idx": 0}
+        ]
 
     def test_txt_does_not_interpret_hash_as_heading(self, tmp_path):
         f = tmp_path / "doc.txt"

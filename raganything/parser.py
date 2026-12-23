@@ -1174,7 +1174,7 @@ class Parser:
         # A backtick fence's info string cannot contain a backtick, so a line
         # like ```cmd``` is inline code, not an opening fence (CommonMark).
         fence_re = re.compile(r"^(`{3,}(?=[^`]*$)|~{3,})")
-        heading_re = re.compile(r"^(#{1,6})\s+(.+)$")
+        heading_re = re.compile(r"^(#{1,6})(\s+\S.*)$")
         block_start_re = re.compile(r"^(?:#{1,6}\s+|`{3,}(?=[^`]*$)|~{3,})")
         for index, line in enumerate(lines):
             stripped = line.strip()
@@ -1204,14 +1204,22 @@ class Parser:
                 continue
             if is_markdown:
                 heading = (
-                    heading_re.match(stripped) if stripped.startswith("#") else None
+                    heading_re.match(line.lstrip())
+                    if stripped.startswith("#")
+                    else None
                 )
                 if heading:
                     flush()
+                    # Closing ATX markers must be separated by spaces or tabs.
+                    heading_text = re.sub(
+                        r"[ \t]#+[ \t]*$", "", heading.group(2)
+                    ).strip()
+                    if not heading_text:
+                        continue
                     blocks.append(
                         {
                             "type": "text",
-                            "text": heading.group(2).strip(),
+                            "text": heading_text,
                             "text_level": len(heading.group(1)),
                             "page_idx": 0,
                         }
