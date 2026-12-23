@@ -260,11 +260,38 @@ class TestGroupSegmentsByTokens:
         windows = processor._group_segments_by_tokens(segs)
         assert len(windows) == 4  # each segment lands in its own window
 
-    def test_oversized_single_segment_is_its_own_window(self):
+    def test_oversized_single_segment_is_split_within_its_time_range(self):
+        # No tokenizer -> ~len/4 tokens, so 400 chars are ~100 tokens.
         processor = self._processor(chunk_token_size=10)
         segs = [{"start": 0, "end": 5, "text": "x" * 400}]
         windows = processor._group_segments_by_tokens(segs)
-        assert len(windows) == 1
+        assert len(windows) == 10
+        pieces = [seg for window in windows for seg in window]
+        assert "".join(seg["text"] for seg in pieces) == "x" * 400
+        assert all((seg["start"], seg["end"]) == (0, 5) for seg in pieces)
+        assert all(processor._count_tokens(seg["text"]) <= 10 for seg in pieces)
+
+    def test_oversized_segment_is_cut_between_words(self):
+        processor = self._processor(chunk_token_size=50)
+        words = [f"word{i:03d}" for i in range(300)]
+        segs = [{"start": 0, "end": 0, "text": " ".join(words)}]
+        windows = processor._group_segments_by_tokens(segs)
+        assert len(windows) > 1
+        texts = [seg["text"] for window in windows for seg in window]
+        assert all(processor._count_tokens(text) <= 50 for text in texts)
+        # Every word survives, whole and in order.
+        assert " ".join(texts).split() == words
+
+    def test_oversized_cjk_segment_without_spaces_is_split(self):
+        processor = self._processor(chunk_token_size=20)
+        text = "季度收入增长了百分之二十三" * 40
+        windows = processor._group_segments_by_tokens(
+            [{"start": 3, "end": 9, "text": text}]
+        )
+        texts = [seg["text"] for window in windows for seg in window]
+        assert len(texts) > 1
+        assert "".join(texts) == text
+        assert all(processor._count_tokens(t) <= 20 for t in texts)
 
 
 @pytest.mark.asyncio
@@ -310,6 +337,49 @@ class TestAudioChunkSections:
             "audio_meeting_part2",
             "audio_meeting_part3",
         ]
+
+
+class _WordTokenizer:
+    """One token per whitespace-separated word."""
+
+    def encode(self, text):
+        return text.split()
+
+    def decode(self, tokens):
+        return " ".join(tokens)
+
+
+@pytest.mark.asyncio
+async def test_plain_text_transcript_is_split_into_budgeted_sections(tmp_path):
+    """A custom ASR function may return the whole transcript as a string.
+
+    It reaches the grouping as one segment covering the recording; it must
+    still be split so no chunk exceeds LightRAG's chunk_token_size.
+    """
+    audio = tmp_path / "earnings_call.mp3"
+    audio.write_bytes(b"fake audio")
+    sentences = [f"Sentence {i} discusses quarterly revenue." for i in range(600)]
+    transcript = " ".join(sentences)  # 3000 words
+
+    processor = AudioModalProcessor(
+        lightrag=_FakeLightRAG(tokenizer=_WordTokenizer(), chunk_token_size=200),
+        modal_caption_func=AsyncMock(),
+        asr_func=lambda audio_path: transcript,
+    )
+    sections = await processor.generate_chunk_sections(
+        {"audio_path": str(audio)}, "audio"
+    )
+
+    assert len(sections) >= 15
+    tokenizer = _WordTokenizer()
+    for section in sections:
+        # Plus one token for the "[0:00-0:00]" timestamp prefix.
+        assert len(tokenizer.encode(section["description"])) <= 200 + 1
+    assert [s["window_meta"]["part"] for s in sections] == list(
+        range(1, len(sections) + 1)
+    )
+    spoken = " ".join(s["description"].removeprefix("[0:00-0:00] ") for s in sections)
+    assert spoken.split() == transcript.split()
 
 
 class TestAudioDepsAvailable:
