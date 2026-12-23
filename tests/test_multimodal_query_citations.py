@@ -76,6 +76,28 @@ async def test_aquery_return_multimodal_context(tmp_path):
     assert result["multimodal_context"][0]["type"] == "image"
 
 
+def test_mixed_citation_sources_keep_order_and_deduplicate():
+    import json
+
+    from raganything.query import QueryMixin
+
+    image_a = "Image Path: /docs/A.png"
+    image_b = "Image Path: /docs/B.png"
+    context = "\n".join(
+        [
+            image_a,
+            json.dumps({"content": image_b + "\nCaption: B"}),
+            json.dumps({"description": image_a}),
+            "Table Image Path: /docs/C.png",
+        ]
+    )
+    assert QueryMixin().extract_multimodal_citations(context) == [
+        {"type": "image", "path": "/docs/A.png"},
+        {"type": "image", "path": "/docs/B.png"},
+        {"type": "table_image", "path": "/docs/C.png"},
+    ]
+
+
 @pytest.mark.parametrize("encoded", [False, True])
 def test_citation_paths_keep_punctuation_and_json_escapes(encoded):
     import json

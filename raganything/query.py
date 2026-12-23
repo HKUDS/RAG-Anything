@@ -1103,14 +1103,24 @@ class QueryMixin:
         if not isinstance(text, str) or not text:
             return []
         # LightRAG serializes chunk content and graph descriptions into JSON rows.
-        encoded_fields = re.findall(
-            r'"(?:content|description)"\s*:\s*("(?:\\.|[^"\\])*")', text
+        # A prompt can interleave plain context with serialized retrieval rows.
+        # Keep adjacent plain lines together for multi-line citation labels.
+        field_pattern = re.compile(
+            r'"(?:content|description)"\s*:\s*("(?:\\.|[^"\\])*")'
         )
-        sources = (
-            [json.loads(value) for value in encoded_fields]
-            if encoded_fields
-            else [text]
-        )
+        sources = []
+        plain_lines = []
+        for line in text.split("\n"):
+            fields = field_pattern.findall(line)
+            if not fields:
+                plain_lines.append(line)
+                continue
+            if plain_lines:
+                sources.append("\n".join(plain_lines))
+                plain_lines.clear()
+            sources.extend(json.loads(value) for value in fields)
+        if plain_lines:
+            sources.append("\n".join(plain_lines))
         citations = []
         seen = set()
         pattern = re.compile(
