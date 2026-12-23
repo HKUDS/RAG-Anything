@@ -72,6 +72,7 @@ class QueryResultWithContext(TypedDict):
 class _PreparedVisionImage:
     path: str
     encoded_data: str
+    insert_at: int
 
 
 _ACTIVE_QUERY_CALLBACK_INSTANCES: ContextVar = ContextVar(
@@ -203,7 +204,8 @@ class QueryMixin:
                             "img_path",
                             "image_path",
                             "file_path",
-                        ] and isinstance(value, str):
+                        ] and isinstance(value, (str, Path)):
+                            value = str(value)
                             file_fingerprint = self._fingerprint_local_file(value)
                             if file_fingerprint is not None:
                                 normalized_item[f"{key}_sha256"] = file_fingerprint
@@ -588,7 +590,7 @@ class QueryMixin:
             self.logger.debug("Retrieved raw prompt from LightRAG")
 
             # 2. Extract and process image paths
-            enhanced_prompt, prepared_images = await self._process_image_paths_for_vlm(
+            prepared_images = await self._process_image_paths_for_vlm(
                 raw_prompt, extra_safe_dirs=extra_safe_dirs
             )
 
@@ -613,7 +615,7 @@ class QueryMixin:
 
             # 3. Build VLM message format
             messages, vision_input_images = self._build_vlm_messages_with_images(
-                enhanced_prompt, query, system_prompt, prepared_images
+                raw_prompt, query, system_prompt, prepared_images
             )
             # Preserve prior turns before the current multimodal user message.
             if query_param.conversation_history:
@@ -731,11 +733,19 @@ class QueryMixin:
             content.get("image_footnote", content.get("img_footnote", []))
         )
 
+        parts = []
+        if captions:
+            parts.append(f"Image captions: {', '.join(captions)}")
+        if footnotes:
+            parts.append(f"Image footnotes: {', '.join(footnotes)}")
+
         if image_path and Path(image_path).exists():
             # If image exists, use vision model to generate description
             image_base64 = processor._encode_image_to_base64(image_path)
             if image_base64:
                 prompt = self._prompt_templates["QUERY_IMAGE_DESCRIPTION"]
+                if parts:
+                    prompt = "\n".join([prompt, *parts])
                 description = await processor.modal_caption_func(
                     prompt,
                     image_data=image_base64,
@@ -744,14 +754,8 @@ class QueryMixin:
                 return description
 
         # If image doesn't exist or processing failed, use existing information
-        parts = []
         if image_path:
-            parts.append(f"Image path: {image_path}")
-        if captions:
-            parts.append(f"Image captions: {', '.join(captions)}")
-        if footnotes:
-            parts.append(f"Image footnotes: {', '.join(footnotes)}")
-
+            parts.insert(0, f"Image path: {image_path}")
         return "; ".join(parts) if parts else "Image content information incomplete"
 
     async def _describe_table_for_query(
@@ -814,18 +818,8 @@ class QueryMixin:
 
     async def _process_image_paths_for_vlm(
         self, prompt: str, extra_safe_dirs: List[str] = None
-    ) -> tuple[str, list[_PreparedVisionImage]]:
-        """
-        Process image paths in prompt, keeping original paths and adding VLM markers
-
-        Args:
-            prompt: Original prompt
-            extra_safe_dirs: Optional list of additional safe directories
-
-        Returns:
-            The processed prompt and the images indexed by its markers.
-        """
-        enhanced_prompt = prompt
+    ) -> list[_PreparedVisionImage]:
+        """Prepare images in prompt order, recording where each path ends."""
         prepared_images: list[_PreparedVisionImage] = []
 
         # LightRAG 1.4.x json.dumps each retrieved chunk into the prompt, so the
@@ -853,13 +847,13 @@ class QueryMixin:
         )
         suffix_delimiter_pattern = re.compile(r'[.,;:)\]]?(?:\\"|["\s]|$)')
 
-        def replace_image_path(match, json_encoded):
+        def prepare_image(match, json_encoded, line_start):
             field = match.group(1)
             suffixes = list(image_suffix_pattern.finditer(field))
             if not suffixes or not suffix_delimiter_pattern.match(
                 field, suffixes[-1].end()
             ):
-                return match.group(0)
+                return
             path_end = suffixes[-1].end()
             image_path = field[:path_end].strip()
             if json_encoded:
@@ -869,7 +863,7 @@ class QueryMixin:
             # Validate path format (basic check)
             if not image_path or len(image_path) < 3:
                 self.logger.warning(f"Invalid image path format: {image_path}")
-                return match.group(0)  # Keep original
+                return
 
             # Use utility function to validate image file
             is_valid = validate_image_file(image_path)
@@ -918,122 +912,83 @@ class QueryMixin:
                 self.logger.warning(
                     f"Image validation failed or path unsafe for: {image_path}"
                 )
-                return match.group(0)  # Keep original if validation fails
+                return
 
             try:
                 # Encode image to base64 using utility function
                 self.logger.debug(f"Attempting to encode image: {image_path}")
                 image_base64 = encode_image_to_base64(image_path)
-                if image_base64:
-                    prepared_images.append(
-                        _PreparedVisionImage(image_path, image_base64)
-                    )
-                    image_number = len(prepared_images)
-
-                    # Keep original path info and add VLM marker
-                    original = match.group(0)
-                    path_end_in_match = match.start(1) - match.start() + path_end
-                    result = (
-                        f"{original[:path_end_in_match]}\n[VLM_IMAGE_{image_number}]"
-                        f"{original[path_end_in_match:]}"
-                    )
-                    self.logger.debug(
-                        f"Successfully processed image {image_number}: {image_path}"
-                    )
-                    return result
-                else:
+                if not image_base64:
                     self.logger.error(f"Failed to encode image: {image_path}")
-                    return match.group(0)  # Keep original if encoding failed
-
+                    return
+                # The prompt still contains JSON escapes. Locate the end of the
+                # matched path before decoding, not by the filename's length.
+                insert_at = line_start + match.start(1) + path_end
+                prepared_images.append(
+                    _PreparedVisionImage(image_path, image_base64, insert_at)
+                )
+                self.logger.debug(
+                    f"Successfully processed image {len(prepared_images)}: {image_path}"
+                )
             except Exception as e:
                 self.logger.error(f"Failed to process image {image_path}: {e}")
-                return match.group(0)  # Keep original
 
-        lines = []
+        line_start = 0
         for line in prompt.split("\n"):
-            if not _IMAGE_PATH_MARKER.search(line):
-                lines.append(line)
-                continue
-            try:
-                json_encoded = isinstance(json.loads(line), (dict, list))
-            except json.JSONDecodeError:
-                json_encoded = False
-            pattern = json_path_pattern if json_encoded else plain_path_pattern
-            lines.append(
-                pattern.sub(lambda match: replace_image_path(match, json_encoded), line)
-            )
-        enhanced_prompt = "\n".join(lines)
+            if _IMAGE_PATH_MARKER.search(line):
+                try:
+                    json_encoded = isinstance(json.loads(line), (dict, list))
+                except json.JSONDecodeError:
+                    json_encoded = False
+                pattern = json_path_pattern if json_encoded else plain_path_pattern
+                for match in pattern.finditer(line):
+                    prepare_image(match, json_encoded, line_start)
+            line_start += len(line) + 1
 
-        return enhanced_prompt, prepared_images
+        return prepared_images
 
     def _build_vlm_messages_with_images(
         self,
-        enhanced_prompt: str,
+        prompt: str,
         user_query: str,
         system_prompt: str | None,
         prepared_images: list[_PreparedVisionImage],
     ) -> tuple[List[Dict], list[VisionInputImage]]:
-        """
-        Build VLM message format, using markers to correspond images with text positions
-
-        Args:
-            enhanced_prompt: Enhanced prompt with image markers
-            user_query: User query
-
-        Returns:
-            The model messages and the retrieved image parts inserted into them.
-        """
-        # Build multimodal content
+        """Interleave the original prompt with the images prepared for this query."""
         content_parts = []
         vision_input_images: list[VisionInputImage] = []
 
-        # Split text at image markers and insert images
-        text_parts = enhanced_prompt.split("[VLM_IMAGE_")
+        # Retrieved text can itself contain examples like [VLM_IMAGE_1].
+        # Only the positions recorded while preparing images can insert one.
+        cursor = 0
+        for image in prepared_images:
+            text = prompt[cursor : image.insert_at] + "\n"
+            content_parts.append({"type": "text", "text": text})
+            cursor = image.insert_at
 
-        for i, text_part in enumerate(text_parts):
-            if i == 0:
-                # First text part
-                if text_part.strip():
-                    content_parts.append({"type": "text", "text": text_part})
-            else:
-                # Find marker number and insert corresponding image
-                marker_match = re.match(r"(\d+)\](.*)", text_part, re.DOTALL)
-                if marker_match:
-                    image_num = (
-                        int(marker_match.group(1)) - 1
-                    )  # Convert to 0-based index
-                    remaining_text = marker_match.group(2)
+            image_data = image.encoded_data
+            # Decode only enough base64 to identify the existing payload.
+            header_length = ((SIGNATURE_BYTES + 2) // 3) * 4
+            mime_type = image_mime_type(base64.b64decode(image_data[:header_length]))
+            if mime_type is None:
+                raise ValueError("Unsupported image format in VLM message")
+            content_parts.append(
+                {
+                    "type": "image_url",
+                    "image_url": {"url": f"data:{mime_type};base64,{image_data}"},
+                }
+            )
 
-                    # Insert corresponding image
-                    if 0 <= image_num < len(prepared_images):
-                        image = prepared_images[image_num]
-                        image_data = image.encoded_data
-                        # Decode only enough base64 to identify the existing payload.
-                        header_length = ((SIGNATURE_BYTES + 2) // 3) * 4
-                        mime_type = image_mime_type(
-                            base64.b64decode(image_data[:header_length])
-                        )
-                        if mime_type is None:
-                            raise ValueError("Unsupported image format in VLM message")
-                        content_parts.append(
-                            {
-                                "type": "image_url",
-                                "image_url": {
-                                    "url": f"data:{mime_type};base64,{image_data}"
-                                },
-                            }
-                        )
+            vision_input_images.append(
+                {
+                    "id": f"img_{len(vision_input_images) + 1}",
+                    "path": image.path,
+                }
+            )
 
-                        vision_input_images.append(
-                            {
-                                "id": f"img_{len(vision_input_images) + 1}",
-                                "path": image.path,
-                            }
-                        )
-
-                    # Insert remaining text
-                    if remaining_text.strip():
-                        content_parts.append({"type": "text", "text": remaining_text})
+        remaining_text = prompt[cursor:]
+        if remaining_text.strip():
+            content_parts.append({"type": "text", "text": remaining_text})
 
         # Add user question
         content_parts.append(
@@ -1103,33 +1058,41 @@ class QueryMixin:
         if not isinstance(text, str) or not text:
             return []
         # LightRAG serializes chunk content and graph descriptions into JSON rows.
-        encoded_fields = re.findall(
-            r'"(?:content|description)"\s*:\s*("(?:\\.|[^"\\])*")', text
+        # A prompt can interleave plain context with serialized retrieval rows.
+        # Keep adjacent plain lines together for multi-line citation labels.
+        field_pattern = re.compile(
+            r'"(?:content|description)"\s*:\s*("(?:\\.|[^"\\])*")'
         )
-        sources = (
-            [json.loads(value) for value in encoded_fields]
-            if encoded_fields
-            else [text]
-        )
+        sources = []
+        plain_lines = []
+        for line in text.split("\n"):
+            fields = field_pattern.findall(line)
+            if not fields:
+                plain_lines.append(line)
+                continue
+            if plain_lines:
+                sources.append("\n".join(plain_lines))
+                plain_lines.clear()
+            sources.extend(json.loads(value) for value in fields)
+        if plain_lines:
+            sources.append("\n".join(plain_lines))
         citations = []
         seen = set()
         pattern = re.compile(
-            rf"(?:Table Image Path:|table_img_path:|image_path:|{_IMAGE_PATH_LABEL})[ \t]*([^\r\n]+)",
+            rf"(?:(?P<table>Table Image Path:|table_img_path:|"
+            rf"(?:Table Analysis:|表格分析：)[ \t]*\r?\n[ \t]*{_IMAGE_PATH_LABEL})"
+            rf"|image_path:|{_IMAGE_PATH_LABEL})[ \t]*(?P<path>[^\r\n]+)",
             re.IGNORECASE,
         )
         for source in sources:
             for match in pattern.finditer(source):
-                path = match.group(1).strip()
+                path = match.group("path").strip()
                 if len(path) >= 2 and path[0] == path[-1] and path[0] in ('"', "'"):
                     path = path[1:-1]
                 if not path or path.lower() == "none" or path in seen:
                     continue
                 seen.add(path)
-                kind = (
-                    "table_image"
-                    if match.group(0).lower().startswith(("table image", "table_img"))
-                    else "image"
-                )
+                kind = "table_image" if match.group("table") else "image"
                 citations.append({"type": kind, "path": path})
         return citations
 

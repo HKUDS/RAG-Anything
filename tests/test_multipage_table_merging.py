@@ -20,6 +20,30 @@ class TestMergeContinuedTables:
         ]
         assert merge_continued_tables(single) == single
 
+    def test_continuation_follows_all_html_row_groups(self):
+        header = "<thead><tr><th>Month</th></tr></thead>"
+        first = "<tbody><tr><td>January</td></tr></tbody>"
+        second = "<tbody><tr><td>February</td></tr></tbody>"
+        third = "<tbody><tr><td>March</td></tr></tbody>"
+        tables = [
+            {
+                "type": "table",
+                "page_idx": 0,
+                "table_body": f"<table>{header}{first}{second}</table>",
+            },
+            {
+                "type": "table",
+                "page_idx": 1,
+                "table_caption": ["Continued"],
+                "table_body": f"<table>{header}{third}</table>",
+            },
+        ]
+
+        (merged,) = merge_continued_tables(tables)
+        body = merged["table_body"]
+        assert body.count("Month") == 1
+        assert body.index("January") < body.index("February") < body.index("March")
+
     def test_merge_two_page_markdown_table_with_repeated_header(self):
         content_list = [
             {
@@ -31,7 +55,7 @@ class TestMergeContinuedTables:
             },
             {
                 "type": "table",
-                "table_body": "| Column A | Column B |\n| --- | --- |\n| row 2 A | row 2 B |",
+                "table_body": "| Column A | Column B |\n| --- | --- |\n| -- | -- |\n| row 2 A | row 2 B |",
                 "table_caption": ["Financial Summary (continued)"],
                 "page_idx": 1,
             },
@@ -48,6 +72,9 @@ class TestMergeContinuedTables:
         assert "row 2 A" in table["table_body"]
         # Repeated header in second part should be deduplicated
         assert table["table_body"].count("Column A") == 1
+        # Missing values in the body are data, even when every cell is dashes.
+        assert table["table_body"].count("| --- | --- |") == 1
+        assert "| -- | -- |\n| row 2 A | row 2 B |" in table["table_body"]
 
     def test_merge_across_ignorable_continuation_text(self):
         content_list = [
@@ -283,12 +310,15 @@ def test_same_page_or_unlabelled_tables_remain_separate():
     ("first", "second"),
     [
         ("Table 1", "Table 2 (continued)"),
+        ("表 1", "續表 2"),
+        ("簡明綜合財務狀況表", "簡明綜合現金流量表（續）"),
+        ("表 1", "表 1 持續經營"),
         ("_Table 1_", "Table 2 (continued)"),
         ("Table 1", "_Table 2 (continued)_"),
         ("附Table 1", "附Table 2 (continued)"),
     ],
 )
-def test_different_numbered_table_does_not_continue_previous_table(first, second):
+def test_conflicting_or_unmarked_caption_does_not_continue_table(first, second):
     table = {
         "type": "table",
         "table_body": "| A | B |\n|---|---|\n|1|2|",
@@ -305,6 +335,7 @@ def test_different_numbered_table_does_not_continue_previous_table(first, second
         ("Table 1", "Table 2 (continued)", ""),
         ("Table 1", "Table 2 (cont.)", "Table 1 (continued)"),
         ("表 1", "表 2（续）", "续表"),
+        ("簡明綜合財務狀況表", "簡明綜合現金流量表（續）", ""),
         ("Table 1a", "Table 1b (continued)", ""),
         ("Table 2.1", "Table 2.2 (continued)", ""),
     ],
@@ -364,6 +395,10 @@ def test_consumed_label_constrains_only_its_own_table():
         ("Table 1", "Table 1 cont."),
         ("Revenue by segment", "Revenue by segment (Cont.)"),
         ("合并资产负债表", "合并资产负债表（续）"),
+        ("簡明綜合財務狀況表", "簡明綜合財務狀況表（續）"),
+        ("表 1", "表 1 (續)"),
+        ("表 1", "續表 1"),
+        ("表 1", "（續）"),
     ],
 )
 def test_abbreviated_and_full_width_continuation_captions_merge(

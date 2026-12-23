@@ -115,6 +115,24 @@ def test_table_large_markdown_structure_preserved():
     assert proc._count_tokens(truncated) <= 65
 
 
+@pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"])
+def test_markdown_budget_never_splits_a_cell_at_a_unicode_separator(newline):
+    from raganything.token_budget import truncate_table
+
+    rows = [
+        "| Name | Value |",
+        "| --- | --- |",
+        "| A\u2028B | 42 |",
+        "| C | " + "x" * 200 + " |",
+    ]
+    result = truncate_table(newline.join(rows) + newline, 120, len)
+
+    assert result.startswith("\n".join(rows[:3]) + "\n")
+    assert "1 rows omitted" in result
+    assert "total rows: 2" in result
+    assert len(result) <= 120
+
+
 def test_table_large_html_structure_preserved():
     lr = create_mock_lightrag()
     proc = TableModalProcessor(
@@ -282,6 +300,26 @@ def test_markdown_table_with_angle_bracket_placeholders_stays_markdown(placehold
     assert truncated.startswith("| Op | SQL |\n| --- | --- |\n")
     assert f"SELECT * FROM {placeholder}" in truncated
     assert "rows omitted for LLM context window budget; total rows: 20" in truncated
+
+
+@pytest.mark.parametrize(
+    "comment",
+    [
+        "<!-- old row\n<tr><td>obsolete</td></tr> -->",
+        "<!-- <table><tr><td>obsolete</td></tr></table> -->",
+    ],
+)
+def test_html_table_budget_ignores_commented_out_rows(comment):
+    from raganything.token_budget import truncate_table
+
+    header = "<tr><th>City</th></tr>"
+    body = f"<table>{comment}{header}" + "<tr><td>Paris</td></tr>" * 30 + "</table>"
+    assert truncate_table(body, len(body), len) == body
+    result = truncate_table(body, 200, len)
+    assert len(result) <= 200
+    assert "obsolete" not in result
+    assert header in result and "Paris" in result
+    assert "total rows: 30" in result
 
 
 def test_real_nested_and_empty_html_tables_still_raise():

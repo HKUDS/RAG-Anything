@@ -1,6 +1,7 @@
 """Tests for multimodal query cache key generation."""
 
 import logging
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -8,7 +9,7 @@ import pytest
 from raganything.query import QueryMixin
 
 
-def _cache_key(file_path: str) -> str:
+def _cache_key(file_path: str | Path) -> str:
     return QueryMixin()._generate_multimodal_cache_key(
         "describe this image",
         [{"type": "image", "img_path": file_path}],
@@ -34,6 +35,15 @@ def test_cache_key_distinguishes_same_named_files_with_different_content(tmp_pat
     second.write_bytes(b"second image")
 
     assert _cache_key(str(first)) != _cache_key(str(second))
+
+
+@pytest.mark.parametrize("exists", [True, False])
+def test_cache_key_matches_string_and_path_inputs(tmp_path, exists):
+    image = tmp_path / "diagram.png"
+    if exists:
+        image.write_bytes(b"image")
+
+    assert _cache_key(image) == _cache_key(str(image))
 
 
 def test_cache_key_changes_when_file_content_changes(tmp_path):

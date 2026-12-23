@@ -614,6 +614,8 @@ await rag.process_folder_complete(
 )
 ```
 
+For recursive folder ingestion, text and multimodal chunks use the same relative path, so `2023/report.pdf` and `2024/report.pdf` remain distinguishable in retrieval results. In [incremental batch parsing](docs/batch_processing.md#incremental-folder-scans), a file that produces no content blocks is recorded as failed and retried on the next scan.
+
 #### 4. Custom Modal Processors
 
 ```python
@@ -1341,6 +1343,7 @@ Different content types require specific optional dependencies:
 
 > When constructing `VideoModalProcessor` directly, `max_windows` must be a positive integer or `None`. Window size estimates include explicit audio text alongside visual descriptions. A single oversized segment stays intact; a window-count cap can redistribute segments into larger windows.
 - **Text Files** (.txt, .md): Install with `pip install raganything[text]`. Parsed directly (no PDF/OCR round trip); markdown image references (`![alt](path)`) that point to local image files (an image extension and image file contents) become image blocks and flow through the same multimodal pipeline as images extracted from PDFs — URLs, missing files and other files stay as plain text. Referenced images are sent to the configured vision model wherever they are on disk, so only ingest Markdown whose image references you trust
+  - For a local image such as `![Chart](fig.png?v=2#preview)`, the parser tries the full filename first, then `fig.png`. Use `%23` for a literal hash in the filename.
 - **PaddleOCR Parser** (`parser="paddleocr"`): Install with `pip install raganything[paddleocr]`, then install `paddlepaddle` for your platform
 
 > **📋 Quick Install**: Use `pip install raganything[all]` to enable all format support (Python dependencies only - LibreOffice still needs separate installation, and HTML needs Docling: `pip install docling`)

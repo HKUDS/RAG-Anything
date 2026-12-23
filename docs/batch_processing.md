@@ -178,6 +178,8 @@ output directory.
 
 ### Incremental Folder Scans
 
+An empty parse result counts as a failure. Check `failed_files` and `errors` for the affected file. The next incremental scan retries it even if its contents have not changed.
+
 Use `incremental=True` when repeatedly processing the same folder. RAG-Anything
 stores a manifest at `.raganything_batch_manifest.json` inside the output
 directory and skips files that are unchanged since the last successful run. A

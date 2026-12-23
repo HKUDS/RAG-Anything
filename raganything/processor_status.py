@@ -64,7 +64,7 @@ class DocumentStatusSyncMixin:
             "chunks_list": [],
             "created_at": timestamp,
             "updated_at": timestamp,
-            "file_path": self._get_file_reference(file_path),
+            "file_path": file_path,
             "metadata": {"scheme_name": scheme_name} if scheme_name is not None else {},
         }
 

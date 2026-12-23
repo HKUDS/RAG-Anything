@@ -594,6 +594,8 @@ await rag.process_folder_complete(
 )
 ```
 
+递归处理文件夹时，同一文档的文本块和多模态块都保留相对于输入目录的路径，检索结果中可以区分 `2023/report.pdf` 和 `2024/report.pdf`。使用[增量批量解析](docs/batch_processing.md#incremental-folder-scans)时，没有解析出内容块的文件会标记为失败，下次扫描会重试。
+
 使用增强批量解析器 `BatchParser` 时，每个输入文件都会在 `output_dir` 下分配独立的输出目录，格式为 `<文件名>_<路径哈希>/`。路径哈希取自输入文件的绝对路径，因此不同目录中的同名文件不会共享批处理输出目录；同一个文件重复处理时也会使用稳定的位置。
 
 #### 4. 自定义模态处理器
@@ -1264,6 +1266,7 @@ MinerU 将 v2 标记为持续演进的输出 schema。RAG-Anything 会记录并�
 
 > 直接构造 `VideoModalProcessor` 时，`max_windows` 必须是正整数或 `None`。窗口大小估算会同时计入显式音频文字和视觉描述。单个超长片段会保持完整；限制窗口数量时，片段可能被重新分配到更大的窗口。
 - **文本文件** (.txt, .md): 使用 `pip install raganything[text]` 安装。直接解析，不再经过 PDF/OCR 中转；markdown 中指向本地图片文件（扩展名为图片格式且文件内容确为图片）的引用（`![alt](path)`）会生成图像块，与 PDF 中提取的图片走同一条多模态管线——URL、不存在的文件和其他文件保持为纯文本。被引用的图片无论位于磁盘何处都会发送给配置的视觉模型，因此只摄入图片引用可信的 Markdown
+  - 对于 `![图表](fig.png?v=2#preview)` 这样的本地图片引用，解析器先查找完整文件名，再尝试 `fig.png`。文件名本身包含井号时，可以用 `%23` 表示。
 
 > **📋 快速安装**: 使用 `pip install raganything[all]` 启用所有格式支持（仅Python依赖 - LibreOffice仍需单独安装，HTML需要Docling：`pip install docling`）
 

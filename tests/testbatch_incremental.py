@@ -687,6 +687,24 @@ def test_incremental_custom_option_objects_disable_reuse(monkeypatch, tmp_path):
     assert fake_parser.processed_files == inputs * 2
 
 
+def test_empty_parse_is_retried_on_next_incremental_run(monkeypatch, tmp_path):
+    batch, parser = _make_batch_parser(monkeypatch)
+    source = tmp_path / "input.txt"
+    source.write_text("Recoverable content", encoding="utf-8")
+    inputs = [str(source)]
+    output = str(tmp_path / "out")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(parser, "parse_document", lambda **kwargs: [])
+        first = batch.process_batch(inputs, output, incremental=True)
+
+    assert first.failed_files == inputs
+    assert "No content was extracted" in first.errors[str(source)]
+    retry = batch.process_batch(inputs, output, incremental=True)
+    assert retry.successful_files == inputs
+    assert parser.processed_files == inputs
+
+
 def test_failed_reparse_invalidates_previous_configuration(monkeypatch, tmp_path):
     batch_parser, fake_parser = _make_batch_parser(monkeypatch)
     document = tmp_path / "document.txt"
