@@ -314,6 +314,25 @@ class EnhancedMarkdownConverter:
         }
         """
 
+    def _get_settings_css(self) -> str:
+        """CSS for the page, text, image and table settings of the config"""
+        config = self.config
+        return f"""
+        @page {{
+            size: {config.page_size};
+            margin: {config.margin};
+        }}
+
+        body {{
+            font-size: {config.font_size};
+            line-height: {config.line_height};
+        }}
+
+        img {{ max-width: {config.image_max_width}; }}
+
+        table {{ {config.table_style} }}
+        """
+
     def _process_markdown_content(self, content: str) -> str:
         """Process Markdown content with extensions"""
         if not MARKDOWN_AVAILABLE:
@@ -350,13 +369,14 @@ class EnhancedMarkdownConverter:
 
         html_content = md.convert(content)
 
-        # Add CSS styling
+        # Add CSS styling. The user's own CSS replaces the default one. It comes
+        # after the settings, so it wins where both set the same property.
+        base_css, css = self._get_default_css(), ""
         if self.config.custom_css:
-            css = self.config.custom_css
+            base_css, css = "", self.config.custom_css
         elif self.config.css_file:
+            base_css = ""
             css = Path(self.config.css_file).read_text(encoding="utf-8")
-        else:
-            css = self._get_default_css()
 
         # Create complete HTML document
         html_doc = f"""
@@ -365,6 +385,10 @@ class EnhancedMarkdownConverter:
         <head>
             <meta charset="UTF-8">
             <title>Converted Document</title>
+            <style>
+                {base_css}
+                {self._get_settings_css()}
+            </style>
             <style>
                 {css}
             </style>
