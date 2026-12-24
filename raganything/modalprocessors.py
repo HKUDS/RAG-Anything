@@ -793,7 +793,8 @@ class BaseModalProcessor:
             return None
 
         try:
-            parsed = json.loads(json_str)
+            # The caption prompts show multi-line values, so allow raw line breaks
+            parsed = json.loads(json_str, strict=False)
         except (json.JSONDecodeError, ValueError):
             return None
         return _restore_latex_escapes(parsed)
