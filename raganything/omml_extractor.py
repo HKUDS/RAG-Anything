@@ -637,9 +637,11 @@ _FUNCTION_NAMES = frozenset(
 
 def _h_delimiter(element: ET.Element) -> str:
     # m:d — delimited expression. m:dPr/@begChr and @endChr give the actual
-    # opening/closing characters; defaults are parentheses.
+    # opening/closing characters; defaults are parentheses. m:sepChr
+    # separates several m:e and defaults to a vertical bar, as in P(A|B)
+    # (ECMA-376 sepChr).
     pr = _first_child(element, "dPr")
-    beg, end, sep = "(", ")", ","
+    beg, end, sep = "(", ")", "|"
     if pr is not None:
         beg_elem = _first_child(pr, "begChr")
         end_elem = _first_child(pr, "endChr")
