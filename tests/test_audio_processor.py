@@ -527,6 +527,23 @@ class TestASRArchitectureModes:
             {"start": 0.0, "end": 0.0, "text": "Direct string transcript"}
         ]
 
+    @pytest.mark.parametrize("as_object", [False, True])
+    def test_custom_mode_single_timed_segment(self, tmp_path, as_object):
+        from types import SimpleNamespace
+
+        audio = tmp_path / "single.wav"
+        audio.write_bytes(b"wav")
+        item = {"start": 2.5, "end": 4.0, "text": "  Only utterance  "}
+        result = SimpleNamespace(**item) if as_object else item
+        processor = AudioModalProcessor(
+            lightrag=_FakeLightRAG(),
+            modal_caption_func=AsyncMock(),
+            asr_func=lambda path: result,
+        )
+        assert processor.transcribe(str(audio)) == [
+            {"start": 2.5, "end": 4.0, "text": "Only utterance"}
+        ]
+
     @pytest.mark.asyncio
     async def test_custom_mode_async_callable_end_to_end(self, tmp_path):
         audio_path = tmp_path / "async_call.mp3"
