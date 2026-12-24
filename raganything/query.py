@@ -1073,7 +1073,13 @@ class QueryMixin:
             if plain_lines:
                 sources.append("\n".join(plain_lines))
                 plain_lines.clear()
-            sources.extend(json.loads(value) for value in fields)
+            for value in fields:
+                try:
+                    sources.append(json.loads(value))
+                except json.JSONDecodeError:
+                    # Plain retrieval text may include JSON-like examples with
+                    # unescaped backslashes. Skip only the malformed field.
+                    continue
         if plain_lines:
             sources.append("\n".join(plain_lines))
         citations = []
