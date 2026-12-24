@@ -1094,6 +1094,13 @@ class Parser:
         # keep resolving, as it did before decoding was introduced.
         decoded = urllib.parse.unquote(inner)
         candidates = [decoded] if decoded == inner else [decoded, inner]
+        # Prefer existing literal filenames such as figure#1.png. For a URL
+        # suffix, split before decoding so %23 remains part of the filename.
+        local_path = inner.partition("#")[0].partition("?")[0]
+        if local_path and local_path != inner:
+            candidates.append(urllib.parse.unquote(local_path))
+            if candidates[-1] != local_path:
+                candidates.append(local_path)
         for candidate in candidates:
             path = Path(candidate)
             if not path.is_absolute():
@@ -1164,9 +1171,11 @@ class Parser:
         inline_end = 0
         inline_offset = 0
         image_starts: set[int] = set()
-        fence_re = re.compile(r"^(`{3,}|~{3,})")
+        # A backtick fence's info string cannot contain a backtick, so a line
+        # like ```cmd``` is inline code, not an opening fence (CommonMark).
+        fence_re = re.compile(r"^(`{3,}(?=[^`]*$)|~{3,})")
         heading_re = re.compile(r"^(#{1,6})\s+(.+)$")
-        block_start_re = re.compile(r"^(?:#{1,6}\s+|`{3,}|~{3,})")
+        block_start_re = re.compile(r"^(?:#{1,6}\s+|`{3,}(?=[^`]*$)|~{3,})")
         for index, line in enumerate(lines):
             stripped = line.strip()
             if is_markdown:
@@ -1941,9 +1950,9 @@ class MineruParser(Parser):
             if not path.is_file():
                 return ""
             try:
-                with open(path, "r", encoding="utf-8") as f:
+                with open(path, "r", encoding="utf-8-sig") as f:
                     return f.read()
-            except OSError as e:
+            except (OSError, UnicodeDecodeError) as e:
                 cls.logger.warning(f"Could not read markdown file {path}: {e}")
                 return ""
 
@@ -1959,7 +1968,7 @@ class MineruParser(Parser):
             try:
 
                 def load_json(path: Path) -> Any:
-                    with open(path, "r", encoding="utf-8") as f:
+                    with open(path, "r", encoding="utf-8-sig") as f:
                         return json.load(f)
 
                 try:
@@ -2315,6 +2324,7 @@ class MineruParser(Parser):
         doc_path: Union[str, Path],
         output_dir: Optional[str] = None,
         lang: Optional[str] = None,
+        method: str = "auto",
         **kwargs,
     ) -> List[Dict[str, Any]]:
         """
@@ -2329,6 +2339,7 @@ class MineruParser(Parser):
             doc_path: Path to the document file (.doc, .docx, .ppt, .pptx, .xls, .xlsx)
             output_dir: Output directory path
             lang: Document language for OCR optimization
+            method: Parsing method for the converted PDF (auto, txt, ocr)
             **kwargs: Additional parameters for mineru command
 
         Returns:
@@ -2340,7 +2351,11 @@ class MineruParser(Parser):
 
             # Parse the converted PDF
             return self.parse_pdf(
-                pdf_path=pdf_path, output_dir=output_dir, lang=lang, **kwargs
+                pdf_path=pdf_path,
+                output_dir=output_dir,
+                method=method,
+                lang=lang,
+                **kwargs,
             )
 
         except Exception as e:
@@ -2386,7 +2401,9 @@ class MineruParser(Parser):
                 f"Warning: Office document detected ({ext}). "
                 f"MinerU 2.0 requires conversion to PDF first."
             )
-            return self.parse_office_doc(file_path, output_dir, lang, **kwargs)
+            return self.parse_office_doc(
+                file_path, output_dir, lang, method=method, **kwargs
+            )
         elif ext in self.TEXT_FORMATS:
             return self.parse_text_file(file_path, output_dir, lang, **kwargs)
         elif ext in HTML_FILE_EXTENSIONS:

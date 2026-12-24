@@ -8,12 +8,20 @@ from __future__ import annotations
 
 import asyncio
 import time
+from copy import copy
 from pathlib import Path
 from typing import Any
 
 from raganything.base import DocStatus
 from raganything.modalprocessors import ModalCaptionError
 from raganything.document_context import document_context
+from raganything.document_controls import (
+    DocumentControlMixin,
+    cancellable,
+    is_cancelled,
+    is_vector_only,
+    raise_if_cancelled,
+)
 from raganything.parse_options import (
     PARSER_CACHE_KWARGS as _PARSER_CACHE_KWARGS,  # noqa: F401
 )
@@ -51,6 +59,7 @@ class ProcessorMixin(
     DocumentStatusSyncMixin,
     MultimodalIngestMixin,
     DocumentDeletionMixin,
+    DocumentControlMixin,
 ):
     """ProcessorMixin class containing document processing functionality for RAGAnything"""
 
@@ -242,11 +251,14 @@ class ProcessorMixin(
                 self.logger.info(
                     "Detected Office document, using parser for Office documents..."
                 )
+                office_kwargs = kwargs
+                if isinstance(doc_parser, MineruParser):
+                    office_kwargs = {**kwargs, "method": parse_method}
                 content_list = await asyncio.to_thread(
                     doc_parser.parse_office_doc,
                     doc_path=file_path,
                     output_dir=output_dir,
-                    **kwargs,
+                    **office_kwargs,
                 )
             else:
                 # For other or unknown formats, use generic parser
@@ -350,6 +362,7 @@ class ProcessorMixin(
         doc_id: str | None = None,
         file_name: str | None = None,
         force_multimodal_reprocess: bool = False,
+        extract_knowledge_graph: bool | None = None,
         **kwargs,
     ):
         """
@@ -371,6 +384,9 @@ class ProcessorMixin(
                 contain the multimodal entities/relations that were written to the
                 previous one (see https://github.com/HKUDS/RAG-Anything/issues/154).
                 Text content is unaffected by this flag.
+            extract_knowledge_graph: ``False`` indexes this document for vector
+                retrieval only (no entities or relations are written to the
+                graph); ``None`` (default) and ``True`` keep the existing behaviour.
             **kwargs: Additional parameters for parser (e.g., lang, device,
                 start_page, end_page, formula, table, backend, source,
                 include_layout_blocks)
@@ -379,6 +395,7 @@ class ProcessorMixin(
         doc_start_time = time.time()
         stage = "parse"
         file_name = file_name or self._get_file_reference(file_path)
+        ingestion = self._ingestion(extract_knowledge_graph is False)
 
         try:
             # Ensure LightRAG is initialized
@@ -387,6 +404,11 @@ class ProcessorMixin(
                 raise RuntimeError(
                     f"LightRAG initialization failed: {(init_result or {}).get('error', 'unknown error')}"
                 )
+
+            ingestion.add(file_name)
+            ingestion.add_path(file_path)
+            ingestion.add(doc_id)
+            await ingestion.claim(doc_id)  # a given id is known before parsing
 
             # Use config defaults if not provided
             if output_dir is None:
@@ -399,13 +421,20 @@ class ProcessorMixin(
             self.logger.info(f"Starting complete document processing: {file_path}")
 
             # Step 1: Parse document
-            content_list, content_based_doc_id = await self.parse_document(
-                file_path, output_dir, parse_method, display_stats, **kwargs
+            self._raise_if_cancelled(doc_id, file_name)
+            content_list, content_based_doc_id = await self._cancellable(
+                (doc_id, file_name),
+                self.parse_document(
+                    file_path, output_dir, parse_method, display_stats, **kwargs
+                ),
             )
 
             # Use provided doc_id or fall back to content-based doc_id
             if doc_id is None:
                 doc_id = content_based_doc_id
+            ingestion.add(doc_id)
+            await ingestion.claim(doc_id)  # a content-based id is known only now
+            self._raise_if_cancelled(doc_id, file_name)
             self._record_parsed_output_location(
                 doc_id,
                 file_path,
@@ -441,6 +470,7 @@ class ProcessorMixin(
 
             # Step 3: Insert pure text content with all parameters
             stage = "text_insert"
+            self._raise_if_cancelled(doc_id, file_name)
             if text_content.strip():
                 if callback_manager is not None:
                     callback_manager.dispatch(
@@ -490,6 +520,7 @@ class ProcessorMixin(
 
             # Step 4: Process multimodal content (using specialized processors)
             stage = "multimodal"
+            self._raise_if_cancelled(doc_id, file_name)
             if multimodal_items:
                 await self._process_multimodal_content(
                     multimodal_items,
@@ -500,25 +531,17 @@ class ProcessorMixin(
             else:
                 # If no multimodal content, mark multimodal processing as complete
                 # This ensures the document status properly reflects completion of all processing
+                self._begin_document_commit()
                 await self._mark_multimodal_processing_complete(doc_id)
                 self.logger.debug(
                     f"No multimodal content found in document {doc_id}, "
                     "marked multimodal processing as complete",
                 )
+            self._raise_if_cancelled(doc_id, file_name)
 
         except Exception as exc:
-            if doc_id is not None:
-                try:
-                    await self._upsert_doc_status(
-                        doc_id,
-                        file_name,
-                        status=DocStatus.FAILED,
-                        error_msg=str(exc),
-                    )
-                except Exception as status_exc:
-                    self.logger.debug(
-                        f"Failed to persist doc_status error state for {doc_id}: {status_exc}"
-                    )
+            original_exc = exc
+            exc = await ingestion.failed(exc, doc_id, file_name)
             if callback_manager is not None:
                 callback_manager.dispatch(
                     "on_document_error",
@@ -527,7 +550,11 @@ class ProcessorMixin(
                     stage=stage,
                     error=exc,
                 )
-            raise
+            if exc is original_exc:
+                raise
+            raise exc from original_exc
+        finally:
+            ingestion.close()
 
         self.logger.info(f"Document {file_path} processing complete!")
         if callback_manager is not None:
@@ -564,6 +591,7 @@ class ProcessorMixin(
             split_by_character: Optional character to split the text by
             split_by_character_only: If True, split only by the specified character
             doc_id: Optional document ID, if not provided will be generated from content
+            parser: Override the configured parser for this call only.
             **kwargs: Additional parameters for parser (e.g., lang, device,
                 start_page, end_page, formula, table, backend, source,
                 include_layout_blocks)
@@ -620,12 +648,25 @@ class ProcessorMixin(
                     f"{status_error}"
                 )
 
-        if parser:
-            self.config.parser = parser
+        override = None
+        if parser and parser != self.config.parser:
+            try:
+                override = get_parser(parser)
+                if not override.check_installation():
+                    reason = getattr(override, "installation_error", None)
+                    raise RuntimeError(
+                        f"Parser '{parser}' is not properly installed. {reason or ''}".strip()
+                    )
+            except (ValueError, RuntimeError, ImportError) as exc:
+                self.logger.error(str(exc))
+                await mark_initialization_failed(str(exc))
+                return False
 
         try:
-            # Ensure LightRAG is initialized before accessing its storages
-            result = await self._ensure_lightrag_initialized()
+            if override is None:
+                result = await self._ensure_lightrag_initialized()
+            else:
+                result = await self._ensure_lightrag_initialized(require_parser=False)
             if not result or not result.get("success"):
                 error_msg = (result or {}).get("error", "unknown error")
                 self.logger.error(
@@ -701,8 +742,15 @@ class ProcessorMixin(
             content_based_doc_id = ""
 
             try:
-                # Step 1: Parse document
-                content_list, content_based_doc_id = await self.parse_document(
+                # Share initialized stores, but isolate parser selection and cache keys
+                # from other documents running on the same instance.
+                processor = self
+                if override is not None:
+                    processor = copy(self)
+                    processor.config = copy(self.config)
+                    processor.config.parser = parser
+                    processor.doc_parser = override
+                content_list, content_based_doc_id = await processor.parse_document(
                     file_path, output_dir, parse_method, display_stats, **kwargs
                 )
             except MineruExecutionError as e:
@@ -877,6 +925,7 @@ class ProcessorMixin(
         doc_id: str | None = None,
         display_stats: bool = None,
         force_multimodal_reprocess: bool = False,
+        extract_knowledge_graph: bool | None = None,
     ):
         """
         Insert content list directly without document parsing
@@ -905,6 +954,8 @@ class ProcessorMixin(
                 contain the multimodal entities/relations that were written to the
                 previous one (see https://github.com/HKUDS/RAG-Anything/issues/154).
                 Text content is unaffected by this flag.
+            extract_knowledge_graph: ``False`` for vector-only indexing; see
+                ``process_document_complete``.
 
         Note:
             - img_path must be an absolute path to the image file
@@ -949,123 +1000,134 @@ class ProcessorMixin(
 
         file_ref = self._get_file_reference(file_path)
 
-        # Display content statistics if requested
-        if display_stats:
-            self.logger.info("\nContent Information:")
-            self.logger.info(f"* Total blocks in content_list: {len(content_list)}")
+        async with self._document_scope(
+            doc_id,
+            file_ref,
+            vector_only=extract_knowledge_graph is False,
+            file_path=file_path,
+        ):
+            # Display content statistics if requested
+            if display_stats:
+                self.logger.info("\nContent Information:")
+                self.logger.info(f"* Total blocks in content_list: {len(content_list)}")
 
-            # Count elements by type
-            block_types: dict[str, int] = {}
-            for block in content_list:
-                if isinstance(block, dict):
-                    block_type = block.get("type", "unknown")
-                    if isinstance(block_type, str):
-                        block_types[block_type] = block_types.get(block_type, 0) + 1
+                # Count elements by type
+                block_types: dict[str, int] = {}
+                for block in content_list:
+                    if isinstance(block, dict):
+                        block_type = block.get("type", "unknown")
+                        if isinstance(block_type, str):
+                            block_types[block_type] = block_types.get(block_type, 0) + 1
 
-            self.logger.info("* Content block types:")
-            for block_type, count in block_types.items():
-                self.logger.info(f"  - {block_type}: {count}")
+                self.logger.info("* Content block types:")
+                for block_type, count in block_types.items():
+                    self.logger.info(f"  - {block_type}: {count}")
 
-        # Step 1: Separate text and multimodal content
-        text_content, multimodal_items, page_intervals = separate_content_with_page_map(
-            content_list
-        )
-
-        # LightRAG creates the initial doc_status entry during text insertion.
-        # Pre-registering the same doc_id here makes LightRAG treat a fresh
-        # content-list insert as a duplicate, so only create the record up front
-        # for multimodal-only content that will not call ainsert().
-        if not text_content.strip():
-            await self._upsert_doc_status(
-                doc_id,
-                file_ref,
-                status=DocStatus.HANDLING,
-                error_msg="",
+            # Step 1: Separate text and multimodal content
+            text_content, multimodal_items, page_intervals = (
+                separate_content_with_page_map(content_list)
             )
 
-        # Step 1.5: Set content source for context extraction in multimodal processing
-        if hasattr(self, "set_content_source_for_context") and multimodal_items:
-            self.logger.info(
-                "Setting content source for context-aware multimodal processing..."
-            )
-            self.set_content_source_for_context(
-                content_list, self.config.content_format
-            )
-
-        # Step 2: Insert pure text content with all parameters
-        if text_content.strip():
-            if callback_manager is not None:
-                callback_manager.dispatch(
-                    "on_text_insert_start",
-                    file_path=file_ref,
-                    text_length=len(text_content),
-                    doc_id=doc_id,
+            # LightRAG creates the initial doc_status entry during text insertion.
+            # Pre-registering the same doc_id here makes LightRAG treat a fresh
+            # content-list insert as a duplicate, so only create the record up front
+            # for multimodal-only content that will not call ainsert().
+            if not text_content.strip():
+                await self._upsert_doc_status(
+                    doc_id,
+                    file_ref,
+                    status=DocStatus.HANDLING,
+                    error_msg="",
                 )
-            insert_start = time.time()
-            await self._drop_placeholder_doc_status(doc_id)
-            track_id = await insert_text_content(
-                self.lightrag,
-                input=text_content,
-                file_paths=file_ref,
-                split_by_character=split_by_character,
-                split_by_character_only=split_by_character_only,
-                ids=doc_id,
-            )
-            await self._wait_for_text_processing(
-                doc_id, split_by_character, split_by_character_only
-            )
-            await self._annotate_text_chunk_pages(
-                doc_id,
-                track_id,
-                text_content,
-                page_intervals,
-                split_by_character,
-                split_by_character_only,
-            )
-            await self._upsert_doc_status(
-                doc_id,
-                file_ref,
-                status=DocStatus.HANDLING,
-                error_msg="",
-            )
-            if callback_manager is not None:
-                insert_duration = time.time() - insert_start
-                callback_manager.dispatch(
-                    "on_text_insert_complete",
-                    file_path=file_ref,
-                    duration_seconds=insert_duration,
-                    doc_id=doc_id,
+
+            # Step 1.5: Set content source for context extraction in multimodal processing
+            if hasattr(self, "set_content_source_for_context") and multimodal_items:
+                self.logger.info(
+                    "Setting content source for context-aware multimodal processing..."
                 )
-        else:
-            # file_ref was resolved before insertion so doc_status can be initialized early
-            pass
+                self.set_content_source_for_context(
+                    content_list, self.config.content_format
+                )
 
-        # Step 3: Process multimodal content (using specialized processors)
-        if multimodal_items:
-            await self._process_multimodal_content(
-                multimodal_items,
-                file_ref,
-                doc_id,
-                force_reprocess=force_multimodal_reprocess,
-            )
-        else:
-            # If no multimodal content, mark multimodal processing as complete
-            # This ensures the document status properly reflects completion of all processing
-            await self._mark_multimodal_processing_complete(doc_id)
-            self.logger.debug(
-                f"No multimodal content found in document {doc_id}, marked multimodal processing as complete"
-            )
+            self._raise_if_cancelled(doc_id, file_ref)
 
-        self.logger.info(f"Content list insertion complete for: {file_path}")
-        if callback_manager is not None:
-            duration = time.time() - doc_start_time
-            callback_manager.dispatch(
-                "on_document_complete",
-                file_path=file_path,
-                doc_id=doc_id,
-                duration_seconds=duration,
-            )
-        return doc_id
+            # Step 2: Insert pure text content with all parameters
+            if text_content.strip():
+                if callback_manager is not None:
+                    callback_manager.dispatch(
+                        "on_text_insert_start",
+                        file_path=file_ref,
+                        text_length=len(text_content),
+                        doc_id=doc_id,
+                    )
+                insert_start = time.time()
+                await self._drop_placeholder_doc_status(doc_id)
+                track_id = await insert_text_content(
+                    self.lightrag,
+                    input=text_content,
+                    file_paths=file_ref,
+                    split_by_character=split_by_character,
+                    split_by_character_only=split_by_character_only,
+                    ids=doc_id,
+                )
+                await self._wait_for_text_processing(
+                    doc_id, split_by_character, split_by_character_only
+                )
+                await self._annotate_text_chunk_pages(
+                    doc_id,
+                    track_id,
+                    text_content,
+                    page_intervals,
+                    split_by_character,
+                    split_by_character_only,
+                )
+                await self._upsert_doc_status(
+                    doc_id,
+                    file_ref,
+                    status=DocStatus.HANDLING,
+                    error_msg="",
+                )
+                if callback_manager is not None:
+                    insert_duration = time.time() - insert_start
+                    callback_manager.dispatch(
+                        "on_text_insert_complete",
+                        file_path=file_ref,
+                        duration_seconds=insert_duration,
+                        doc_id=doc_id,
+                    )
+            else:
+                # file_ref was resolved before insertion so doc_status can be initialized early
+                pass
+
+            self._raise_if_cancelled(doc_id, file_ref)
+
+            # Step 3: Process multimodal content (using specialized processors)
+            if multimodal_items:
+                await self._process_multimodal_content(
+                    multimodal_items,
+                    file_ref,
+                    doc_id,
+                    force_reprocess=force_multimodal_reprocess,
+                )
+            else:
+                # If no multimodal content, mark multimodal processing as complete
+                # This ensures the document status properly reflects completion of all processing
+                self._begin_document_commit()
+                await self._mark_multimodal_processing_complete(doc_id)
+                self.logger.debug(
+                    f"No multimodal content found in document {doc_id}, marked multimodal processing as complete"
+                )
+
+            self.logger.info(f"Content list insertion complete for: {file_path}")
+            if callback_manager is not None:
+                duration = time.time() - doc_start_time
+                callback_manager.dispatch(
+                    "on_document_complete",
+                    file_path=file_path,
+                    doc_id=doc_id,
+                    duration_seconds=duration,
+                )
+            return doc_id
 
     @document_context
     async def process_preprocessed_output(
@@ -1322,6 +1384,8 @@ class ProcessorMixin(
         ):
             nonlocal completed_count
             async with semaphore:
+                if is_cancelled(self.lightrag, doc_id, file_path):
+                    return None  # skip the LLM call; the batch aborts below
                 try:
                     content_type = item.get("type", "unknown")
                     processor = get_processor_for_type(
@@ -1412,7 +1476,11 @@ class ProcessorMixin(
             for i, item in enumerate(multimodal_items)
         ]
 
-        results = await asyncio.gather(*tasks, return_exceptions=True)
+        results = await cancellable(
+            self.lightrag,
+            (doc_id, file_path),
+            asyncio.gather(*tasks, return_exceptions=True),
+        )
         for result in results:
             if isinstance(result, asyncio.CancelledError):
                 raise result
@@ -1449,6 +1517,11 @@ class ProcessorMixin(
         chunk_ids = list(lightrag_chunks)
         await self._update_doc_status_with_chunks_type_aware(doc_id, chunk_ids)
 
+        if await is_vector_only(self.lightrag, doc_id):
+            self.logger.info(f"Stored {len(chunk_ids)} vector-only chunks for {doc_id}")
+            return
+
+        raise_if_cancelled(self.lightrag, doc_id, file_path)
         await self._store_multimodal_main_entities(
             multimodal_data_list, lightrag_chunks, file_path, doc_id
         )
@@ -1487,10 +1560,12 @@ class ProcessorMixin(
                 f"{len(multimodal_data_list)} items -> "
                 f"{len(extraction_chunks)} extraction chunk(s)"
             )
-            chunk_results = (
-                await self._batch_extract_entities_lightrag_style_type_aware(
+            chunk_results = await cancellable(
+                self.lightrag,
+                (doc_id, file_path),
+                self._batch_extract_entities_lightrag_style_type_aware(
                     extraction_chunks
-                )
+                ),
             )
 
             if kg_mode in {"legacy", "per_item"}:
@@ -1508,52 +1583,3 @@ class ProcessorMixin(
             await self._batch_merge_lightrag_style_type_aware(
                 enhanced_chunk_results, file_path, doc_id
             )
-
-    async def _store_multimodal_entities_to_full_entities(
-        self, entities_to_store: dict[str, Any], doc_id: str
-    ):
-        """Store multimodal main entities to full_entities storage."""
-        try:
-            current_doc_entities = await self.lightrag.full_entities.get_by_id(doc_id)
-
-            if current_doc_entities is None:
-                entity_names = [
-                    entity_data["entity_name"]
-                    for entity_data in entities_to_store.values()
-                ]
-                doc_entities_data = {
-                    "entity_names": entity_names,
-                    "count": len(entity_names),
-                    "update_time": int(time.time()),
-                }
-            else:
-                existing_entity_names = list(
-                    current_doc_entities.get("entity_names", [])
-                )
-                seen_entity_names = set(existing_entity_names)
-
-                for entity_data in entities_to_store.values():
-                    entity_name = entity_data["entity_name"]
-                    if entity_name not in seen_entity_names:
-                        existing_entity_names.append(entity_name)
-                        seen_entity_names.add(entity_name)
-
-                doc_entities_data = {
-                    **current_doc_entities,
-                    "entity_names": existing_entity_names,
-                    "count": len(existing_entity_names),
-                    "update_time": int(time.time()),
-                }
-
-            await self.lightrag.full_entities.upsert({doc_id: doc_entities_data})
-            await self.lightrag.full_entities.index_done_callback()
-
-            self.logger.debug(
-                f"Added {len(entities_to_store)} multimodal main entities to full_entities for doc {doc_id}"
-            )
-
-        except Exception as e:
-            self.logger.error(
-                f"Error storing multimodal entities to full_entities: {e}"
-            )
-            raise

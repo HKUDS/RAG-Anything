@@ -460,9 +460,10 @@ class EnhancedMarkdownConverter:
                 output_path,
                 "--pdf-engine=wkhtmltopdf",
                 "--standalone",
-                "--toc",
                 "--number-sections",
             ]
+            if self.config.include_toc:
+                cmd.append("--toc")
 
             # Run pandoc
             result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)

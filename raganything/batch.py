@@ -12,6 +12,7 @@ import time
 
 from .batch_parser import BatchParser, BatchProcessingResult
 from .base import DocStatus
+from .document_controls import DocumentCancelledError
 
 if TYPE_CHECKING:
     from .config import RAGAnythingConfig
@@ -43,6 +44,7 @@ class BatchMixin:
         file_extensions: Optional[List[str]] = None,
         recursive: bool = None,
         max_workers: int = None,
+        extract_knowledge_graph: bool | None = None,
     ):
         """
         Process all supported files in a folder
@@ -57,6 +59,11 @@ class BatchMixin:
             file_extensions: List of file extensions to process (optional)
             recursive: Whether to process folders recursively (optional)
             max_workers: Maximum number of workers for concurrent processing (optional)
+            extract_knowledge_graph: ``False`` indexes every file for vector
+                retrieval only, without graph extraction (optional)
+
+        Files waiting for a worker can be cancelled with ``cancel_document``; a
+        cancelled file is reported in ``failed_files`` and does not stop the others.
         """
         if output_dir is None:
             output_dir = self.config.parser_output_dir
@@ -115,6 +122,28 @@ class BatchMixin:
         semaphore = asyncio.Semaphore(max_workers)
         tasks = []
 
+        def file_key(file_path: Path) -> str:
+            if len(file_path.relative_to(folder_path_obj).parents) > 1:
+                return str(file_path.relative_to(folder_path_obj))
+            return self._get_file_reference(str(file_path))
+
+        # Register queued files so ``cancel_document`` reaches them; a failed
+        # initialization is reported per file by the workers below, as before.
+        try:
+            init_result = await self._ensure_lightrag_initialized()
+        except Exception:
+            init_result = {"success": False}
+        lightrag = getattr(self, "lightrag", None)
+        queued = []
+        if lightrag is not None and (
+            not isinstance(init_result, dict) or init_result.get("success", True)
+        ):
+            for file_path in files_to_process:
+                slot = self._ingestion(queued=True)
+                slot.add(file_key(file_path))
+                slot.add_path(file_path)
+                queued.append(slot)
+
         async def process_single_file(file_path: Path):
             async with semaphore:
                 is_in_subdir = (
@@ -142,19 +171,24 @@ class BatchMixin:
                             if not is_in_subdir
                             else str(file_path.relative_to(folder_path_obj))
                         ),
+                        extract_knowledge_graph=extract_knowledge_graph,
                     )
                     return True, str(file_path), None
                 except Exception as e:
                     self.logger.error(f"Failed to process {file_path}: {str(e)}")
                     return False, str(file_path), str(e)
 
-        # Create tasks for all files
-        for file_path in files_to_process:
-            task = asyncio.create_task(process_single_file(file_path))
-            tasks.append(task)
+        try:
+            # Create tasks for all files
+            for file_path in files_to_process:
+                task = asyncio.create_task(process_single_file(file_path))
+                tasks.append(task)
 
-        # Wait for all tasks to complete
-        results = await asyncio.gather(*tasks, return_exceptions=True)
+            # Wait for all tasks to complete
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+        finally:
+            for slot in queued:
+                slot.close()
 
         # Process results
         successful_files = []
@@ -389,6 +423,7 @@ class BatchMixin:
                 "doc_id",
                 "file_name",
                 "force_multimodal_reprocess",
+                "extract_knowledge_graph",
             }
         }
 
@@ -426,80 +461,107 @@ class BatchMixin:
         if rag_files:
             self.logger.info(f"Processing {len(rag_files)} files with RAG")
 
-            # Process files with RAG (this could be parallelized in the future)
-            for file_path in rag_files:
-                try:
-                    verify_retry_completion = False
-                    if file_path in parse_skipped:
-                        # A parse manifest says nothing about ingestion in this
-                        # workspace. Resolve the document ID via the parse cache
-                        # (or parse once if this workspace has no cached result).
-                        _, parsed_doc_id = await self.parse_document(
+            # Queued files can be cancelled with ``cancel_document`` before their
+            # turn comes up.
+            lightrag = getattr(self, "lightrag", None)
+            queued = []
+            for file_path in rag_files if lightrag is not None else []:
+                slot = self._ingestion(queued=True)
+                slot.add(self._get_file_reference(file_path))
+                slot.add_path(file_path)
+                queued.append(slot)
+
+            try:
+                # Process files with RAG (this could be parallelized in the future)
+                for file_path in rag_files:
+                    try:
+                        verify_retry_completion = False
+                        if file_path in parse_skipped:
+                            # A parse manifest says nothing about ingestion in this
+                            # workspace. Resolve the document ID via the parse cache
+                            # (or parse once if this workspace has no cached result).
+                            _, parsed_doc_id = await self.parse_document(
+                                file_path,
+                                output_dir=output_dir,
+                                parse_method=parse_method,
+                                display_stats=False,
+                                **parser_kwargs,
+                            )
+                            doc_id = kwargs.get("doc_id")
+                            if doc_id is None:
+                                doc_id = parsed_doc_id
+                            status = await self.lightrag.doc_status.get_by_id(doc_id)
+                            multimodal_complete = (
+                                status
+                                and await self._get_multimodal_processed_flag(
+                                    doc_id, status
+                                )
+                            )
+                            if (
+                                status
+                                and status.get("status") == DocStatus.PROCESSED
+                                and multimodal_complete
+                                and not kwargs.get("force_multimodal_reprocess", False)
+                            ):
+                                rag_results[file_path] = {
+                                    "status": "skipped",
+                                    "processed": False,
+                                }
+                                continue
+                            verify_retry_completion = (
+                                multimodal_complete
+                                and status.get("status") != DocStatus.PROCESSED
+                                and not kwargs.get("force_multimodal_reprocess", False)
+                            )
+
+                        # Process the successfully parsed file with RAG
+                        await self.process_document_complete(
                             file_path,
                             output_dir=output_dir,
                             parse_method=parse_method,
-                            display_stats=False,
-                            **parser_kwargs,
-                        )
-                        doc_id = kwargs.get("doc_id")
-                        if doc_id is None:
-                            doc_id = parsed_doc_id
-                        status = await self.lightrag.doc_status.get_by_id(doc_id)
-                        multimodal_complete = (
-                            status
-                            and await self._get_multimodal_processed_flag(
-                                doc_id, status
-                            )
-                        )
-                        if (
-                            status
-                            and status.get("status") == DocStatus.PROCESSED
-                            and multimodal_complete
-                            and not kwargs.get("force_multimodal_reprocess", False)
-                        ):
-                            rag_results[file_path] = {
-                                "status": "skipped",
-                                "processed": False,
-                            }
-                            continue
-                        verify_retry_completion = (
-                            multimodal_complete
-                            and status.get("status") != DocStatus.PROCESSED
-                            and not kwargs.get("force_multimodal_reprocess", False)
+                            **kwargs,
                         )
 
-                    # Process the successfully parsed file with RAG
-                    await self.process_document_complete(
-                        file_path,
-                        output_dir=output_dir,
-                        parse_method=parse_method,
-                        **kwargs,
-                    )
+                        if verify_retry_completion:
+                            # process_document_complete skips the completed
+                            # multimodal stage and restores PROCESSED itself; a
+                            # retry that still did not end PROCESSED (e.g. the
+                            # completion-status write failed) is a RAG failure.
+                            status = await self.lightrag.doc_status.get_by_id(doc_id)
+                            if (
+                                not status
+                                or status.get("status") != DocStatus.PROCESSED
+                            ):
+                                raise RuntimeError(
+                                    f"RAG retry did not complete document {doc_id}"
+                                )
 
-                    if verify_retry_completion:
-                        # process_document_complete skips the completed
-                        # multimodal stage and restores PROCESSED itself; a
-                        # retry that still did not end PROCESSED (e.g. the
-                        # completion-status write failed) is a RAG failure.
-                        status = await self.lightrag.doc_status.get_by_id(doc_id)
-                        if not status or status.get("status") != DocStatus.PROCESSED:
-                            raise RuntimeError(
-                                f"RAG retry did not complete document {doc_id}"
-                            )
+                        # Get some statistics about the processed content
+                        # This would require additional tracking in the RAG system
+                        rag_results[file_path] = {
+                            "status": "success",
+                            "processed": True,
+                        }
 
-                    # Get some statistics about the processed content
-                    # This would require additional tracking in the RAG system
-                    rag_results[file_path] = {"status": "success", "processed": True}
-
-                except Exception as e:
-                    self.logger.error(
-                        f"Failed to process {file_path} with RAG: {str(e)}"
-                    )
-                    rag_results[file_path] = {
-                        "status": "failed",
-                        "error": str(e),
-                        "processed": False,
-                    }
+                    except DocumentCancelledError as e:
+                        self.logger.info(f"Cancelled processing of {file_path}")
+                        rag_results[file_path] = {
+                            "status": "cancelled",
+                            "error": str(e),
+                            "processed": False,
+                        }
+                    except Exception as e:
+                        self.logger.error(
+                            f"Failed to process {file_path} with RAG: {str(e)}"
+                        )
+                        rag_results[file_path] = {
+                            "status": "failed",
+                            "error": str(e),
+                            "processed": False,
+                        }
+            finally:
+                for slot in queued:
+                    slot.close()
 
         processing_time = time.time() - start_time
 

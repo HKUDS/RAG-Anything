@@ -6,6 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
+from raganything import document_controls
 import pytest
 
 
@@ -37,6 +38,10 @@ def _load_batch_method():
         "asyncio": asyncio,
         "ModalCaptionError": type("ModalCaptionError", (RuntimeError,), {}),
         "get_processor_for_type": lambda processors, kind: processors.get(kind),
+        "cancellable": document_controls.cancellable,
+        "is_cancelled": document_controls.is_cancelled,
+        "is_vector_only": document_controls.is_vector_only,
+        "raise_if_cancelled": document_controls.raise_if_cancelled,
     }
     exec(compile(ast.fix_missing_locations(module), str(source), "exec"), namespace)
     return namespace[method.name]

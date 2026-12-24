@@ -15,6 +15,12 @@ from raganything.modal_ownership import (
 )
 from typing import Any
 
+from raganything.document_controls import (
+    clear_cancelled,
+    is_sealed,
+    release_shared_chunks,
+)
+
 
 class DocumentDeletionMixin:
     """Mixin responsible for cascading document deletion across storage and disk."""
@@ -148,9 +154,31 @@ class DocumentDeletionMixin:
                 "lightrag_result": None,
             }
 
+        # A deletion ends the "Cancelled by user" marker left for a failed document.
+        clear_cancelled(self.lightrag, doc_id)
+
         current_status = None
         if hasattr(self.lightrag, "doc_status") and self.lightrag.doc_status:
             current_status = await self.lightrag.doc_status.get_by_id(doc_id)
+
+        if (
+            is_sealed(current_status)
+            and await release_shared_chunks(self.lightrag, doc_id) is None
+        ):
+            # Deleting now could remove another document's chunks.
+            message = (
+                f"Cancelled document {doc_id} may share chunks with another "
+                "document and ownership could not be checked; nothing was deleted"
+            )
+            self.logger.error(message)
+            return {
+                "status": "failed",
+                "doc_id": doc_id,
+                "message": message,
+                "multimodal_status_deleted": False,
+                "media_files_deleted": False,
+                "lightrag_result": None,
+            }
 
         doc_exists = bool(current_status)
         if (

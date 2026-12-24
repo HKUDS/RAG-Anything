@@ -332,8 +332,8 @@ async def test_parse_cache_recreates_missing_media(
     assert processor.doc_parser.calls == 2
 
 
-@pytest.mark.asyncio
-async def test_mineru_parse_cache_recreates_removed_image(tmp_path, monkeypatch):
+@pytest.fixture
+def mineru_figure(tmp_path, monkeypatch):
     processor = _make_processor(tmp_path)
     processor.config.parser = "mineru"
     processor.doc_parser = MineruParser()
@@ -353,6 +353,12 @@ async def test_mineru_parse_cache_recreates_removed_image(tmp_path, monkeypatch)
     monkeypatch.setattr(processor.doc_parser, "_run_mineru_command", run_mineru)
     document = tmp_path / "document.pdf"
     document.write_bytes(b"synthetic PDF for a stubbed MinerU process")
+    return processor, document, calls
+
+
+@pytest.mark.asyncio
+async def test_mineru_parse_cache_recreates_removed_image(mineru_figure):
+    processor, document, calls = mineru_figure
     first = await processor.parse_document(str(document))
     image = Path(first[0][0]["img_path"])
     assert image.is_file()
@@ -370,28 +376,10 @@ async def test_mineru_parse_cache_recreates_removed_image(tmp_path, monkeypatch)
 @pytest.mark.asyncio
 @pytest.mark.parametrize("legacy_cache", [False, True])
 async def test_mineru_parse_cache_honors_output_directory(
-    tmp_path, monkeypatch, legacy_cache
+    mineru_figure, tmp_path, monkeypatch, legacy_cache
 ):
-    processor = _make_processor(tmp_path)
-    processor.config.parser = "mineru"
-    processor.doc_parser = MineruParser()
+    processor, document, calls = mineru_figure
     monkeypatch.chdir(tmp_path)
-    calls = []
-
-    def run_mineru(input_path, output_dir, method="auto", **kwargs):
-        calls.append(input_path)
-        stem = Path(input_path).stem
-        out = Path(output_dir) / stem / method
-        (out / "images").mkdir(parents=True, exist_ok=True)
-        (out / "images" / "figure.png").write_bytes(b"parsed image")
-        (out / f"{stem}_content_list.json").write_text(
-            json.dumps([{"type": "image", "img_path": "images/figure.png"}]),
-            encoding="utf-8",
-        )
-
-    monkeypatch.setattr(processor.doc_parser, "_run_mineru_command", run_mineru)
-    document = tmp_path / "document.pdf"
-    document.write_bytes(b"synthetic PDF for a stubbed MinerU process")
 
     first = await processor.parse_document(str(document))
     first_image = Path(first[0][0]["img_path"])
@@ -416,6 +404,34 @@ async def test_mineru_parse_cache_honors_output_directory(
     )
     assert await processor.parse_document(str(document)) == first
     assert len(calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_cached_mineru_figure_uses_current_public_url(mineru_figure, monkeypatch):
+    processor, document, calls = mineru_figure
+    monkeypatch.setenv("RAGANYTHING_PUBLIC_ASSET_STRIP_PREFIX", str(document.parent))
+    monkeypatch.setenv("RAGANYTHING_PUBLIC_ASSET_BASE_URL", "https://old.example")
+    first, doc_id = await processor.parse_document(str(document))
+    path = Path(first[0]["img_path"])
+    relative = path.relative_to(document.parent).as_posix()
+    assert first[0]["img_path_public_url"] == f"https://old.example/{relative}"
+
+    monkeypatch.setenv("RAGANYTHING_PUBLIC_ASSET_BASE_URL", "https://new.example")
+    updated, updated_id = await processor.parse_document(str(document))
+    assert updated[0]["img_path_public_url"] == f"https://new.example/{relative}"
+    assert first[0]["img_path_public_url"] == f"https://old.example/{relative}"
+
+    monkeypatch.setenv("RAGANYTHING_PUBLIC_ASSET_STRIP_PREFIX", str(path.parent))
+    remapped, _ = await processor.parse_document(str(document))
+    assert remapped[0]["img_path_public_url"] == "https://new.example/figure.png"
+
+    monkeypatch.delenv("RAGANYTHING_PUBLIC_ASSET_BASE_URL")
+    monkeypatch.delenv("RAGANYTHING_PUBLIC_ASSET_STRIP_PREFIX")
+    local, local_id = await processor.parse_document(str(document))
+    assert "img_path_public_url" not in local[0]
+    assert updated[0]["img_path"] == local[0]["img_path"] == str(path)
+    assert updated_id == local_id == doc_id
+    assert len(calls) == 1
 
 
 @pytest.mark.asyncio
@@ -444,3 +460,21 @@ async def test_parse_cache_preserves_remote_media_references(tmp_path, media_pat
 
     assert await processor.parse_document(str(document)) == first
     assert processor.doc_parser.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_direct_markdown_cache_preserves_local_image_paths(tmp_path, monkeypatch):
+    processor = _make_processor(tmp_path)
+    processor.config.parser = "mineru"
+    processor.doc_parser = MineruParser()
+    monkeypatch.setenv("RAGANYTHING_PUBLIC_ASSET_BASE_URL", "https://assets.example")
+    monkeypatch.setenv("RAGANYTHING_PUBLIC_ASSET_STRIP_PREFIX", str(tmp_path))
+    image = tmp_path / "figure.png"
+    image.write_bytes(b"\x89PNG\r\n\x1a\n" + bytes(16))
+    document = tmp_path / "example.md"
+    document.write_text("![Figure](figure.png?v=2#chart)", encoding="utf-8")
+
+    first, doc_id = await processor.parse_document(str(document))
+    assert first[0]["img_path"] == str(image)
+    assert "img_path_public_url" not in first[0]
+    assert await processor.parse_document(str(document)) == (first, doc_id)

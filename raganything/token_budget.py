@@ -2,6 +2,18 @@
 
 import re
 
+_HTML_COMMENT_RE = re.compile(r"<!--.*?(?:-->|\Z)", re.DOTALL)
+_TABLE_OPEN_RE = re.compile(r"<table(?=[\s>/])", re.IGNORECASE)
+_TR_RE = re.compile(r"<tr(?=[\s>/])[^>]*>.*?</tr\s*>", re.IGNORECASE | re.DOTALL)
+_THEAD_RE = re.compile(
+    r"<thead(?=[\s>/])[^>]*>(.*?)</thead\s*>", re.IGNORECASE | re.DOTALL
+)
+_TH_RE = re.compile(r"<th(?=[\s>/])", re.IGNORECASE)
+_TD_RE = re.compile(r"<td(?=[\s>/])", re.IGNORECASE)
+_CAPTION_RE = re.compile(
+    r"<caption(?=[\s>/])[^>]*>.*?</caption\s*>", re.IGNORECASE | re.DOTALL
+)
+
 
 class TokenBudgetError(ValueError):
     """The requested budget cannot contain the mandatory structure and marker."""
@@ -43,27 +55,38 @@ def _fit_rows(rows, render, budget, count_tokens):
     return render(low)
 
 
+def _html_header_row_count(body, rows):
+    thead = _THEAD_RE.search(body)
+    if thead and not _TR_RE.search(body[: thead.start()]):
+        thead_rows = _TR_RE.findall(thead.group(1))
+        if thead_rows:
+            return len(thead_rows)
+    header_count = 0
+    for row in rows:
+        if not _TH_RE.search(row) or _TD_RE.search(row):
+            break
+        header_count += 1
+    return max(1, header_count)
+
+
 def truncate_table(body, budget, count_tokens):
     if budget <= 0 or count_tokens(body) <= budget:
         return body
-    if "<table" in body.lower():
-        if len(re.findall(r"<table\b", body, re.IGNORECASE)) != 1:
+    # A commented-out row would become visible when rebuilt without its
+    # surrounding comment. Ignore it before counting tables or finding rows.
+    html = _HTML_COMMENT_RE.sub("", body) if "<!--" in body else body
+    table_tags = _TABLE_OPEN_RE.findall(html)
+    if table_tags:
+        if len(table_tags) != 1:
             raise TokenBudgetError(
                 "Split nested or multiple tables before applying a token budget"
             )
-        rows = re.findall(r"<tr\b[^>]*>.*?</tr\s*>", body, re.IGNORECASE | re.DOTALL)
+        rows = _TR_RE.findall(html)
         if not rows:
             raise TokenBudgetError("HTML table has no complete rows to retain")
-        header_count = 0
-        for row in rows:
-            if not re.search(r"<th\b", row, re.IGNORECASE):
-                break
-            header_count += 1
-        header_count = max(1, header_count)
+        header_count = _html_header_row_count(html, rows)
         header, data = "".join(rows[:header_count]), rows[header_count:]
-        caption = re.search(
-            r"<caption\b[^>]*>.*?</caption\s*>", body, re.IGNORECASE | re.DOTALL
-        )
+        caption = _CAPTION_RE.search(html)
 
         def render(n):
             omitted = len(data) - n
@@ -84,7 +107,10 @@ def truncate_table(body, budget, count_tokens):
 
         return _fit_rows(data, render, budget, count_tokens)
 
-    lines = body.splitlines()
+    # Markdown ends rows only at CR/LF. splitlines() also cuts cells at U+2028.
+    lines = re.split(r"\r\n?|\n", body)
+    if not lines[-1]:
+        lines.pop()
     if len(lines) >= 2 and "|" in lines[0] and re.fullmatch(r"[\s|:\-]+", lines[1]):
         header, data = "\n".join(lines[:2]), lines[2:]
 
@@ -99,6 +125,7 @@ def truncate_table(body, budget, count_tokens):
 
         return _fit_rows(data, render, budget, count_tokens)
 
+    lines = body.splitlines()
     if len(lines) > 1:
         header, data = lines[0], lines[1:]
 

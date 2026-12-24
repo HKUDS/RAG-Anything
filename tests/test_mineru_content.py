@@ -294,25 +294,35 @@ def test_convert_v2_rejects_invalid_shapes():
         convert_mineru_content_list_v2([["not a block"]])
 
 
-def test_read_output_files_prefers_v2_and_resolves_media_paths(tmp_path):
+@pytest.mark.parametrize(
+    "encoding, markdown_bytes, expected",
+    [
+        ("utf-8", b"markdown", "markdown"),
+        ("utf-8-sig", b"\xef\xbb\xbfmarkdown", "markdown"),
+        ("utf-8", b"\xff", ""),
+    ],
+)
+def test_read_output_files_prefers_v2_and_resolves_media_paths(
+    tmp_path, encoding, markdown_bytes, expected
+):
     output_dir = tmp_path / "output"
     parse_dir = output_dir / "paper" / "auto"
     images_dir = parse_dir / "images"
     images_dir.mkdir(parents=True)
     (images_dir / "figure.png").write_bytes(b"image")
-    (parse_dir / "paper.md").write_text("markdown", encoding="utf-8")
+    (parse_dir / "paper.md").write_bytes(markdown_bytes)
     (parse_dir / "paper_content_list.json").write_text(
         json.dumps([{"type": "text", "text": "legacy"}]), encoding="utf-8"
     )
     (parse_dir / "paper_content_list_v2.json").write_text(
-        json.dumps(_v2_payload()), encoding="utf-8"
+        json.dumps(_v2_payload()), encoding=encoding
     )
 
     content_list, markdown = MineruParser._read_output_files(
         output_dir, "paper", method="auto"
     )
 
-    assert markdown == "markdown"
+    assert markdown == expected
     assert content_list[0]["text"] == "1 Introduction"
     image = next(item for item in content_list if item["type"] == "image")
     assert image["img_path"] == str((images_dir / "figure.png").resolve())

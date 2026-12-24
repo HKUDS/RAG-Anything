@@ -138,6 +138,30 @@ def _sent_images(query):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", MODES)
+async def test_retrieved_image_markers_remain_literal_text(tmp_path, mode):
+    image_path = tmp_path / "figure.png"
+    expected = _save_png(image_path)
+    example = "Template: [VLM_IMAGE_1] and [VLM_IMAGE_N] followed by a caption."
+    prompt = await _lightrag_prompt(
+        mode, [example, _image_chunk(image_path.as_posix())]
+    )
+    query = _make_query(tmp_path, prompt)
+
+    result = await query.aquery(QUESTION, mode=mode, return_multimodal_context=True)
+
+    assert _sent_images(query) == [expected]
+    assert result["vision_input_images"] == [
+        {"id": "img_1", "path": image_path.as_posix()}
+    ]
+    messages = query.vision_model_func.await_args.kwargs["messages"]
+    assert any(
+        part["type"] == "text" and example in part["text"]
+        for part in messages[-1]["content"]
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", MODES)
 @pytest.mark.parametrize("stream", [False, True])
 async def test_vision_input_images_match_the_current_model_message(
     tmp_path, mode, stream
@@ -426,15 +450,20 @@ async def test_capture_stops_at_delimiter(tmp_path, validated_paths, mode, follo
     prompt = await _lightrag_prompt(mode, [content])
     query = _make_query(tmp_path, prompt)
 
-    enhanced, images = await query._process_image_paths_for_vlm(prompt)
+    images = await query._process_image_paths_for_vlm(prompt)
 
     assert [image.path for image in images] == [str(image_path)]
     assert validated_paths == [str(image_path)]
-    # Everything after the path (any punctuation, then the JSON escape or
-    # closing quote) is kept right after the image marker.
-    escaped_rest = prompt.split(f"Image Path: {image_path}", 1)[1]
+    # Preserve the JSON spelling of the path and everything after it on
+    # either side of the image actually sent to the model.
+    escaped_path = json.dumps(str(image_path))[1:-1]
+    before, escaped_rest = prompt.split(f"Image Path: {escaped_path}", 1)
     assert escaped_rest.startswith(json.dumps(following)[1:-1] + '"')
-    assert f"Image Path: {image_path}\n[VLM_IMAGE_1]{escaped_rest}" in enhanced
+    messages, _ = query._build_vlm_messages_with_images(prompt, QUESTION, None, images)
+    parts = messages[-1]["content"]
+    assert parts[0]["text"] == f"{before}Image Path: {escaped_path}\n"
+    assert parts[1]["type"] == "image_url"
+    assert parts[2]["text"] == escaped_rest
 
 
 def _table_chunk(table_img_path):
@@ -484,11 +513,10 @@ async def test_long_run_of_spaces_after_label_is_linear(tmp_path, tail):
     query = _make_query(tmp_path, prompt)
 
     start = time.perf_counter()
-    enhanced, images = await query._process_image_paths_for_vlm(prompt)
+    images = await query._process_image_paths_for_vlm(prompt)
 
     assert time.perf_counter() - start < 1.0
     assert images == []
-    assert enhanced == prompt
 
 
 @pytest.mark.asyncio
@@ -517,10 +545,9 @@ async def test_existing_prefix_is_not_captured_without_delimiter(
     prompt = await _lightrag_prompt(mode, [content])
     query = _make_query(tmp_path, prompt)
 
-    enhanced, images = await query._process_image_paths_for_vlm(prompt)
+    images = await query._process_image_paths_for_vlm(prompt)
 
     assert images == []
-    assert enhanced == prompt
     assert str(prefix) not in validated_paths
 
 

@@ -116,7 +116,11 @@ async def test_chart_query_uses_the_image_path(chart, image_processor):
     )
 
     assert len(calls) == 1
-    assert calls[0][1]
+    prompt, image_data = calls[0]
+    assert image_data
+    assert "Quarterly revenue" in prompt
+    assert "Q1 20; Q2 35" in prompt
+    assert "USD millions" in prompt
     assert "35" in answer
     assert chart == before
 

@@ -178,6 +178,8 @@ output directory.
 
 ### Incremental Folder Scans
 
+An empty parse result counts as a failure. Check `failed_files` and `errors` for the affected file. The next incremental scan retries it even if its contents have not changed.
+
 Use `incremental=True` when repeatedly processing the same folder. RAG-Anything
 stores a manifest at `.raganything_batch_manifest.json` inside the output
 directory and skips files that are unchanged since the last successful run. A
@@ -338,6 +340,31 @@ can make additional LLM calls, so this setting neither reduces call count nor
 guarantees one call per image or a particular speedup. Tune conservatively
 against provider rate limits and measure both call counts and stage timings on
 a small representative document.
+
+#### Vector-only batches
+
+Pass `extract_knowledge_graph=False` to `process_folder_complete` or
+`process_documents_with_rag_batch` to index a batch of new documents without
+creating graph nodes or edges. This applies to text and multimodal items alike.
+Captions, speech transcription and embeddings still run. The setting follows
+each document through retries and forced multimodal reprocessing until deletion.
+
+#### Cancelling a batch item
+
+While a batch is running, call `rag.cancel_document(full_path)` from another
+task. Prefer a full path when different folders contain files with the same
+name. A request accepted for one file leaves the others running.
+
+- `process_folder_complete` includes the cancelled file in its failure log when
+  statistics are enabled.
+- `process_documents_with_rag_batch` registers files for cancellation during
+  the RAG stage after batch parsing. The file's entry in `rag_results` has
+  `status="cancelled"` and `processed=False`.
+
+If LightRAG is busy, cleanup can run in the background. A new submission of the
+same document waits for pending cleanup. Finalizing the stores stops outstanding
+cleanup tasks. A cancelled record retained because it shared text with another
+document can be deleted explicitly or cleared by resubmitting the file.
 
 #### Reducing multimodal LLM call count
 
