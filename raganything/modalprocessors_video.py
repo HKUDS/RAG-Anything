@@ -308,8 +308,13 @@ class VideoModalProcessor(BaseModalProcessor):
         # Unique temp name so concurrent extractions never collide
         fd, frame_path = tempfile.mkstemp(suffix=".jpg", prefix="raganything_vframe_")
         os.close(fd)
-        cv2.imwrite(frame_path, frame)
-        return frame_path
+        written = False
+        try:
+            written = cv2.imwrite(frame_path, frame)
+            return frame_path if written else None
+        finally:
+            if not written:
+                Path(frame_path).unlink(missing_ok=True)
 
     def _extract_audio_track(self, video_path: str) -> Optional[str]:
         """Extract audio track from video file.
