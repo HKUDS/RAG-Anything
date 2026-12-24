@@ -353,6 +353,38 @@ class TestOmmlToLatex:
         )
         assert omml_to_latex(elem) == "F(x)|"
 
+    @pytest.mark.parametrize(
+        "char,expected",
+        [
+            ("\u0302", r"\hat{x}"),
+            ("\u0304", r"\bar{x}"),
+            ("\u0305", r"\overline{x}"),  # Word's "Bar", as in a sample mean
+            ("\u033f", r"\overline{\overline{x}}"),
+            ("\u0300", r"\grave{x}"),
+            ("\u0301", r"\acute{x}"),
+            ("\u030a", r"\mathring{x}"),
+            ("\u20db", r"\dddot{x}"),
+            ("\u20dc", r"\ddddot{x}"),
+            ("\u20d6", r"\overleftarrow{x}"),
+            ("\u20e1", r"\overleftrightarrow{x}"),
+            ("\u20d1", "\\overset{\u20d1}{x}"),  # no LaTeX accent: keep it
+            ("", "x"),
+        ],
+    )
+    def test_accent_character(self, char, expected):
+        elem = _wrap_in_omath(
+            f'<m:acc><m:accPr><m:chr m:val="{char}"/></m:accPr>'
+            "<m:e><m:r><m:t>x</m:t></m:r></m:e></m:acc>"
+        )
+        assert omml_to_latex(elem) == expected
+
+    @pytest.mark.parametrize("acc_pr", ["", "<m:accPr/>"])
+    def test_accent_without_character_is_a_hat(self, acc_pr):
+        elem = _wrap_in_omath(
+            f"<m:acc>{acc_pr}<m:e><m:r><m:t>x</m:t></m:r></m:e></m:acc>"
+        )
+        assert omml_to_latex(elem) == r"\hat{x}"
+
     def test_overline_via_bar(self):
         elem = _wrap_in_omath(
             "<m:bar>"

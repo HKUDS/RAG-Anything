@@ -733,18 +733,33 @@ def _h_acc(element: ET.Element) -> str:
         chr_elem = _first_child(pr, "chr")
         if chr_elem is not None:
             chr_val = chr_elem.get(_M + "val", chr_val)
+    inner = _convert_children(_first_child(element, "e"))
+    if not chr_val:
+        return inner
+    if chr_val == "\u033f":  # COMBINING DOUBLE OVERLINE
+        return r"\overline{\overline{" + inner + "}}"
     accent = {
+        "\u0300": r"\grave",
+        "\u0301": r"\acute",
         "\u0302": r"\hat",
         "\u0303": r"\tilde",
         "\u0304": r"\bar",
+        "\u0305": r"\overline",  # Word's "Bar" accent
+        "\u0306": r"\breve",
         "\u0307": r"\dot",
         "\u0308": r"\ddot",
-        "\u20d7": r"\vec",
+        "\u030a": r"\mathring",
         "\u030c": r"\check",
-        "\u0306": r"\breve",
-    }.get(chr_val, r"\hat")
-    base = _first_child(element, "e")
-    return accent + "{" + _convert_children(base) + "}"
+        "\u20d6": r"\overleftarrow",
+        "\u20d7": r"\vec",
+        "\u20db": r"\dddot",
+        "\u20dc": r"\ddddot",
+        "\u20e1": r"\overleftrightarrow",
+    }.get(chr_val)
+    if accent is None:
+        # Keep the character: another accent would change the meaning.
+        return r"\overset{" + chr_val + "}{" + inner + "}"
+    return accent + "{" + inner + "}"
 
 
 def _h_group_chr(element: ET.Element) -> str:
