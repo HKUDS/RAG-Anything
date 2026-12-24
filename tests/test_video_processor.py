@@ -527,6 +527,42 @@ class TestVideoChunkSections:
             assert combined.count(segment["text"]) == 1
         processor.modal_caption_func.assert_not_awaited()
 
+    async def test_contiguous_audio_only_segments_stay_separate_and_split_by_tokens(
+        self, tmp_path
+    ):
+        processor = VideoModalProcessor(
+            lightrag=_FakeLightRAG(chunk_token_size=20),
+            modal_caption_func=AsyncMock(),
+        )
+        processor._detect_scenes = MagicMock(return_value=[])
+        processor._describe_scenes = AsyncMock(return_value=[])
+        # Whisper emits back-to-back segments where segment[i]["end"] == segment[i+1]["start"].
+        transcript = [
+            {"start": 0.0, "end": 10.0, "text": "A" * 60},
+            {"start": 10.0, "end": 20.0, "text": "B" * 60},
+            {"start": 20.0, "end": 30.0, "text": "C" * 60},
+        ]
+        processor._transcribe_audio_track = AsyncMock(return_value=transcript)
+        video = tmp_path / "contiguous.mp4"
+        video.write_bytes(b"")
+
+        sections = await processor.generate_chunk_sections(
+            {"video_path": str(video)}, "video"
+        )
+
+        assert len(sections) == 3
+        for part, (section, segment) in enumerate(zip(sections, transcript), start=1):
+            assert section["window_meta"] == {
+                "start": segment["start"],
+                "end": segment["end"],
+                "part": part,
+                "total": 3,
+            }
+            assert segment["text"] in section["description"]
+        assert "[0:00-0:10]" in sections[0]["description"]
+        assert "[0:10-0:20]" in sections[1]["description"]
+        assert "[0:20-0:30]" in sections[2]["description"]
+
 
 @pytest.mark.asyncio
 class TestDescribeScenesSystemPrompt:

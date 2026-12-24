@@ -488,7 +488,7 @@ class VideoModalProcessor(BaseModalProcessor):
                 and visual_segments[scene_index]["start"] < segment["end"]
             ):
                 continue
-            if audio_only and segment["start"] <= audio_only[-1]["end"]:
+            if audio_only and segment["start"] < audio_only[-1]["end"]:
                 row = audio_only[-1]
                 row["end"] = max(row["end"], segment["end"])
                 row["audio"] += " " + segment["text"]
