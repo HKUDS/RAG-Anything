@@ -304,6 +304,16 @@ class AudioModalProcessor(BaseModalProcessor):
                     return [{"start": 0.0, "end": float(duration), "text": text}]
                 return []
 
+        # A custom ASR callable may return just one timed utterance.
+        if (
+            isinstance(raw_result, dict)
+            and "start" in raw_result
+            and "text" in raw_result
+        ):
+            raw_result = [raw_result]
+        elif hasattr(raw_result, "start") and hasattr(raw_result, "text"):
+            raw_result = [raw_result]
+
         segments: List[Dict[str, Any]] = []
         for item in raw_result:
             if isinstance(item, dict):
