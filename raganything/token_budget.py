@@ -75,6 +75,33 @@ def truncate_table(body, budget, count_tokens):
     # A commented-out row would become visible when rebuilt without its
     # surrounding comment. Ignore it before counting tables or finding rows.
     html = _HTML_COMMENT_RE.sub("", body) if "<!--" in body else body
+
+    # Markdown ends rows only at CR/LF. splitlines() also cuts cells at U+2028.
+    # Detect Markdown pipe tables before scanning for <table> tags so cells
+    # mentioning literal HTML (e.g. `<table>`) stay in Markdown mode.
+    lines = re.split(r"\r\n?|\n", body)
+    if not lines[-1]:
+        lines.pop()
+    if (
+        not _TABLE_OPEN_RE.match(html.lstrip())
+        and len(lines) >= 2
+        and "|" in lines[0]
+        and "-" in lines[1]
+        and re.fullmatch(r"[\s|:\-]+", lines[1])
+    ):
+        header, data = "\n".join(lines[:2]), lines[2:]
+
+        def render(n):
+            omitted = len(data) - n
+            marker = (
+                f"\n[... {omitted} rows omitted for LLM context window budget; total rows: {len(data)} ...]"
+                if omitted
+                else ""
+            )
+            return header + "\n" + "\n".join(data[:n]) + marker
+
+        return _fit_rows(data, render, budget, count_tokens)
+
     table_tags = _TABLE_OPEN_RE.findall(html)
     if table_tags:
         if len(table_tags) != 1:
@@ -104,24 +131,6 @@ def truncate_table(body, budget, count_tokens):
                 + marker
                 + "</tbody></table>"
             )
-
-        return _fit_rows(data, render, budget, count_tokens)
-
-    # Markdown ends rows only at CR/LF. splitlines() also cuts cells at U+2028.
-    lines = re.split(r"\r\n?|\n", body)
-    if not lines[-1]:
-        lines.pop()
-    if len(lines) >= 2 and "|" in lines[0] and re.fullmatch(r"[\s|:\-]+", lines[1]):
-        header, data = "\n".join(lines[:2]), lines[2:]
-
-        def render(n):
-            omitted = len(data) - n
-            marker = (
-                f"\n[... {omitted} rows omitted for LLM context window budget; total rows: {len(data)} ...]"
-                if omitted
-                else ""
-            )
-            return header + "\n" + "\n".join(data[:n]) + marker
 
         return _fit_rows(data, render, budget, count_tokens)
 

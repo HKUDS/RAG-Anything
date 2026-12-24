@@ -303,6 +303,30 @@ def test_markdown_table_with_angle_bracket_placeholders_stays_markdown(placehold
 
 
 @pytest.mark.parametrize(
+    "html_rows",
+    [
+        ["| `<table>` | Defines a table |"],
+        ["| `<table>` | Table |", '| `<table border="1">` | Bordered table |'],
+        ["| `<table>` | Table |", "| `<tr>` | `<tr><td>cell</td></tr>` |"],
+    ],
+)
+def test_markdown_table_with_literal_html_table_tags_stays_markdown(html_rows):
+    from raganything.token_budget import truncate_table
+
+    body_rows = html_rows + ["| `<div>` | Container |"] * 12
+    md = "| Tag | Purpose |\n| --- | --- |\n" + "\n".join(body_rows) + "\n"
+    truncated = truncate_table(md, 260, len)
+    assert len(truncated) <= 260
+    assert truncated.startswith("| Tag | Purpose |\n| --- | --- |\n")
+    assert html_rows[0] in truncated
+    assert "<tbody>" not in truncated
+    assert (
+        f"rows omitted for LLM context window budget; total rows: {len(body_rows)}"
+        in truncated
+    )
+
+
+@pytest.mark.parametrize(
     "comment",
     [
         "<!-- old row\n<tr><td>obsolete</td></tr> -->",
