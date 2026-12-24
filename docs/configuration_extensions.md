@@ -10,6 +10,44 @@ model raises a configuration error; it does not mark raw metadata as a successfu
 model description. `check_mineru_installation()` remains a deprecated alias for
 `check_parser_installation()`.
 
+## Per-call parser selection
+
+`process_document_complete_lightrag_api(..., parser="docling")` selects a parser
+for that call. Concurrent calls can use different parsers and the configured
+default is unchanged. For Office files, MinerU applies the selected `parse_method`
+to the PDF produced by LibreOffice.
+
+## Embedding dimensions in OpenAI-compatible examples
+
+Set `EMBEDDING_DIM` to the size of each vector. For an endpoint that accepts
+a `dimensions` request parameter, also set `EMBEDDING_SEND_DIM=true` to request
+that size. The examples omit the parameter by default. Use a fresh index when
+changing vector dimensions.
+
+## Reranking retrieved chunks
+
+Pass an async `rerank_model_func` in `lightrag_kwargs` when creating
+`RAGAnything`. LightRAG uses it to reorder retrieved text chunks before building
+the answer context. For example, set `COHERE_API_KEY` in your environment to use
+LightRAG's Cohere adapter with your existing LLM and embedding functions:
+
+```python
+from lightrag.rerank import cohere_rerank
+from raganything import RAGAnything
+
+rag = RAGAnything(
+    llm_model_func=llm,
+    embedding_func=embeddings,
+    lightrag_kwargs={"rerank_model_func": cohere_rerank},
+)
+await rag.process_document_complete(file_path="handbook.pdf")
+answer = await rag.aquery("How do I request leave?", mode="naive", enable_rerank=True)
+```
+
+Use `enable_rerank=False` on an individual query to skip the reranker.
+If you pass an existing `LightRAG` instance to `RAGAnything`, configure
+`rerank_model_func` on that instance when you create it.
+
 ## ASR
 
 `RAGAnythingConfig(asr_mode="local")` keeps faster-whisper as the default.
@@ -80,6 +118,7 @@ after the model recovers.
 `merge_continued_tables=True` (`MERGE_CONTINUED_TABLES=true`) opts into merging
 adjacent-page table fragments with matching columns and an explicit continuation
 caption/label. Same-page, unlabelled and conflicting numbered tables stay separate.
+Traditional Chinese continuation labels such as `續表 1` and `財務狀況表（續）` are recognized. A different title before `（續）` keeps the tables separate.
 The result retains `page_idx`, `page_idx_end` and source images in `table_img_paths`.
 Changing this setting invalidates the parse cache. The default is `False`.
 
@@ -119,6 +158,8 @@ list retrieved assets rather than proving which facts the answer uses. Text-only
 queries request a retrieval prompt in addition to the answer, so this opt-in adds
 retrieval work. VLM queries reuse their retrieval prompt. Commas, `#`, spaces and
 JSON-escaped characters in paths are preserved. Bypass queries have no references.
+
+When plain text and JSON retrieval rows are interleaved, references from both appear in order, with duplicate paths listed once. The first and subsequent page images of a table use `type="table_image"`. Literal text such as `[VLM_IMAGE_1]` stays in the prompt and does not insert an image.
 
 `vision_input_images` lists the retrieved images added to the current VLM message,
 in message order. The IDs are local to the response. Its entries do not show
@@ -165,6 +206,7 @@ optional CPU batch image.
 
 跨页表格合并默认关闭。启用后只合并相邻页、有明确续表标记且列数匹配的表格，
 保留起止页码及各页图片路径。同页表格、无标记表格和编号冲突的表格不会合并；
+支持繁体中文续表标记，例如 `續表 1` 和 `財務狀況表（續）`。如果 `（續）` 前的表名和上一页不同，两个表会保持独立。
 切换开关会使原解析缓存失效。
 
 `prompt_language` 和 `custom_prompts` 对当前实例生效，并用于实际处理器、chunk
@@ -179,6 +221,8 @@ optional CPU batch image.
 输出路径。这些引用表示检索到了哪些素材，不代表逐条事实证明。普通文本查询会多
 获取一次检索提示词，因此有额外检索开销；VLM 查询复用已有提示词。路径中的逗号、
 井号、空格及 JSON 转义均会保留，bypass 模式没有检索引用。
+
+检索结果同时含有普通文本和 JSON 记录时，两者的图片引用按出现顺序合并，同一路径只保留一次。跨页表格的首页和后续页图片均标记为 `table_image`。检索文本中的 `[VLM_IMAGE_1]` 等字样按原文保留，不会触发插图。
 
 `vision_input_images` 按消息顺序列出本次发给视觉模型的检索图片。ID 仅在本次
 响应内有效，无法据此判断模型采用了哪张图。普通文本查询、文本回退、bypass

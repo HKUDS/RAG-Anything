@@ -594,7 +594,11 @@ await rag.process_folder_complete(
 )
 ```
 
+递归处理文件夹时，同一文档的文本块和多模态块都保留相对于输入目录的路径，检索结果中可以区分 `2023/report.pdf` 和 `2024/report.pdf`。使用[增量批量解析](docs/batch_processing.md#incremental-folder-scans)时，没有解析出内容块的文件会标记为失败，下次扫描会重试。
+
 使用增强批量解析器 `BatchParser` 时，每个输入文件都会在 `output_dir` 下分配独立的输出目录，格式为 `<文件名>_<路径哈希>/`。路径哈希取自输入文件的绝对路径，因此不同目录中的同名文件不会共享批处理输出目录；同一个文件重复处理时也会使用稳定的位置。
+
+使用 MinerU 解析缓存时，返回的图片链接会按当前的 `RAGANYTHING_PUBLIC_ASSET_BASE_URL` 和 `RAGANYTHING_PUBLIC_ASSET_STRIP_PREFIX` 重新生成。移除映射后，再次读取时不再返回旧链接。本地路径和文档 ID 保持不变。直接读取的 Markdown 图片继续使用本地路径。
 
 #### 4. 自定义模态处理器
 
@@ -624,6 +628,8 @@ text_result_naive = await rag.aquery("你的问题", mode="naive")
 # 同步版本
 sync_text_result = rag.query("你的问题", mode="hybrid")
 ```
+
+如需在生成回答前对检索到的文本块重新排序，请参阅[配置重排序器](docs/configuration_extensions.md#reranking-retrieved-chunks)。
 
 **VLM增强查询** - 使用VLM自动分析检索上下文中的图像：
 ```python
@@ -1048,6 +1054,31 @@ await rag.insert_content_list(
 `max_parallel_modal_items` 可独立控制描述生成并发，不影响 LightRAG 的文档插入并发。
 详见[调用次数配置](docs/batch_processing.md#reducing-multimodal-llm-call-count)。
 
+#### 8b. 仅写入向量索引
+
+新文档入库时设置 `extract_knowledge_graph=False`，系统会保存文本和多模态片段供向量检索，跳过图谱节点和关系的创建。图片描述和语音转写仍会执行。查询时使用 `mode="naive"` 检索这些片段。
+
+```python
+await rag.process_document_complete("report.pdf", extract_knowledge_graph=False)
+answer = await rag.aquery("报告的结论是什么？", mode="naive")
+```
+
+`insert_content_list`、`process_folder_complete` 和 `process_documents_with_rag_batch` 也支持该参数。新文档默认构建图谱。仅写入向量的设置会在自动重试、工作区重启和强制重跑多模态处理时保留。若要更改设置，请删除该文档后重新入库。使用此功能需要 LightRAG 1.4.x 的 `_process_extract_entities` 接口，存储后端需保留文档状态中的元数据。
+
+#### 8c. 取消单份文档的入库
+
+在另一个任务中调用 `cancel_document`，传入文档 ID 或文件完整路径，可以取消排队中或正在入库的文档。解析前如尚未分配文档 ID，请使用完整路径。
+
+```python
+accepted = rag.cancel_document("doc-report")
+```
+
+返回 `True` 表示已接受取消请求，返回 `False` 表示没有匹配的可取消任务。如果仅传文件名且匹配多个路径，方法会抛出 `ValueError`。被取消的单文档入库调用会抛出 `raganything.DocumentCancelledError`。批量入库时，其余文件继续处理，详见[取消批次中的单个任务](docs/batch_processing.md#cancelling-a-batch-item)。
+
+取消后，入库任务会停止等待解析器或模型。已启动的解析线程或 LightRAG 已发出的实体抽取请求可能在后台执行完毕，返回结果会被丢弃。其他阶段会在下一个检查点停止。
+
+取消已入库文档的重复提交会保留原有索引。若首次入库失败，重试时又取消，与其他文档共用的文本片段会归还给原文档，检索引用也会恢复。保留的取消记录会标为失败并注明 `Cancelled by user`，重启后不会自动重试。可以显式删除记录或重新提交文件。
+
 #### 9. 删除文档
 
 多个文档共用图表实体时，请使用 `RAGAnything.adelete_by_doc_id`。删除其中一份文档后，实体、向量和其余文档的引用仍可检索。删除最后一份文档时，实体也会删除。新入库的多模态片段按文档 ID 区分，内容完全相同的图表可以分别删除。
@@ -1251,6 +1282,7 @@ MinerU 将 v2 标记为持续演进的输出 schema。RAG-Anything 会记录并�
 
 > 直接构造 `VideoModalProcessor` 时，`max_windows` 必须是正整数或 `None`。窗口大小估算会同时计入显式音频文字和视觉描述。单个超长片段会保持完整；限制窗口数量时，片段可能被重新分配到更大的窗口。
 - **文本文件** (.txt, .md): 使用 `pip install raganything[text]` 安装。直接解析，不再经过 PDF/OCR 中转；markdown 中指向本地图片文件（扩展名为图片格式且文件内容确为图片）的引用（`![alt](path)`）会生成图像块，与 PDF 中提取的图片走同一条多模态管线——URL、不存在的文件和其他文件保持为纯文本。被引用的图片无论位于磁盘何处都会发送给配置的视觉模型，因此只摄入图片引用可信的 Markdown
+  - 对于 `![图表](fig.png?v=2#preview)` 这样的本地图片引用，解析器先查找完整文件名，再尝试 `fig.png`。文件名本身包含井号时，可以用 `%23` 表示。
 
 > **📋 快速安装**: 使用 `pip install raganything[all]` 启用所有格式支持（仅Python依赖 - LibreOffice仍需单独安装，HTML需要Docling：`pip install docling`）
 

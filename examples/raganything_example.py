@@ -24,7 +24,7 @@ import sys
 sys.path.append(str(Path(__file__).parent.parent))
 
 from lightrag.llm.openai import openai_complete_if_cache, openai_embed
-from lightrag.utils import EmbeddingFunc, logger, set_verbose_debug
+from lightrag.utils import EmbeddingFunc, get_env_value, logger, set_verbose_debug
 from raganything import RAGAnything, RAGAnythingConfig
 from raganything.image_signature import image_mime_type
 
@@ -200,6 +200,7 @@ async def process_with_rag(
         embedding_func = EmbeddingFunc(
             embedding_dim=embedding_dim,
             max_token_size=8192,
+            send_dimensions=get_env_value("EMBEDDING_SEND_DIM", False, bool),
             func=partial(
                 openai_embed.func,
                 model=embedding_model,

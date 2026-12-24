@@ -115,6 +115,24 @@ def test_table_large_markdown_structure_preserved():
     assert proc._count_tokens(truncated) <= 65
 
 
+@pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"])
+def test_markdown_budget_never_splits_a_cell_at_a_unicode_separator(newline):
+    from raganything.token_budget import truncate_table
+
+    rows = [
+        "| Name | Value |",
+        "| --- | --- |",
+        "| A\u2028B | 42 |",
+        "| C | " + "x" * 200 + " |",
+    ]
+    result = truncate_table(newline.join(rows) + newline, 120, len)
+
+    assert result.startswith("\n".join(rows[:3]) + "\n")
+    assert "1 rows omitted" in result
+    assert "total rows: 2" in result
+    assert len(result) <= 120
+
+
 def test_table_large_html_structure_preserved():
     lr = create_mock_lightrag()
     proc = TableModalProcessor(
@@ -194,3 +212,126 @@ async def test_table_generate_description_only_respects_token_budget():
     assert "rows omitted for LLM context window budget" in prompt_sent
     assert desc == "Analyzed table"
     assert entity_info["entity_name"] == "T1 (table)"
+
+
+def test_html_table_with_thead_and_row_header_th_truncates():
+    from raganything.token_budget import truncate_table
+
+    # pandas.DataFrame.to_html() emits <th> inside every <tbody> row as the row index.
+    pandas_html = (
+        "<table><thead><tr><th></th><th>Val</th></tr></thead><tbody>"
+        + "".join(f"<tr><th>row_{i}</th><td>{i}</td></tr>" for i in range(40))
+        + "</tbody></table>"
+    )
+    truncated = truncate_table(pandas_html, 300, len)
+    assert len(truncated) <= 300
+    assert "<tr><th></th><th>Val</th></tr>" in truncated
+    assert "<tr><th>row_0</th><td>0</td></tr>" in truncated
+    assert "rows omitted for context budget; total rows: 40" in truncated
+
+    # Multi-row <thead> (including a corner <td>) must keep all <thead> rows and truncate <tbody>.
+    multi_thead_html = (
+        "<table><thead>"
+        '<tr><td></td><th colspan="2">2026</th></tr>'
+        "<tr><th>Metric</th><th>Q1</th><th>Q2</th></tr>"
+        "</thead><tbody>"
+        + "".join(
+            f"<tr><th>m_{i}</th><td>{i}</td><td>{i + 1}</td></tr>" for i in range(30)
+        )
+        + "</tbody></table>"
+    )
+    truncated_multi = truncate_table(multi_thead_html, 400, len)
+    assert len(truncated_multi) <= 400
+    assert '<tr><td></td><th colspan="2">2026</th></tr>' in truncated_multi
+    assert "<tr><th>Metric</th><th>Q1</th><th>Q2</th></tr>" in truncated_multi
+    assert "<tr><th>m_0</th><td>0</td><td>1</td></tr>" in truncated_multi
+    assert "rows omitted for context budget; total rows: 30" in truncated_multi
+
+
+def test_html_table_without_thead_distinguishes_column_and_row_headers():
+    from raganything.token_budget import truncate_table
+
+    # Pure <th> leading column headers followed by W3C <th scope="row"> + <td> data rows.
+    row_header_html = (
+        "<table>"
+        '<tr><th rowspan="2">Metric</th><th colspan="2">Quarter</th></tr>'
+        "<tr><th>Q1</th><th>Q2</th></tr>"
+        + "".join(
+            f'<tr><th scope="row">Item {i}</th><td>{i}</td><td>{i * 2}</td></tr>'
+            for i in range(30)
+        )
+        + "</table>"
+    )
+    truncated = truncate_table(row_header_html, 450, len)
+    assert len(truncated) <= 450
+    assert (
+        '<tr><th rowspan="2">Metric</th><th colspan="2">Quarter</th></tr>' in truncated
+    )
+    assert "<tr><th>Q1</th><th>Q2</th></tr>" in truncated
+    assert '<tr><th scope="row">Item 0</th><td>0</td><td>0</td></tr>' in truncated
+    assert "rows omitted for context budget; total rows: 30" in truncated
+
+    # Headless key-value table where every row has <th> + <td> keeps the first row and truncates.
+    kv_html = (
+        "<table>"
+        + "".join(f"<tr><th>Key {i}</th><td>Value {i}</td></tr>" for i in range(30))
+        + "</table>"
+    )
+    truncated_kv = truncate_table(kv_html, 300, len)
+    assert len(truncated_kv) <= 300
+    assert "<tr><th>Key 0</th><td>Value 0</td></tr>" in truncated_kv
+    assert "rows omitted for context budget; total rows: 29" in truncated_kv
+
+
+@pytest.mark.parametrize(
+    "placeholder", ["<table_name>", "<table-name>", "<table1>", "<tables>"]
+)
+def test_markdown_table_with_angle_bracket_placeholders_stays_markdown(placeholder):
+    from raganything.token_budget import truncate_table
+
+    md = (
+        "| Op | SQL |\n"
+        "| --- | --- |\n"
+        + f"| Read | SELECT * FROM {placeholder} |\n"
+        + "| Row | data |\n" * 19
+    )
+    truncated = truncate_table(md, 250, len)
+    assert len(truncated) <= 250
+    assert truncated.startswith("| Op | SQL |\n| --- | --- |\n")
+    assert f"SELECT * FROM {placeholder}" in truncated
+    assert "rows omitted for LLM context window budget; total rows: 20" in truncated
+
+
+@pytest.mark.parametrize(
+    "comment",
+    [
+        "<!-- old row\n<tr><td>obsolete</td></tr> -->",
+        "<!-- <table><tr><td>obsolete</td></tr></table> -->",
+    ],
+)
+def test_html_table_budget_ignores_commented_out_rows(comment):
+    from raganything.token_budget import truncate_table
+
+    header = "<tr><th>City</th></tr>"
+    body = f"<table>{comment}{header}" + "<tr><td>Paris</td></tr>" * 30 + "</table>"
+    assert truncate_table(body, len(body), len) == body
+    result = truncate_table(body, 200, len)
+    assert len(result) <= 200
+    assert "obsolete" not in result
+    assert header in result and "Paris" in result
+    assert "total rows: 30" in result
+
+
+def test_real_nested_and_empty_html_tables_still_raise():
+    from raganything.token_budget import TokenBudgetError, truncate_table
+
+    nested = (
+        "<table><tr><td><table><tr><td>inner</td></tr></table></td></tr></table>"
+        + "<!-- pad -->" * 20
+    )
+    with pytest.raises(TokenBudgetError, match="nested or multiple tables"):
+        truncate_table(nested, 50, len)
+
+    empty = "<table>" + " " * 100 + "</table>"
+    with pytest.raises(TokenBudgetError, match="no complete rows"):
+        truncate_table(empty, 50, len)

@@ -221,3 +221,132 @@ async def test_mixed_caption_retry_indexes_each_item_once(rag_and_model, tmp_pat
         assert len(status["chunks_list"]) == 2
     finally:
         await _close(rag)
+
+
+TRANSCRIPT = "Quarterly revenue in the North region was 42 million."
+
+
+@pytest.mark.asyncio
+async def test_asr_failure_fails_audio_document_and_retry_recovers(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setattr(MineruParser, "check_installation", lambda self: True)
+    asr_state = {"down": True}
+
+    async def asr(audio_path):
+        if asr_state["down"]:
+            raise RuntimeError("503 Service Unavailable")
+        return [{"start": 0.0, "end": 4.0, "text": TRANSCRIPT}]
+
+    async def llm(prompt, system_prompt=None, **kwargs):
+        return ""
+
+    async def embeddings(texts):
+        return np.ones((len(texts), 8), dtype=np.float32)
+
+    audio = tmp_path / "meeting.wav"
+    audio.write_bytes(b"RIFF\x00\x00\x00\x00WAVE")
+    rag = RAGAnything(
+        config=RAGAnythingConfig(
+            working_dir=str(tmp_path / "rag"),
+            parser_output_dir=str(tmp_path / "out"),
+            display_content_stats=False,
+            enable_audio_processing=True,
+        ),
+        llm_model_func=llm,
+        asr_model_func=asr,
+        embedding_func=EmbeddingFunc(
+            embedding_dim=8, max_token_size=8192, func=embeddings
+        ),
+        lightrag_kwargs={
+            "workspace": f"asr-failure-{uuid.uuid4().hex}",
+            "tokenizer": Tokenizer("bytes", ByteTokenizer()),
+        },
+    )
+    content = [{"type": "audio", "audio_path": str(audio), "page_idx": 0}]
+    try:
+        with pytest.raises(RuntimeError, match="multimodal items"):
+            await rag.insert_content_list(content, doc_id="audio-doc")
+
+        record = await rag.lightrag.doc_status.get_by_id("audio-doc")
+        assert record["status"] == DocStatus.FAILED
+        assert not await rag.is_document_fully_processed("audio-doc")
+        chunks = await rag.lightrag.text_chunks.get_by_ids(record["chunks_list"])
+        assert not any(chunk and chunk.get("is_multimodal") for chunk in chunks)
+
+        asr_state["down"] = False
+        await rag.insert_content_list(content, doc_id="audio-doc")
+
+        assert await rag.is_document_fully_processed("audio-doc")
+        record = await rag.lightrag.doc_status.get_by_id("audio-doc")
+        chunks = await rag.lightrag.text_chunks.get_by_ids(record["chunks_list"])
+        assert any(TRANSCRIPT in chunk["content"] for chunk in chunks)
+        assert not any("'type': " in chunk["content"] for chunk in chunks)
+    finally:
+        await _close(rag)
+
+
+def _video_processor(tmp_path, caption_func, asr_func):
+    from raganything.modalprocessors_audio import AudioModalProcessor
+    from raganything.modalprocessors_video import VideoModalProcessor
+
+    stub = _lightrag_stub()
+    processor = VideoModalProcessor(stub, modal_caption_func=caption_func)
+    processor._audio_processor = AudioModalProcessor(
+        stub, modal_caption_func=caption_func, asr_func=asr_func
+    )
+    processor._detect_scenes = lambda path: [(0.0, 10.0), (10.0, 20.0)]
+
+    def extract_frame(path, timestamp):
+        frame = tmp_path / f"frame_{timestamp}.jpg"
+        frame.write_bytes(b"\xff\xd8\xff\xe0frame")
+        return str(frame)
+
+    def extract_track(path):
+        track = tmp_path / "track.wav"
+        track.write_bytes(b"RIFF\x00\x00\x00\x00WAVE")
+        return str(track)
+
+    processor._extract_frame_at = extract_frame
+    processor._extract_audio_track = extract_track
+    video = tmp_path / "demo.mp4"
+    video.write_bytes(b"")
+    return processor, {"type": "video", "video_path": str(video)}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "method", ["generate_chunk_sections", "generate_description_only"]
+)
+@pytest.mark.parametrize("failing", ["vision", "asr"])
+async def test_video_model_failures_propagate_instead_of_indexing_partial_content(
+    tmp_path, method, failing
+):
+    caption = AsyncMock(return_value="A presenter shows a revenue chart.")
+    asr = AsyncMock(return_value=[{"start": 1.0, "end": 9.0, "text": TRANSCRIPT}])
+    if failing == "vision":
+        caption.side_effect = TimeoutError("vision model timed out")
+    else:
+        asr.side_effect = TimeoutError("ASR timed out")
+    processor, item = _video_processor(tmp_path, caption, asr)
+
+    with pytest.raises(modalprocessors.ModalCaptionError) as raised:
+        await getattr(processor, method)(item, "video")
+
+    assert isinstance(raised.value.__cause__, TimeoutError)
+    # Temporary frames and the extracted track are still cleaned up.
+    assert not list(tmp_path.glob("frame_*.jpg"))
+    assert not (tmp_path / "track.wav").exists()
+
+
+@pytest.mark.asyncio
+async def test_video_sections_keep_both_channels_when_models_succeed(tmp_path):
+    caption = AsyncMock(return_value="A presenter shows a revenue chart.")
+    asr = AsyncMock(return_value=[{"start": 1.0, "end": 9.0, "text": TRANSCRIPT}])
+    processor, item = _video_processor(tmp_path, caption, asr)
+
+    sections = await processor.generate_chunk_sections(item, "video")
+
+    text = "\n".join(section["description"] for section in sections)
+    assert "A presenter shows a revenue chart." in text
+    assert TRANSCRIPT in text

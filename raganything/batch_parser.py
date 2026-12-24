@@ -216,6 +216,8 @@ class BatchParser:
                 method=parse_method,
                 **kwargs,
             )
+            if not content_list:
+                raise ValueError("Parsing failed: No content was extracted")
 
             processing_time = time.time() - start_time
 

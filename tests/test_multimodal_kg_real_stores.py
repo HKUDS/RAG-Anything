@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 import numpy as np
 import asyncio
 import uuid
+from pathlib import Path
 from lightrag import LightRAG, QueryParam, operate
 from lightrag.utils import EmbeddingFunc, Tokenizer
 from lightrag.kg.shared_storage import initialize_pipeline_status
@@ -175,6 +176,55 @@ async def test_individual_fallback_respects_kg_extraction_mode(
             f"ACME node present: {acme is not None}"
         )
         assert (acme is not None) == bool(expected_extract_calls)
+    finally:
+        await close_frontdoor(rag)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fallback", [False, True], ids=["batch", "fallback"])
+@pytest.mark.parametrize("with_text", [True, False], ids=["mixed", "table-only"])
+async def test_folder_ingestion_stores_one_file_reference_per_document(
+    frontdoor_rag, monkeypatch, tmp_path, fallback, with_text
+):
+    """Same-named files in subfolders stay distinct for text and modal chunks."""
+    rag = frontdoor_rag
+    references = {}
+    for year in ("2023", "2024"):
+        source = tmp_path / "docs" / year / "report.pdf"
+        source.parent.mkdir(parents=True)
+        source.write_bytes(year.encode())
+        references[f"doc-{year}"] = str(Path(year, "report.pdf"))
+
+    async def parse_document(file_path, *args, **kwargs):
+        year = Path(file_path).parent.name
+        text = {"type": "text", "text": f"Annual report {year}.", "page_idx": 0}
+        return ([text] if with_text else []) + [TABLE], f"doc-{year}"
+
+    monkeypatch.setattr(rag, "parse_document", parse_document)
+    if fallback:
+
+        async def fail_batch_storage(chunks):
+            raise RuntimeError("simulated transient batch-storage failure")
+
+        monkeypatch.setattr(
+            rag, "_store_chunks_to_lightrag_storage_type_aware", fail_batch_storage
+        )
+
+    try:
+        await rag.process_folder_complete(
+            str(tmp_path / "docs"), file_extensions=[".pdf"], recursive=True
+        )
+
+        lr = rag.lightrag
+        for doc_id, reference in references.items():
+            status = await lr.doc_status.get_by_id(doc_id)
+            assert status["file_path"] == reference
+            chunks = await lr.text_chunks.get_by_ids(status["chunks_list"])
+            assert len(chunks) == 1 + with_text
+            assert {chunk["file_path"] for chunk in chunks} == {reference}
+
+        node = await lr.chunk_entity_relation_graph.get_node("Sales (table)")
+        assert set(node["file_path"].split("<SEP>")) == set(references.values())
     finally:
         await close_frontdoor(rag)
 

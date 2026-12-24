@@ -614,6 +614,8 @@ await rag.process_folder_complete(
 )
 ```
 
+For recursive folder ingestion, text and multimodal chunks use the same relative path, so `2023/report.pdf` and `2024/report.pdf` remain distinguishable in retrieval results. In [incremental batch parsing](docs/batch_processing.md#incremental-folder-scans), a file that produces no content blocks is recorded as failed and retried on the next scan.
+
 #### 4. Custom Modal Processors
 
 ```python
@@ -642,6 +644,8 @@ text_result_naive = await rag.aquery("Your question", mode="naive")
 # Synchronous version
 sync_text_result = rag.query("Your question", mode="hybrid")
 ```
+
+To reorder retrieved chunks before generating the answer, see [Reranking retrieved chunks](docs/configuration_extensions.md#reranking-retrieved-chunks).
 
 **VLM Enhanced Queries** - Automatically analyze images in retrieved context using VLM:
 ```python
@@ -1077,6 +1081,52 @@ chunks and main multimodal entities without further extraction. Optional
 `max_parallel_modal_items` controls caption concurrency independently of LightRAG's
 document-insert limit. See [call-count controls](docs/batch_processing.md#reducing-multimodal-llm-call-count).
 
+#### 8b. Vector-only ingestion
+
+Set `extract_knowledge_graph=False` when indexing a new document to store text
+and multimodal chunks for vector search without creating graph nodes or edges.
+Image captions and audio transcription still run. Query with `mode="naive"`
+to search the stored chunks.
+
+```python
+await rag.process_document_complete("report.pdf", extract_knowledge_graph=False)
+answer = await rag.aquery("What did the report conclude?", mode="naive")
+```
+
+The same option works with `insert_content_list`, `process_folder_complete`
+and `process_documents_with_rag_batch`. The default for new documents is to build
+the graph. A vector-only document keeps its setting across automatic retries,
+workspace restarts and forced multimodal reprocessing. To change the setting,
+delete that document and ingest it again. This option requires LightRAG 1.4.x
+with the `_process_extract_entities` hook and a store that preserves document
+status metadata.
+
+#### 8c. Per-document cancellation
+
+To stop a queued or running ingestion, call `cancel_document` from another
+task using the document ID or full file path. Use a path before parsing if the
+document ID has not been assigned yet.
+
+```python
+accepted = rag.cancel_document("doc-report")
+```
+
+`True` means the cancellation request was accepted. `False` means no matching
+task can still be cancelled. A file name that matches multiple paths raises
+`ValueError`. The cancelled single-document call raises
+`raganything.DocumentCancelledError`. Other files in a batch keep running.
+See [cancelling a batch item](docs/batch_processing.md#cancelling-a-batch-item).
+
+Cancellation stops waiting for the parser or model. A parser thread or an
+entity extraction request already sent by LightRAG may finish in the background.
+Its result is discarded. Other stages stop at their next checkpoint.
+
+Cancelling a resubmission preserves the previously indexed document. If you
+cancel a retry after a failed ingestion, shared text chunks point back to the
+other document so search results cite the correct file. A retained cancellation
+record stays failed with `Cancelled by user` across restarts. You can explicitly
+delete it or submit the file again.
+
 #### 9. Deleting Documents
 
 Use `adelete_by_doc_id` to perform a cascading deletion of a document across both LightRAG and RAG-Anything. Core graph, vector, and document-status deletion is delegated to `LightRAG.adelete_by_doc_id` first; RAG-Anything's internal multimodal completion cache, pre-registration placeholder (`doc-pre-<file_name>`), and optional parsed output directory on disk are cleaned up only after core deletion succeeds:
@@ -1197,6 +1247,8 @@ RAGANYTHING_PUBLIC_ASSET_STRIP_PREFIX=/var/rag/output
 After parsing, each non-empty `img_path`, `table_img_path`, or `equation_img_path` may gain a sibling field `*_public_url` while the original path stays on disk for local processing. See [#272](https://github.com/HKUDS/RAG-Anything/issues/272).
 
 > **Scope today**: this mapping runs in the MinerU parser path only. Other parsers (e.g. Docling) keep working but will not produce `*_public_url` fields until the helper is wired into their content_list post-processing as well. If only one of the two env vars is set, RAG-Anything logs a warning and skips URL attachment.
+
+On a MinerU parse-cache hit, the returned public URLs reflect the current asset host and strip prefix. Removing the mapping removes those URLs on the next read. Local paths and document IDs stay the same. Images read directly from Markdown keep their local paths.
 
 ### Parser Configuration
 
@@ -1319,6 +1371,7 @@ Different content types require specific optional dependencies:
 
 > When constructing `VideoModalProcessor` directly, `max_windows` must be a positive integer or `None`. Window size estimates include explicit audio text alongside visual descriptions. A single oversized segment stays intact; a window-count cap can redistribute segments into larger windows.
 - **Text Files** (.txt, .md): Install with `pip install raganything[text]`. Parsed directly (no PDF/OCR round trip); markdown image references (`![alt](path)`) that point to local image files (an image extension and image file contents) become image blocks and flow through the same multimodal pipeline as images extracted from PDFs — URLs, missing files and other files stay as plain text. Referenced images are sent to the configured vision model wherever they are on disk, so only ingest Markdown whose image references you trust
+  - For a local image such as `![Chart](fig.png?v=2#preview)`, the parser tries the full filename first, then `fig.png`. Use `%23` for a literal hash in the filename.
 - **PaddleOCR Parser** (`parser="paddleocr"`): Install with `pip install raganything[paddleocr]`, then install `paddlepaddle` for your platform
 
 > **📋 Quick Install**: Use `pip install raganything[all]` to enable all format support (Python dependencies only - LibreOffice still needs separate installation, and HTML needs Docling: `pip install docling`)
