@@ -263,8 +263,11 @@ def test_same_basename_files_keep_independent_rag_status(harness):
     other.write_text("Different knowledge", encoding="utf-8")
     paths = [str(h.document), str(other)]
     h.run(paths=paths)
-    cache_key = h._generate_cache_key(other, "auto")
-    other_doc_id = h.parse_cache.entries[cache_key]["doc_id"]
+    other_doc_id = next(
+        doc_id
+        for doc_id, doc in h.lightrag.full_docs.entries.items()
+        if doc["content"] == "Different knowledge"
+    )
     h.lightrag.doc_status.entries[other_doc_id]["status"] = DocStatus.FAILED
     result = h.run(paths=paths)
     assert result["parse_result"].skipped_files == paths
