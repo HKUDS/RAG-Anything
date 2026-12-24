@@ -989,12 +989,24 @@ class ProcessorMixin(
             )
 
         file_ref = self._get_file_reference(file_path)
+        stage = "text_insert"
+
+        def report_error(error: BaseException) -> None:
+            if callback_manager is not None:
+                callback_manager.dispatch(
+                    "on_document_error",
+                    file_path=file_path,
+                    doc_id=doc_id,
+                    stage=stage,
+                    error=error,
+                )
 
         async with self._document_scope(
             doc_id,
             file_ref,
             vector_only=extract_knowledge_graph is False,
             file_path=file_path,
+            on_error=report_error,
         ):
             # Display content statistics if requested
             if display_stats:
@@ -1089,6 +1101,7 @@ class ProcessorMixin(
                 # file_ref was resolved before insertion so doc_status can be initialized early
                 pass
 
+            stage = "multimodal"
             self._raise_if_cancelled(doc_id, file_ref)
 
             # Step 3: Process multimodal content (using specialized processors)
