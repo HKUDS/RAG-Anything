@@ -16,6 +16,7 @@ from lightrag.utils import logger
 
 from raganything.image_signature import SIGNATURE_BYTES, looks_like_image
 from raganything.mineru_content import list_item_texts
+from raganything.token_budget import strip_html_comments
 
 
 MODAL_CONTENT_TYPES = frozenset(
@@ -370,6 +371,10 @@ def _html_header_row_count(body: str, rows: List[str]) -> int:
 
 def _try_merge_html_tables(prev_body: str, curr_body: str) -> Optional[str]:
     """Merge two HTML <table> blocks if their column counts match."""
+    # Copying a commented-out <tr> without its comment makes it visible.
+    # A commented closing tag can also hide the inserted rows.
+    prev_body = strip_html_comments(prev_body)
+    curr_body = strip_html_comments(curr_body)
     if "<table" not in prev_body.lower() or "<table" not in curr_body.lower():
         return None
 

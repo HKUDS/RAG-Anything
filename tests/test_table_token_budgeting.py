@@ -313,12 +313,13 @@ def test_html_table_budget_ignores_commented_out_rows(comment):
     from raganything.token_budget import truncate_table
 
     header = "<tr><th>City</th></tr>"
-    body = f"<table>{comment}{header}" + "<tr><td>Paris</td></tr>" * 30 + "</table>"
+    row = "<tr><td data-example='<!--'>Paris</td></tr>"
+    body = f"<table>{comment}{header}" + row * 30 + "</table>"
     assert truncate_table(body, len(body), len) == body
     result = truncate_table(body, 200, len)
     assert len(result) <= 200
     assert "obsolete" not in result
-    assert header in result and "Paris" in result
+    assert header in result and row in result
     assert "total rows: 30" in result
 
 

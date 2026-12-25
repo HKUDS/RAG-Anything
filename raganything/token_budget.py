@@ -2,7 +2,11 @@
 
 import re
 
-_HTML_COMMENT_RE = re.compile(r"<!--.*?(?:-->|\Z)", re.DOTALL)
+# Consume start tags whole so a literal <!-- inside a quoted attribute
+# cannot turn the rest of the table into a comment.
+_HTML_TAG_OR_COMMENT_RE = re.compile(
+    r"""<[a-zA-Z](?:[^<>"']|"[^"]*"|'[^']*')*>|<!--.*?(?:-->|\Z)""", re.DOTALL
+)
 _TABLE_OPEN_RE = re.compile(r"<table(?=[\s>/])", re.IGNORECASE)
 _TR_RE = re.compile(r"<tr(?=[\s>/])[^>]*>.*?</tr\s*>", re.IGNORECASE | re.DOTALL)
 _THEAD_RE = re.compile(
@@ -69,12 +73,21 @@ def _html_header_row_count(body, rows):
     return max(1, header_count)
 
 
+def strip_html_comments(body: str) -> str:
+    """Remove comments before matching HTML rows or table boundaries."""
+    if "<!--" not in body:
+        return body
+    return _HTML_TAG_OR_COMMENT_RE.sub(
+        lambda match: "" if match[0].startswith("<!--") else match[0], body
+    )
+
+
 def truncate_table(body, budget, count_tokens):
     if budget <= 0 or count_tokens(body) <= budget:
         return body
     # A commented-out row would become visible when rebuilt without its
     # surrounding comment. Ignore it before counting tables or finding rows.
-    html = _HTML_COMMENT_RE.sub("", body) if "<!--" in body else body
+    html = strip_html_comments(body)
     table_tags = _TABLE_OPEN_RE.findall(html)
     if table_tags:
         if len(table_tags) != 1:

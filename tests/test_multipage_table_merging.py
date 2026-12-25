@@ -44,6 +44,36 @@ class TestMergeContinuedTables:
         assert body.count("Month") == 1
         assert body.index("January") < body.index("February") < body.index("March")
 
+    def test_html_continuation_ignores_commented_rows_and_closing_tags(self):
+        header = "<tr><th>Month</th></tr>"
+        first = "<tr><td>January</td></tr>"
+        second = '<tr><td title="HTML begins with <!--">February</td></tr>'
+        third = "<tr><td>March</td></tr>"
+        hidden = "<!-- old row\n<tr><td>obsolete</td></tr> -->"
+        tables = [
+            {
+                "type": "table",
+                "page_idx": 0,
+                "table_body": (
+                    f"<table><tbody>{header}{first}</tbody><!-- </tbody> --></table>"
+                ),
+            },
+            {
+                "type": "table",
+                "page_idx": 1,
+                "table_caption": ["Continued"],
+                "table_body": f"<table><tbody>{header}{hidden}{second}{third}</tbody></table>",
+            },
+        ]
+
+        (merged,) = merge_continued_tables(tables)
+        body = merged["table_body"]
+        assert "obsolete" not in body
+        assert body.count("Month") == 1
+        assert second in body
+        assert body.index("January") < body.index("February") < body.index("March")
+        assert body.index("March") < body.index("</tbody>")
+
     def test_merge_two_page_markdown_table_with_repeated_header(self):
         content_list = [
             {
