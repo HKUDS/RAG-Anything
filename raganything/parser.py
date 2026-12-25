@@ -1787,6 +1787,21 @@ class MineruParser(Parser):
             cls.logger.error(error_message)
             raise RuntimeError(error_message) from e
 
+    @staticmethod
+    def _mineru_parse_dir_name(method: str, backend: Optional[str]) -> str:
+        """Return the name of the directory MinerU 3.x writes its output to.
+
+        The output directory is reused when a file is parsed again, so it can still
+        hold the results of an earlier run with another method or backend.
+        """
+        # MinerU runs a hybrid backend when none is given.
+        backend = backend or "hybrid-engine"
+        if backend.startswith("vlm-"):
+            return "vlm"
+        if backend.startswith("hybrid-"):
+            return f"hybrid_{method}"
+        return method
+
     @classmethod
     def _find_mineru_output_files(
         cls, output_dir: Path, file_stem: str, method: str
@@ -1924,7 +1939,8 @@ class MineruParser(Parser):
         Args:
             output_dir: Output directory
             file_stem: File name without extension
-            method: Parsing method (used as fallback if subdirectory scan fails)
+            method: Name of the subdirectory to prefer; the others are used only
+                if it has no content list
             include_layout_blocks: Keep v2 page headers, footers, page numbers,
                 aside text, and page footnotes when true.
 
@@ -2141,24 +2157,10 @@ class MineruParser(Parser):
                 self._copy_mineru_output_tree(mineru_output_dir, base_output_dir)
 
                 # Read the generated output files
-                # Map backend to expected output directory name for better compatibility
-                # MinerU 2.7.0+ uses different directory names based on backend:
-                # - pipeline -> auto/
-                # - vlm-* -> vlm/
-                # - hybrid-* -> hybrid_auto/
-                # Note: _read_output_files() will scan subdirectories automatically,
-                # so this mapping is just for optimization and fallback
-                # Use `or ""` to handle both missing keys and explicit None values
-                backend = kwargs.get("backend") or ""
-                if backend.startswith("vlm-"):
-                    method = "vlm"
-                elif backend.startswith("hybrid-"):
-                    method = "hybrid_auto"
-
                 content_list, _ = self._read_output_files(
                     base_output_dir,
                     file_stem,
-                    method=method,
+                    method=self._mineru_parse_dir_name(method, kwargs.get("backend")),
                     include_layout_blocks=include_layout_blocks,
                 )
                 return content_list
@@ -2296,7 +2298,7 @@ class MineruParser(Parser):
                 content_list, _ = self._read_output_files(
                     base_output_dir,
                     file_stem,
-                    method="ocr",
+                    method=self._mineru_parse_dir_name("ocr", kwargs.get("backend")),
                     include_layout_blocks=include_layout_blocks,
                 )
                 return content_list
