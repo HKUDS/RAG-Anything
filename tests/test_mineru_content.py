@@ -501,3 +501,84 @@ def test_parse_image_wires_layout_option_to_output_reader(tmp_path):
         )
 
     assert read.call_args.kwargs["include_layout_blocks"] is True
+
+
+def _fake_mineru_run(directory, text):
+    """Return a MinerU CLI stand-in that writes one paragraph to `directory`."""
+
+    def run(input_path, output_dir, **kwargs):
+        parse_dir = output_dir / input_path.stem / directory
+        parse_dir.mkdir(parents=True, exist_ok=True)
+        (parse_dir / f"{input_path.stem}_content_list_v2.json").write_text(
+            json.dumps(
+                [[{"type": "paragraph", "content": {"paragraph_content": text}}]]
+            ),
+            encoding="utf-8",
+        )
+
+    return run
+
+
+# Each run is (method, backend, directory MinerU 3.x writes to for that pair).
+@pytest.mark.parametrize(
+    "first_run, second_run",
+    [
+        (("auto", None, "hybrid_auto"), ("ocr", None, "hybrid_ocr")),
+        (
+            ("auto", "hybrid-auto-engine", "hybrid_auto"),
+            ("txt", "hybrid-auto-engine", "hybrid_txt"),
+        ),
+        (("auto", "pipeline", "auto"), ("auto", None, "hybrid_auto")),
+        (("auto", None, "hybrid_auto"), ("auto", "vlm-auto-engine", "vlm")),
+        (("auto", None, "hybrid_auto"), ("auto", "pipeline", "auto")),
+    ],
+)
+def test_parse_pdf_reads_the_latest_run_from_a_reused_output_dir(
+    tmp_path, first_run, second_run
+):
+    pdf_path = tmp_path / "paper.pdf"
+    pdf_path.write_bytes(b"%PDF-1.4\n")
+
+    for text, (method, backend, directory) in (
+        ("first run", first_run),
+        ("second run", second_run),
+    ):
+        with patch.object(
+            MineruParser,
+            "_run_mineru_command",
+            side_effect=_fake_mineru_run(directory, text),
+        ):
+            content_list = MineruParser().parse_pdf(
+                pdf_path, output_dir=tmp_path / "out", method=method, backend=backend
+            )
+        assert [item["text"] for item in content_list] == [text]
+
+
+# Each run is (backend, directory MinerU 3.x writes to for an image).
+@pytest.mark.parametrize(
+    "first_run, second_run",
+    [
+        ((None, "hybrid_ocr"), ("vlm-auto-engine", "vlm")),
+        (("pipeline", "ocr"), (None, "hybrid_ocr")),
+        (("vlm-auto-engine", "vlm"), ("pipeline", "ocr")),
+    ],
+)
+def test_parse_image_reads_the_latest_run_from_a_reused_output_dir(
+    tmp_path, first_run, second_run
+):
+    image_path = tmp_path / "scan.png"
+    image_path.write_bytes(b"\x89PNG\r\n")
+
+    for text, (backend, directory) in (
+        ("first run", first_run),
+        ("second run", second_run),
+    ):
+        with patch.object(
+            MineruParser,
+            "_run_mineru_command",
+            side_effect=_fake_mineru_run(directory, text),
+        ):
+            content_list = MineruParser().parse_image(
+                image_path, output_dir=tmp_path / "out", backend=backend
+            )
+        assert [item["text"] for item in content_list] == [text]
