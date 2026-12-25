@@ -397,6 +397,24 @@ def test_read_output_files_accepts_generic_v2_filename_and_layout_option(tmp_pat
     assert content_list[-2]["type"] == "page_number"
 
 
+@pytest.mark.parametrize(
+    ("legacy", "v2"),
+    [({"type": "text", "text": "lost"}, None), (None, None), ("text", "[]"), (42, "{")],
+)
+def test_read_output_files_discards_non_array_legacy_content(tmp_path, legacy, v2):
+    (tmp_path / "paper_content_list.json").write_text(
+        json.dumps(legacy), encoding="utf-8"
+    )
+    (tmp_path / "paper.md").write_text("legacy markdown", encoding="utf-8")
+    if v2 is not None:
+        (tmp_path / "paper_content_list_v2.json").write_text(v2, encoding="utf-8")
+
+    content_list, markdown = MineruParser._read_output_files(tmp_path, "paper")
+
+    assert content_list == []
+    assert markdown == "legacy markdown"
+
+
 @pytest.mark.parametrize("v2_value", [[], {"not": "a page list"}, "invalid"])
 def test_read_output_files_falls_back_to_legacy_when_v2_is_unusable(tmp_path, v2_value):
     parse_dir = tmp_path / "paper" / "auto"

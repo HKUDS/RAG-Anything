@@ -2034,7 +2034,11 @@ class MineruParser(Parser):
                     content_list = raw_content
 
                 if not isinstance(content_list, list):
-                    raise ValueError("MinerU content list must be a JSON array")
+                    cls.logger.warning(
+                        f"Could not read JSON file {content_file_used}: "
+                        "MinerU content list must be a JSON array"
+                    )
+                    return [], md_content
 
                 # Normalize MinerU field aliases to the names expected by the
                 # existing modal processors.

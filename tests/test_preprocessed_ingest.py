@@ -210,6 +210,22 @@ async def test_process_preprocessed_directory_error_resilience(temp_batch_mineru
 
 
 @pytest.mark.asyncio
+async def test_preprocessed_batch_skips_non_array_content(temp_batch_mineru_dir):
+    invalid = temp_batch_mineru_dir / "doc_alpha" / "doc_alpha_content_list.json"
+    invalid.write_text(json.dumps({"type": "text", "text": "lost"}), encoding="utf-8")
+    config = RAGAnythingConfig(working_dir=str(temp_batch_mineru_dir.parent / "rag"))
+    rag = RAGAnything(config=config)
+    rag.insert_content_list = AsyncMock()
+
+    results = await rag.process_preprocessed_directory(
+        temp_batch_mineru_dir, continue_on_error=True
+    )
+
+    assert [name for name, _ in results] == ["doc_beta"]
+    rag.insert_content_list.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_ambiguous_bundle_requires_a_document_selection(tmp_path):
     for stem in ("one", "two"):
         (tmp_path / f"{stem}_content_list.json").write_text(
