@@ -542,16 +542,17 @@ class AudioModalProcessor(BaseModalProcessor):
     async def _transcribe_for_ingest(self, audio_path: str) -> List[Dict[str, Any]]:
         """Transcribe for ingestion, marking ASR failures as ``ModalCaptionError``.
 
-        A missing file is permanent and keeps its own error. Any other failure
+        A missing audio source keeps its own error. Any other failure
         (timeout, rate limit, unreachable endpoint) is a failed model call, so
         the item must stay unprocessed and retryable instead of being indexed
         as its raw dict.
         """
         try:
             return await self.atranscribe(audio_path)
-        except FileNotFoundError:
-            raise
         except Exception as exc:
+            # ASR can also fail to find its own model or executable.
+            if isinstance(exc, FileNotFoundError) and not Path(audio_path).is_file():
+                raise
             raise ModalCaptionError(
                 f"{type(self).__name__} transcription failed: {exc}"
             ) from exc
