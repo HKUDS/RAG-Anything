@@ -1106,63 +1106,54 @@ Respond with a JSON object:
 
         # Source-file breakdown was intentionally removed to avoid exposing dataset-level statistics.
 
-        # Generate statistics for each method.
+        def _accuracy_counts(rows):
+            scores = [r["accuracy"] for r in rows if r.get("accuracy") is not None]
+            return sum(scores), len(scores)
+
+        def _accuracy_rate(correct, total):
+            return f"{correct / total * 100:.1f}%" if total else "N/A"
+
+        # A fallback judgment may supply just accuracy and relevance. Each
+        # metric has its own denominator, and zero is a valid observation.
+        metrics = (
+            "relevance",
+            "completeness",
+            "faithfulness",
+            "clarity",
+            "consistency",
+            "overall_score",
+        )
+        comparison_rows = []
         for method, results in method_stats.items():
-            accuracy_scores = [
-                r.get("accuracy") for r in results if r.get("accuracy") is not None
-            ]
+            correct, total = _accuracy_counts(results)
+            accuracy_rate = _accuracy_rate(correct, total)
 
             report += f"""
 ## {method.upper()} Method Results
 
 ### Accuracy Statistics
 - Evaluated samples: {len(results)}
-- Correct answers: {sum(accuracy_scores)}
-- Accuracy rate: {(sum(accuracy_scores) / len(accuracy_scores) * 100):.1f}%
+- Correct answers: {correct}
+- Accuracy rate: {accuracy_rate}
 
 """
 
-            # Include additional metrics when available.
-            if any(r.get("relevance") is not None for r in results):
-                relevance_scores = [
-                    r.get("relevance")
-                    for r in results
-                    if r.get("relevance") is not None
-                ]
-                completeness_scores = [
-                    r.get("completeness")
-                    for r in results
-                    if r.get("completeness") is not None
-                ]
-                faithfulness_scores = [
-                    r.get("faithfulness")
-                    for r in results
-                    if r.get("faithfulness") is not None
-                ]
-                clarity_scores = [
-                    r.get("clarity") for r in results if r.get("clarity") is not None
-                ]
-                consistency_scores = [
-                    r.get("consistency")
-                    for r in results
-                    if r.get("consistency") is not None
-                ]
-                overall_scores = [
-                    r.get("overall_score")
-                    for r in results
-                    if r.get("overall_score") is not None
-                ]
+            averages = {}
+            for metric in metrics:
+                scores = [r[metric] for r in results if r.get(metric) is not None]
+                if scores:
+                    averages[metric] = f"{sum(scores) / len(scores):.3f}"
 
-                if relevance_scores:
-                    report += f"""### Multi-Dimensional Metrics
-- Average relevance: {(sum(relevance_scores) / len(relevance_scores)):.3f}
-- Average completeness: {(sum(completeness_scores) / len(completeness_scores)):.3f}
-- Average faithfulness: {(sum(faithfulness_scores) / len(faithfulness_scores)):.3f}
-- Average clarity: {(sum(clarity_scores) / len(clarity_scores)):.3f}
-- Average consistency: {(sum(consistency_scores) / len(consistency_scores)):.3f}
-- Average overall score: {(sum(overall_scores) / len(overall_scores)):.3f}
+            if averages:
+                report += "### Multi-Dimensional Metrics\n"
+                for metric, average in averages.items():
+                    report += f"- Average {metric.replace('_', ' ')}: {average}\n"
+                report += "\n"
 
-"""
+            avg_overall = averages.get("overall_score", "N/A")
+            comparison_rows.append(
+                f"| {method} | {len(results)} | {accuracy_rate} | {avg_overall} |\n"
+            )
 
         # Compare methods.
         if len(method_stats) > 1:
@@ -1172,26 +1163,7 @@ Respond with a JSON object:
 | Method | Samples | Accuracy | Average Overall Score |
 |------|--------|--------|--------------|
 """
-            for method, results in method_stats.items():
-                accuracy_scores = [
-                    r.get("accuracy") for r in results if r.get("accuracy") is not None
-                ]
-                overall_scores = [
-                    r.get("overall_score")
-                    for r in results
-                    if r.get("overall_score") is not None
-                ]
-
-                accuracy_rate = (
-                    (sum(accuracy_scores) / len(accuracy_scores) * 100)
-                    if accuracy_scores
-                    else 0
-                )
-                avg_overall = (
-                    (sum(overall_scores) / len(overall_scores)) if overall_scores else 0
-                )
-
-                report += f"| {method} | {len(results)} | {accuracy_rate:.1f}% | {avg_overall:.3f} |\n"
+            report += "".join(comparison_rows)
 
         # Analyze all documents, not only those with multiple methods.
         doc_comparison = {}
@@ -1240,25 +1212,15 @@ Respond with a JSON object:
 """
                 for doc_id_display, methods in multi_method_docs.items():
                     for method, results in methods.items():
-                        accuracy_scores = [
-                            r.get("accuracy")
-                            for r in results
-                            if r.get("accuracy") is not None
-                        ]
-                        accuracy_count = sum(accuracy_scores)
-                        total_count = len(accuracy_scores)
-                        accuracy_rate = (
-                            (accuracy_count / total_count * 100)
-                            if total_count > 0
-                            else 0
-                        )
+                        accuracy_count, total_count = _accuracy_counts(results)
+                        accuracy_rate = _accuracy_rate(accuracy_count, total_count)
 
                         short_doc_id = (
                             doc_id_display[:30] + "..."
                             if len(doc_id_display) > 30
                             else doc_id_display
                         )
-                        report += f"| {short_doc_id} | {method} | {accuracy_count}/{total_count} | {accuracy_rate:.1f}% |\n"
+                        report += f"| {short_doc_id} | {method} | {accuracy_count}/{total_count} | {accuracy_rate} |\n"
 
             if single_method_docs:
                 # Choose the method to display, preferring VLM when available.
@@ -1280,18 +1242,8 @@ Accuracy performance by document:
                 for doc_id_display, methods in single_method_docs.items():
                     if primary_method in methods:
                         results = methods[primary_method]
-                        accuracy_scores = [
-                            r.get("accuracy")
-                            for r in results
-                            if r.get("accuracy") is not None
-                        ]
-                        accuracy_count = sum(accuracy_scores)
-                        total_count = len(accuracy_scores)
-                        accuracy_rate = (
-                            (accuracy_count / total_count * 100)
-                            if total_count > 0
-                            else 0
-                        )
+                        accuracy_count, total_count = _accuracy_counts(results)
+                        accuracy_rate = _accuracy_rate(accuracy_count, total_count)
 
                         # Infer document type information.
                         doc_types = set()
@@ -1347,7 +1299,7 @@ Accuracy performance by document:
                         if len(doc_info["doc_id"]) > 30
                         else doc_info["doc_id"]
                     )
-                    report += f"| {short_doc_id} | {doc_info['accuracy_count']}/{doc_info['total_count']} | {doc_info['accuracy_rate']:.1f}% | {doc_info['doc_type']} |\n"
+                    report += f"| {short_doc_id} | {doc_info['accuracy_count']}/{doc_info['total_count']} | {doc_info['accuracy_rate']} | {doc_info['doc_type']} |\n"
 
                 # Aggregate statistics by document type.
                 type_stats = {}
@@ -1372,12 +1324,10 @@ Accuracy performance by document:
 |----------|----------|----------|------------|--------|
 """
                 for doc_type, stats in type_stats.items():
-                    accuracy_rate = (
-                        (stats["correct_answers"] / stats["total_questions"] * 100)
-                        if stats["total_questions"] > 0
-                        else 0
+                    accuracy_rate = _accuracy_rate(
+                        stats["correct_answers"], stats["total_questions"]
                     )
-                    report += f"| {doc_type} | {stats['count']} | {stats['total_questions']} | {stats['correct_answers']} | {accuracy_rate:.1f}% |\n"
+                    report += f"| {doc_type} | {stats['count']} | {stats['total_questions']} | {stats['correct_answers']} | {accuracy_rate} |\n"
 
         report += f"""
 
