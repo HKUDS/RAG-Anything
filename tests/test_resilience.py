@@ -270,6 +270,13 @@ class TestAsyncRetry:
 
 
 class TestRetryParameterValidation:
+    @pytest.mark.parametrize("decorator", [retry, async_retry])
+    @pytest.mark.parametrize("name", ["base_delay", "max_delay", "exponential_base"])
+    @pytest.mark.parametrize("value", [float("nan"), float("inf")])
+    def test_non_finite_backoff_rejected(self, decorator, name, value):
+        with pytest.raises(ValueError, match=name):
+            decorator(**{name: value})
+
     def test_retry_rejects_invalid_max_attempts(self):
         with pytest.raises(ValueError, match="max_attempts"):
 
