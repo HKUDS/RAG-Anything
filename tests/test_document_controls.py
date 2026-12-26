@@ -691,6 +691,49 @@ async def test_cancel_interrupts_multimodal_captioning_in_flight(rag, llm):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_document_first", [False, True])
+async def test_caller_cancellation_drains_caption_cleanup(
+    rag, monkeypatch, cancel_document_first
+):
+    started, cleaning = asyncio.Event(), asyncio.Event()
+    release, closed = asyncio.Event(), asyncio.Event()
+
+    async def caption(**kwargs):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cleaning.set()
+            await release.wait()
+            closed.set()
+
+    try:
+        await rag._ensure_lightrag_initialized()
+        monkeypatch.setattr(
+            rag.modal_processors["table"], "generate_chunk_sections", caption
+        )
+        task = asyncio.create_task(
+            rag.insert_content_list([TABLE], "a.pdf", doc_id="doc-a")
+        )
+        await asyncio.wait_for(started.wait(), 30)
+        if cancel_document_first:
+            assert rag.cancel_document("doc-a")
+        else:
+            task.cancel()
+        await asyncio.wait_for(cleaning.wait(), 10)
+        assert not task.done()
+        if cancel_document_first:
+            task.cancel()  # Caller times out during cancel_document cleanup.
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 10)
+        assert closed.is_set()
+    finally:
+        release.set()
+        await close(rag)
+
+
+@pytest.mark.asyncio
 async def test_cancel_returns_while_the_parser_is_still_running(rag, tmp_path):
     (tmp_path / "a.txt").write_text("The alpha company.", encoding="utf-8")
     parsing = asyncio.Event()
