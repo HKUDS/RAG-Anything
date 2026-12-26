@@ -286,6 +286,18 @@ def raise_if_cancelled(lightrag: Any, *keys: str | None) -> None:
         raise DocumentCancelledError(CANCELLED_MESSAGE)
 
 
+async def _cancel_and_drain(work: asyncio.Future) -> None:
+    """Cancel a stage once and retrieve its outcome before closing the ingestion."""
+    work.cancel()
+    drain = asyncio.gather(work, return_exceptions=True)
+    try:
+        await asyncio.shield(drain)
+    except asyncio.CancelledError:
+        # A caller timeout during cancel_document must not cancel cleanup too.
+        await drain
+        raise
+
+
 async def cancellable(
     lightrag: Any, keys: Any, awaitable: Awaitable[T], scoped: bool = True
 ) -> T:
@@ -311,8 +323,7 @@ async def cancellable(
         if inspect.iscoroutine(awaitable):
             awaitable.close()
         elif isinstance(awaitable, asyncio.Future):
-            awaitable.cancel()
-            await asyncio.gather(awaitable, return_exceptions=True)
+            await _cancel_and_drain(awaitable)
         raise DocumentCancelledError(CANCELLED_MESSAGE)
     work = asyncio.ensure_future(awaitable)
     loop = asyncio.get_running_loop()
@@ -326,13 +337,11 @@ async def cancellable(
                 controls.waiters.discard(waiter)
                 waiter.cancel()
             if not work.done() and stopped():
-                work.cancel()
-                await asyncio.gather(work, return_exceptions=True)
                 raise DocumentCancelledError(CANCELLED_MESSAGE)
-        return work.result()
-    except asyncio.CancelledError:
-        work.cancel()  # the caller itself was cancelled
+    except (asyncio.CancelledError, DocumentCancelledError):
+        await _cancel_and_drain(work)
         raise
+    return work.result()
 
 
 def cancel_ingestions(lightrag: Any, doc: str) -> bool:
