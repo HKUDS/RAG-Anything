@@ -17,6 +17,7 @@ from typing import Any
 
 from raganything.document_controls import (
     clear_cancelled,
+    delete_with_shared_chunks,
     is_sealed,
     release_shared_chunks,
 )
@@ -266,7 +267,14 @@ class DocumentDeletionMixin:
                     {doc_id: {**cached, "pending_caption_refresh": sorted(names)}}
                 )
                 await cache.index_done_callback()
-            lr_res = await adelete_fn(doc_id, delete_llm_cache=delete_llm_cache)
+            if (current_status or {}).get("chunks_list") and not is_sealed(
+                current_status
+            ):
+                lr_res = await delete_with_shared_chunks(
+                    self.lightrag, doc_id, delete_llm_cache
+                )
+            else:
+                lr_res = await adelete_fn(doc_id, delete_llm_cache=delete_llm_cache)
             if hasattr(lr_res, "status"):
                 lightrag_result = {
                     "status": lr_res.status,
