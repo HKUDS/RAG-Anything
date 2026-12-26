@@ -210,13 +210,47 @@ Respond with a JSON object:
             self.logger.warning(f"Error while fixing JSON format: {e}")
             return json_content
 
+    @staticmethod
+    def _is_binary_accuracy(value: Any) -> bool:
+        # JSON booleans compare equal to 0 and 1 in Python.
+        return type(value) in (int, float) and value in (0, 1)
+
     def create_fallback_evaluation(self, response: str) -> Dict[str, Any]:
-        """Create a basic evaluation result when JSON parsing fails."""
+        """Recover a complete top-level accuracy before a malformed JSON tail."""
         import re
 
-        # Try to extract key information from the response.
+        # Decode whole members so numbers and words inside reasoning, nested
+        # objects or other dimensions cannot stand in for the accuracy score.
+        decoder = json.JSONDecoder()
+        accuracy = None
+        rest = response.strip()
+        if rest.startswith("{"):
+            rest = rest[1:].lstrip()
+            while rest and not rest.startswith("}"):
+                try:
+                    key, end = decoder.raw_decode(rest)
+                    rest = rest[end:].lstrip()
+                    if not isinstance(key, str) or not rest.startswith(":"):
+                        break
+                    if key == "accuracy" and accuracy is not None:
+                        raise ValueError("Duplicate accuracy in fallback evaluation")
+                    rest = rest[1:].lstrip()
+                    value, end = decoder.raw_decode(rest)
+                except json.JSONDecodeError:
+                    break
+                rest = rest[end:].lstrip()
+                if not rest.startswith((",", "}")):
+                    break
+                if key == "accuracy":
+                    if not self._is_binary_accuracy(value):
+                        raise ValueError("Invalid accuracy in fallback evaluation")
+                    accuracy = value
+                if rest.startswith("}"):
+                    break
+                rest = rest[1:].lstrip()
+
         fallback_result = {
-            "accuracy": None,
+            "accuracy": accuracy,
             "relevance": None,
             "completeness": None,
             "faithfulness": None,
@@ -225,47 +259,6 @@ Respond with a JSON object:
             "overall_score": None,
             "reasoning": "JSON parsing failed, so detailed evaluation data is unavailable.",
         }
-
-        # Try to extract the accuracy value.
-        accuracy_patterns = [
-            r'"accuracy":\s*(\d+)',
-            r"accuracy.*?(\d+)",
-            r"correct.*?(\d+)",
-            r"accurate.*?(\d+)",
-        ]
-
-        for pattern in accuracy_patterns:
-            match = re.search(pattern, response, re.IGNORECASE)
-            if match:
-                try:
-                    accuracy_value = int(match.group(1))
-                    if accuracy_value in [0, 1]:
-                        fallback_result["accuracy"] = accuracy_value
-                        break
-                except ValueError:
-                    continue
-
-        # If no explicit accuracy value is found, infer it from keywords.
-        if fallback_result["accuracy"] is None:
-            positive_keywords = ["correct", "accurate", "right", "yes", "true", "match"]
-            negative_keywords = [
-                "incorrect",
-                "wrong",
-                "false",
-                "no",
-                "mismatch",
-                "contradiction",
-            ]
-
-            response_lower = response.lower()
-            if any(keyword in response_lower for keyword in positive_keywords):
-                fallback_result["accuracy"] = 1
-            elif any(keyword in response_lower for keyword in negative_keywords):
-                fallback_result["accuracy"] = 0
-
-        # Set a default value if it is still None.
-        if fallback_result["accuracy"] is None:
-            fallback_result["accuracy"] = 0  # Conservative fallback.
 
         # For comprehensive evaluation, try to extract additional metrics.
         if "relevance" in response.lower():
@@ -371,7 +364,7 @@ Respond with a JSON object:
                                 "JSON repair failed; using fallback evaluation result"
                             )
                             evaluation_result = self.create_fallback_evaluation(
-                                response
+                                json_code_block_match.group(1)
                             )
                 else:
                     # Try to extract any JSON object from the response.
@@ -390,12 +383,17 @@ Respond with a JSON object:
                                     "JSON repair failed; using fallback evaluation result"
                                 )
                                 evaluation_result = self.create_fallback_evaluation(
-                                    response
+                                    json_match.group()
                                 )
                     else:
                         raise ValueError(
                             "Could not extract valid JSON from the response"
                         )
+
+            if not isinstance(evaluation_result, dict) or not self._is_binary_accuracy(
+                evaluation_result.get("accuracy")
+            ):
+                raise ValueError("Expected a numeric accuracy of 0 or 1 from the judge")
 
             # Add metadata.
             evaluation_result.update(
@@ -1153,7 +1151,15 @@ Respond with a JSON object:
                     if r.get("overall_score") is not None
                 ]
 
-                if relevance_scores:
+                # Excluding an unscored judgment can leave only partial metrics.
+                if (
+                    relevance_scores
+                    and completeness_scores
+                    and faithfulness_scores
+                    and clarity_scores
+                    and consistency_scores
+                    and overall_scores
+                ):
                     report += f"""### Multi-Dimensional Metrics
 - Average relevance: {(sum(relevance_scores) / len(relevance_scores)):.3f}
 - Average completeness: {(sum(completeness_scores) / len(completeness_scores)):.3f}
@@ -1532,7 +1538,9 @@ Accuracy performance by document:
         if key in self.existing_evaluations:
             result = self.existing_evaluations[key]
             # Check whether the evaluation completed successfully.
-            if result.get("success") is True and result.get("accuracy") is not None:
+            if result.get("success") is True and self._is_binary_accuracy(
+                result.get("accuracy")
+            ):
                 return True
         return False
 
