@@ -476,6 +476,7 @@ class BatchParser:
         manifest: Dict[str, Dict[str, object]] = {}
         signatures: Dict[str, Dict[str, object]] = {}
         files_to_process = supported_files
+        invalidated = False
         if incremental:
             parse_config = self._parse_config_signature(parse_method, kwargs)
             manifest = self._load_incremental_manifest(output_dir)
@@ -483,7 +484,10 @@ class BatchParser:
             # was cleaned up, the old input signature cannot justify reuse.
             for file_path in supported_files:
                 if not self._file_output_dir(output_dir, file_path).is_dir():
-                    manifest.pop(str(Path(file_path).resolve()), None)
+                    key = str(Path(file_path).resolve())
+                    if key in manifest:
+                        del manifest[key]
+                        invalidated = True
             files_to_process, skipped_files, signatures = (
                 self._filter_incremental_files(supported_files, manifest, parse_config)
             )
@@ -513,18 +517,17 @@ class BatchParser:
         output_path.mkdir(parents=True, exist_ok=True)
 
         if not incremental:
-            # These parses overwrite the same artifacts as incremental runs.
-            # Retire their old signatures before any worker can replace output,
-            # including when a parse fails after writing partial results.
             manifest = self._load_incremental_manifest(output_dir)
-            invalidated = False
-            for file_path in files_to_process:
-                key = str(Path(file_path).resolve())
-                if key in manifest:
-                    del manifest[key]
-                    invalidated = True
-            if invalidated:
-                self._save_incremental_manifest(output_dir, manifest)
+
+        # A worker can replace output before the final manifest write. Retire
+        # the old signatures first so an interrupted reparse cannot reuse them.
+        for file_path in files_to_process:
+            key = str(Path(file_path).resolve())
+            if key in manifest:
+                del manifest[key]
+                invalidated = True
+        if invalidated:
+            self._save_incremental_manifest(output_dir, manifest)
 
         # Process files in parallel
         successful_files = []
