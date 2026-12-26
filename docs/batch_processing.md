@@ -213,8 +213,11 @@ affected files. After upgrading, manifests written by older versions have no
 configuration digest, so every file is reparsed once. Runs that pass `vlm_url`
 also reparse once, because the URL now enters the digest as its SHA-256 hash
 instead of verbatim. A file whose reparse fails is removed from the manifest so
-the next run retries it, and options that cannot be serialised to JSON disable
-reuse for that run.
+the next run retries it, and options that JSON cannot represent without
+changing their types (such as tuples or dictionaries with integer keys)
+disable reuse for that run. The parser still receives the original options.
+Lists and dictionaries with string keys reparse once after upgrading because
+an older manifest may have stored the same digest for a different option type.
 
 ```python
 result = batch_parser.process_batch(

@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import importlib.util
 import json
 import shutil
@@ -773,6 +774,63 @@ def test_incremental_parser_name_case_does_not_invalidate(monkeypatch, tmp_path)
 
     assert result.skipped_files == inputs
     assert fake_parser.processed_files == []
+
+
+@pytest.mark.parametrize(
+    "original,changed",
+    [
+        ({1: "title"}, {"1": "title"}),
+        ({"ranges": [(1, 3)]}, {"ranges": [[1, 3]]}),
+    ],
+)
+def test_incremental_does_not_conflate_custom_option_types(
+    monkeypatch, tmp_path, original, changed
+):
+    batch_parser, fake_parser = _make_batch_parser(monkeypatch)
+    document = tmp_path / "document.txt"
+    document.write_text("source", encoding="utf-8")
+    inputs = [str(document)]
+    output_dir = str(tmp_path / "out")
+
+    def parse(pages):
+        return batch_parser.process_batch(
+            inputs, output_dir, incremental=True, pages=pages
+        )
+
+    assert parse(original).successful_files == inputs
+    assert parse(changed).successful_files == inputs
+    assert parse(changed).skipped_files == inputs
+    assert parse(original).successful_files == inputs
+    assert fake_parser.processed_files == inputs * 3
+
+
+def test_incremental_refreshes_ambiguous_legacy_option_digest(monkeypatch, tmp_path):
+    batch_parser, _ = _make_batch_parser(monkeypatch)
+    document = tmp_path / "document.txt"
+    document.write_text("source", encoding="utf-8")
+    inputs = [str(document)]
+    output_dir = str(tmp_path / "out")
+    options = {"incremental": True, "pages": {"1": "title"}}
+    batch_parser.process_batch(inputs, output_dir, **options)
+
+    # Old manifests could have been written for an integer page key.
+    legacy = {
+        "parser": "fake",
+        "parse_method": "auto",
+        "kwargs": {"pages": {1: "title"}},
+    }
+    manifest = batch_parser._load_incremental_manifest(output_dir)
+    manifest[str(document.resolve())]["parse_config"] = hashlib.sha256(
+        json.dumps(legacy, sort_keys=True).encode()
+    ).hexdigest()
+    batch_parser._save_incremental_manifest(output_dir, manifest)
+
+    refreshed = batch_parser.process_batch(inputs, output_dir, **options)
+    assert refreshed.successful_files == inputs
+    assert (
+        batch_parser.process_batch(inputs, output_dir, **options).skipped_files
+        == inputs
+    )
 
 
 def test_incremental_custom_parser_option_change_still_invalidates(

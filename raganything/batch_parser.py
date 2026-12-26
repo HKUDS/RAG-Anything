@@ -25,6 +25,17 @@ from .parse_options import PARSER_CACHE_KWARGS, relevant_parser_kwargs
 from .parser import get_parser
 
 
+def _is_json_native(value: object) -> bool:
+    """JSON also accepts tuples and non-string keys, but changes their types."""
+    if type(value) is list:
+        return all(_is_json_native(item) for item in value)
+    if type(value) is dict:
+        return all(
+            type(key) is str and _is_json_native(item) for key, item in value.items()
+        )
+    return value is None or type(value) in (str, int, float, bool)
+
+
 @dataclass
 class BatchProcessingResult:
     """Result of batch processing operation"""
@@ -416,14 +427,20 @@ class BatchParser:
                     "kwargs": normalized,
                 },
                 sort_keys=True,
+                allow_nan=False,
             )
-        except (TypeError, ValueError):
-            # Custom parsers may accept objects that cannot be represented in
-            # JSON. Still run them, but do not trust or record a reusable result.
+            if not _is_json_native(normalized):
+                raise TypeError("Parser option types would change in JSON")
+        except (TypeError, ValueError, RecursionError):
             self.logger.warning(
-                "Incremental reuse disabled for non-serializable parser options"
+                "Incremental reuse disabled for parser options not preserved by JSON"
             )
             return None
+
+        # A legacy digest for a tuple or an integer-keyed mapping can also
+        # match a list or a string-keyed mapping. Refresh those entries once.
+        if any(isinstance(value, (list, dict)) for value in normalized.values()):
+            config = "containers-v2:" + config
         return hashlib.sha256(config.encode("utf-8")).hexdigest()
 
     def process_batch(
