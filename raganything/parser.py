@@ -1020,8 +1020,11 @@ class Parser:
     # paragraphs while replacement works per line, so a match crossing a
     # newline would skip a real image on the next line, and an unbounded
     # alt group made scanning quadratic on lines with an unclosed '['.
+    # Keep one level of balanced brackets in labels such as "Latency [ms]".
+    # Consume escapes as pairs so an escaped ']' cannot close the label.
     _MD_IMAGE_RE = re.compile(
-        r"!\[([^\]\n]*)\]\((\s*<[^>\n]*>[^()\n]*|(?:[^()\n]|\([^()\n]*\))*)\)"
+        r"!\[((?:[^\[\]\\\n]|\\[^\n]|\[(?:[^\[\]\\\n]|\\[^\n])*\])*)"
+        r"\]\((\s*<[^>\n]*>[^()\n]*|(?:[^()\n]|\([^()\n]*\))*)\)"
     )
 
     @classmethod
@@ -1257,7 +1260,7 @@ class Parser:
                     def replace(match: "re.Match[str]") -> str:
                         if match.start() not in matches:
                             return match.group()
-                        alt = match.group(1).strip()
+                        alt = re.sub(r"\\([\[\]\\])", r"\1", match.group(1).strip())
                         resolved = cls._resolve_md_image(match.group(2), source_dir)
                         if resolved is None:
                             return match.group(0)  # keep literal text
