@@ -154,6 +154,51 @@ async def release_shared_chunks(
         return None
 
 
+async def delete_with_shared_chunks(lightrag: Any, doc_id: str, delete_llm_cache: bool):
+    """Let LightRAG delete only chunks with no surviving document."""
+    # Keep concurrent deletes from choosing an owner that is being removed.
+    async with get_controls(lightrag).releasing:
+        status = lightrag.doc_status
+        record = await status.get_by_id(doc_id)
+        listed = (record or {}).get("chunks_list") or []
+        shared = await _release(lightrag, doc_id, set())
+        remaining = [key for key in listed if key not in shared]
+        success = False
+        try:
+            result = await lightrag.adelete_by_doc_id(
+                doc_id, delete_llm_cache=delete_llm_cache
+            )
+            outcome = (
+                result.get("status")
+                if isinstance(result, dict)
+                else getattr(result, "status", None)
+            )
+            success = outcome == "success"
+        finally:
+            # A busy pipeline can refuse deletion. Keep the document's links
+            # for a later attempt without undoing any intervening status update.
+            if shared and not success:
+                current = await status.get_by_id(doc_id)
+                if current and current.get("chunks_list") == remaining:
+                    await status.upsert(
+                        {
+                            doc_id: {
+                                **current,
+                                "chunks_list": listed,
+                                "chunks_count": len(listed),
+                            }
+                        }
+                    )
+                    await status.index_done_callback()
+
+        if success and shared and not remaining:
+            # LightRAG's zero-chunk fast path skips these document indexes.
+            for storage in (lightrag.full_entities, lightrag.full_relations):
+                await storage.delete([doc_id])
+                await storage.index_done_callback()
+        return result
+
+
 async def _release(lightrag: Any, doc_id: str, owned: set[str]) -> set[str]:
     status = lightrag.doc_status
     record = await status.get_by_id(doc_id)

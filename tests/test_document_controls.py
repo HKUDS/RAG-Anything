@@ -1290,3 +1290,68 @@ async def test_a_status_store_that_swallows_errors_deletes_nothing(
         assert await chunk_count(rag, "doc-a") >= 1
     finally:
         await close(rag)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("deleted, survivor", [("doc-b", "doc-a"), ("doc-a", "doc-b")])
+async def test_deleting_one_document_preserves_shared_text(rag, deleted, survivor):
+    try:
+        await rag.insert_content_list(text("alpha"), "a.pdf", doc_id="doc-a")
+        await rag.insert_content_list(text("alpha") + [TABLE], "b.pdf", doc_id="doc-b")
+        store = rag.lightrag.doc_status
+        first = (await store.get_by_id("doc-a"))["chunks_list"]
+        second = (await store.get_by_id("doc-b"))["chunks_list"]
+        shared = set(first).intersection(second)
+        assert shared
+        assert (await rag.adelete_by_doc_id(deleted))["status"] == "success"
+        assert await store.get_by_id(deleted) is None
+        assert await rag.lightrag.full_entities.get_by_id(deleted) is None
+        assert await rag.lightrag.full_relations.get_by_id(deleted) is None
+        await assert_chunks_belong_to(rag, survivor)
+        assert (await rag.adelete_by_doc_id(survivor))["status"] == "success"
+        for chunk_id in shared:
+            assert await rag.lightrag.text_chunks.get_by_id(chunk_id) is None
+            assert await rag.lightrag.chunks_vdb.get_by_id(chunk_id) is None
+    finally:
+        await close(rag)
+
+
+@pytest.mark.asyncio
+async def test_refused_deletion_keeps_shared_links_for_retry(rag, monkeypatch):
+    try:
+        await rag.insert_content_list(text("alpha"), "a.pdf", doc_id="doc-a")
+        await rag.insert_content_list(text("alpha") + [TABLE], "b.pdf", doc_id="doc-b")
+        store = rag.lightrag.doc_status
+        before = await store.get_by_id("doc-b")
+
+        async def busy(*args, **kwargs):
+            return {"status": "not_allowed", "message": "busy"}
+
+        with monkeypatch.context() as patch:
+            patch.setattr(rag.lightrag, "adelete_by_doc_id", busy)
+            assert (await rag.adelete_by_doc_id("doc-b"))["status"] == "not_allowed"
+
+        after = await store.get_by_id("doc-b")
+        assert after["chunks_list"] == before["chunks_list"]
+        assert after["chunks_count"] == before["chunks_count"]
+        assert (await rag.adelete_by_doc_id("doc-a"))["status"] == "success"
+        await assert_chunks_belong_to(rag, "doc-b")
+    finally:
+        await close(rag)
+
+
+@pytest.mark.asyncio
+async def test_deletion_requires_a_complete_list_of_chunk_owners(rag, monkeypatch):
+    try:
+        await rag.insert_content_list(text("alpha"), "a.pdf", doc_id="doc-a")
+        await rag.insert_content_list(text("alpha") + [TABLE], "b.pdf", doc_id="doc-b")
+
+        async def unavailable(*args, **kwargs):
+            raise RuntimeError("status listing unavailable")
+
+        monkeypatch.setattr(rag.lightrag.doc_status, "get_docs_paginated", unavailable)
+        assert (await rag.adelete_by_doc_id("doc-b"))["status"] == "failed"
+        assert await chunk_count(rag, "doc-a") >= 1
+        assert await chunk_count(rag, "doc-b") >= 1
+    finally:
+        await close(rag)
