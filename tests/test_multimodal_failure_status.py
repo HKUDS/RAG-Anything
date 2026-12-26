@@ -12,6 +12,7 @@ from lightrag.utils import EmbeddingFunc, Tokenizer
 
 from raganything import RAGAnything, RAGAnythingConfig
 from raganything.base import DocStatus
+from raganything.callbacks import MetricsCallback
 from raganything.parser import MineruParser
 
 
@@ -145,6 +146,57 @@ async def test_failed_embedding_is_not_completed_and_can_be_retried(
         assert any(
             "Recovered table description." in chunk["content"] for chunk in chunks
         )
+    finally:
+        await close(rag)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["batch", "individual", "cached"])
+async def test_failed_completion_write_is_not_reported_or_replayed_as_success(
+    ingestion, path
+):
+    rag, available = ingestion
+    available.update(value=True, fail_next=path == "individual")
+    doc_id = "doc-commit"
+    content = [{"type": "table", "table_body": "A stored table"}]
+    rag.parse_document = AsyncMock(return_value=(content, doc_id))
+    try:
+        assert (await rag._ensure_lightrag_initialized())["success"]
+        if path == "cached":
+            await rag.process_document_complete("report.pdf", doc_id=doc_id)
+        metrics = MetricsCallback()
+        rag.callback_manager.register(metrics)
+        status = rag.lightrag.doc_status
+        upsert = status.upsert
+        attempts = 0
+
+        async def fail_first_commit(data):
+            nonlocal attempts
+            if data[doc_id]["status"] == DocStatus.PROCESSED:
+                attempts += 1
+                if attempts == 1:
+                    raise OSError("completion write failed")
+            await upsert(data)
+
+        status.upsert = fail_first_commit
+        with pytest.raises(OSError, match="completion write failed"):
+            await rag.process_document_complete("report.pdf", doc_id=doc_id)
+
+        assert attempts == 1
+        assert metrics.metrics["documents_processed"] == 0
+        assert metrics.metrics["documents_failed"] == 1
+        assert metrics.metrics["total_multimodal_items"] == 0
+        assert (await status.get_by_id(doc_id))["status"] == DocStatus.FAILED
+        assert not await rag.is_document_fully_processed(doc_id)
+
+        available["fail_next"] = path == "individual"
+        await rag.process_document_complete("report.pdf", doc_id=doc_id)
+        assert attempts == 2
+        assert metrics.metrics["documents_processed"] == 1
+        assert metrics.metrics["total_multimodal_items"] == (
+            0 if path == "cached" else 1
+        )
+        assert await rag.is_document_fully_processed(doc_id)
     finally:
         await close(rag)
 
