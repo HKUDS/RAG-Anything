@@ -116,7 +116,7 @@ class DummyProcessor(ProcessorMixin):
         self.callback_manager = None
         self.parsed_content_list = []
 
-    async def _ensure_lightrag_initialized(self):
+    async def _ensure_lightrag_initialized(self, *, require_parser=True):
         self.init_calls += 1
         return {"success": True}
 

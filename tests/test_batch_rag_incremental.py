@@ -75,7 +75,7 @@ def harness(monkeypatch, tmp_path):
                 dispatch=lambda event, **kwargs: self.events.append((event, kwargs))
             )
 
-        async def _ensure_lightrag_initialized(self):
+        async def _ensure_lightrag_initialized(self, *, require_parser: bool = True):
             return {"success": not self.init_error, "error": "init failure"}
 
         async def _insert_text(self, input, ids, **kwargs):
