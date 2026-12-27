@@ -1100,7 +1100,7 @@ class QueryMixin:
         pattern = re.compile(
             rf"(?:(?P<table>Table Image Path:|table_img_path:|"
             rf"(?:Table Analysis:|表格分析：)[ \t]*\r?\n[ \t]*{_IMAGE_PATH_LABEL})"
-            rf"|image_path:|{_IMAGE_PATH_LABEL})[ \t]*(?P<path>[^\r\n]+)",
+            rf"|image_path:|{_IMAGE_PATH_LABEL})[ \t]*(?P<path>[^\x00-\x1f]+)",
             re.IGNORECASE,
         )
         for source in sources:
