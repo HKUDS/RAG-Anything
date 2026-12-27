@@ -681,7 +681,34 @@ class TestASRArchitectureModes:
 
 
 @pytest.mark.asyncio
-async def test_custom_async_asr_keeps_the_callers_event_loop(tmp_path):
+async def test_lazy_custom_asr_segments_stay_on_the_callback_thread(tmp_path):
+    from threading import get_ident
+
+    audio = tmp_path / "speech.wav"
+    audio.write_bytes(b"RIFF")
+    threads = []
+
+    def segments():
+        threads.append(get_ident())
+        yield {"start": 1, "end": 2, "text": " Lazy transcript. "}
+
+    def asr(path, **kwargs):
+        threads.append(get_ident())
+        return segments()
+
+    processor = AudioModalProcessor(
+        lightrag=MagicMock(), modal_caption_func=None, asr_func=asr
+    )
+    result = await processor.atranscribe(str(audio))
+
+    assert threads[0] != get_ident()
+    assert threads[1] == threads[0]
+    assert result == [{"start": 1, "end": 2, "text": "Lazy transcript."}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wrapped", [False, True])
+async def test_custom_async_asr_keeps_the_callers_event_loop(tmp_path, wrapped):
     import asyncio
 
     audio = tmp_path / "speech.wav"
@@ -694,8 +721,13 @@ async def test_custom_async_asr_keeps_the_callers_event_loop(tmp_path):
         await asyncio.sleep(0)
         return [{"start": 0, "end": 1, "text": "Revenue is 42."}]
 
+    def wrapper(path, **kwargs):
+        return asr(path, **kwargs)
+
     processor = AudioModalProcessor(
-        lightrag=MagicMock(), modal_caption_func=None, asr_func=asr
+        lightrag=MagicMock(),
+        modal_caption_func=None,
+        asr_func=wrapper if wrapped else asr,
     )
     segments = await processor.atranscribe(str(audio))
     assert observed == [loop]

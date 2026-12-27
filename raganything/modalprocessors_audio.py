@@ -541,13 +541,22 @@ class AudioModalProcessor(BaseModalProcessor):
         if not Path(audio_path).is_file():
             raise FileNotFoundError(f"Audio file not found: {audio_path}")
         kwargs = self._custom_asr_kwargs()
-        if inspect.iscoroutinefunction(self.asr_func):
+
+        def invoke():
             result = self.asr_func(audio_path, **kwargs)
+            if inspect.isawaitable(result):
+                return result
+            # A synchronous callback can defer transcription until iteration.
+            # Consume its segments on the same worker that created them.
+            return self._normalize_segments(result)
+
+        if inspect.iscoroutinefunction(self.asr_func):
+            result = invoke()
         else:
-            result = await asyncio.to_thread(self.asr_func, audio_path, **kwargs)
+            result = await asyncio.to_thread(invoke)
         if inspect.isawaitable(result):
-            result = await result
-        return self._normalize_segments(result)
+            return self._normalize_segments(await result)
+        return result
 
     async def _transcribe_for_ingest(self, audio_path: str) -> List[Dict[str, Any]]:
         """Transcribe for ingestion, marking ASR failures as ``ModalCaptionError``.
