@@ -103,6 +103,24 @@ def test_process_folder_excludes_nested_configured_output(tmp_path, folder_harne
     assert processed == {str(tmp_path / "document.txt"), str(nested_source)}
 
 
+def test_process_folder_reports_cancelled_worker(folder_harness, tmp_path):
+    cancelled = tmp_path / "cancelled.txt"
+    cancelled.write_text("Cancelled")
+
+    async def process(path, **kwargs):
+        if path == str(cancelled):
+            raise asyncio.CancelledError()
+
+    folder_harness.process_document_complete.side_effect = process
+    asyncio.run(
+        folder_harness.process_folder_complete(str(tmp_path), display_stats=True)
+    )
+
+    folder_harness.logger.info.assert_any_call("  Successful: 1 files")
+    folder_harness.logger.info.assert_any_call("  Failed: 1 files")
+    folder_harness.logger.warning.assert_any_call(f"  - {cancelled}: cancelled")
+
+
 @pytest.mark.parametrize("max_workers", [0, -1])
 @pytest.mark.parametrize("use_config", [False, True])
 def test_process_folder_rejects_nonpositive_workers(

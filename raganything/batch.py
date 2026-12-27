@@ -193,9 +193,13 @@ class BatchMixin:
         # Process results
         successful_files = []
         failed_files = []
-        for result in results:
-            if isinstance(result, Exception):
-                failed_files.append(("unknown", str(result)))
+        for path, result in zip(files_to_process, results):
+            # gather returns a cancelled child here. Cancelling the folder
+            # itself still raises at the await above.
+            if isinstance(result, asyncio.CancelledError):
+                failed_files.append((str(path), "cancelled"))
+            elif isinstance(result, Exception):
+                failed_files.append((str(path), str(result)))
             else:
                 success, file_path, error = result
                 if success:
