@@ -127,17 +127,9 @@ class BatchMixin:
                 return str(file_path.relative_to(folder_path_obj))
             return self._get_file_reference(str(file_path))
 
-        # Register queued files so ``cancel_document`` reaches them; a failed
-        # initialization is reported per file by the workers below, as before.
-        try:
-            init_result = await self._ensure_lightrag_initialized()
-        except Exception:
-            init_result = {"success": False}
-        lightrag = getattr(self, "lightrag", None)
+        # Initialization succeeded above. Register waiting files for cancel_document.
         queued = []
-        if lightrag is not None and (
-            not isinstance(init_result, dict) or init_result.get("success", True)
-        ):
+        if getattr(self, "lightrag", None) is not None:
             for file_path in files_to_process:
                 slot = self._ingestion(queued=True)
                 slot.add(file_key(file_path))
