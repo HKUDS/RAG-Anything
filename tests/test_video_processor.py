@@ -1,5 +1,7 @@
 """Tests for the VideoModalProcessor."""
 
+import asyncio
+import threading
 from dataclasses import dataclass
 from unittest.mock import AsyncMock, MagicMock
 
@@ -56,6 +58,48 @@ def test_failed_frame_write_removes_temporary_file(monkeypatch, tmp_path, raises
         assert processor._extract_frame_at("video.mp4", 1.0) is None
     cap.release.assert_called_once()
     assert not list(tmp_path.glob("raganything_vframe_*"))
+
+
+@pytest.mark.parametrize("kind", ["frame", "audio"])
+def test_cancelled_extraction_discards_late_file(tmp_path, kind):
+    processor = VideoModalProcessor(
+        lightrag=_FakeLightRAG(), modal_caption_func=AsyncMock()
+    )
+    output = tmp_path / ("frame.jpg" if kind == "frame" else "audio.wav")
+    release = threading.Event()
+    written = threading.Event()
+
+    async def cancel_during_extraction():
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+
+        def extract(*args):
+            loop.call_soon_threadsafe(started.set)
+            assert release.wait(10)
+            output.write_bytes(b"media")
+            written.set()
+            return str(output)
+
+        if kind == "frame":
+            processor._extract_frame_at = extract
+            work = processor._describe_scenes("video.mp4", [(0, 1)])
+        else:
+            processor._extract_audio_track = extract
+            work = processor._transcribe_audio_track("video.mp4")
+
+        task = asyncio.create_task(work)
+        try:
+            await asyncio.wait_for(started.wait(), 5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 5)
+        finally:
+            release.set()
+
+    # asyncio.run joins the default executor, including the cancelled call's worker.
+    asyncio.run(cancel_during_extraction())
+    assert written.is_set()
+    assert not output.exists()
 
 
 class TestIsVideoFile:
