@@ -67,6 +67,20 @@ class TestOmmlToLatex:
         elem = _wrap_in_omath("<m:r><m:t>x</m:t></m:r>")
         assert omml_to_latex(elem) == "x"
 
+    def test_math_run_preserves_word_text_in_order(self):
+        elem = _wrap_in_omath("<m:r><m:t>x</m:t><w:t>≤</w:t><m:t>y</m:t></m:r>")
+        assert omml_to_latex(elem) == r"x\leq y"
+
+    def test_word_runs_keep_only_visible_text(self):
+        elem = _wrap_in_omath(
+            '<w:del w:id="1" w:author="A"><w:r><w:delText>old</w:delText></w:r></w:del>'
+            '<w:ins w:id="2" w:author="A">'
+            "<w:r><w:rPr><w:vanish/></w:rPr><w:t>hidden</w:t></w:r>"
+            '<w:r><w:rPr><w:vanish w:val="0"/></w:rPr><w:t>new</w:t></w:r>'
+            "</w:ins>"
+        )
+        assert omml_to_latex(elem) == "new"
+
     def test_fraction(self):
         elem = _wrap_in_omath(
             "<m:f>"
@@ -540,6 +554,23 @@ class TestRobustness:
 
 class TestExtractFromDocx:
     """End-to-end extraction from in-memory DOCX archives."""
+
+    def test_equation_preserves_field_results_without_instructions(self, tmp_path):
+        path = tmp_path / "fields.docx"
+        path.write_bytes(
+            _make_docx(
+                "<m:oMath><m:r><m:t>n=</m:t></m:r>"
+                '<m:r><w:fldChar w:fldCharType="begin"/></m:r>'
+                "<m:r><w:instrText> REF count </w:instrText></m:r>"
+                '<m:r><w:fldChar w:fldCharType="separate"/></m:r>'
+                "<m:r><w:t>17</w:t></m:r>"
+                '<m:r><w:fldChar w:fldCharType="end"/></m:r>'
+                "<m:r><m:t>(</m:t></m:r>"
+                '<w:fldSimple w:instr=" SEQ Equation "><w:r><w:t>3</w:t></w:r></w:fldSimple>'
+                "<m:r><m:t>)</m:t></m:r></m:oMath>"
+            )
+        )
+        assert extract_omml_equations(path)[0]["text"] == "n=17(3)"
 
     def test_extracts_single_equation(self, tmp_path):
         docx = _make_docx(
