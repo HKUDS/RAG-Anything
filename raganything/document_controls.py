@@ -38,7 +38,7 @@ import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
-from typing import Any, Awaitable, TypeVar
+from typing import Any, Awaitable, Callable, TypeVar
 
 from lightrag.exceptions import PipelineCancelledException
 from lightrag.utils import logger
@@ -697,6 +697,7 @@ class DocumentControlMixin:
         file_name: str,
         vector_only: bool = False,
         file_path: str | None = None,
+        on_error: Callable[[BaseException], None] | None = None,
     ) -> AsyncIterator[None]:
         """Register one ingestion; turn a cancellation into a clean abort."""
         ingestion = self._ingestion(vector_only)
@@ -709,6 +710,8 @@ class DocumentControlMixin:
             yield
         except Exception as exc:
             error = await ingestion.failed(exc, doc_id, file_name)
+            if on_error is not None:
+                on_error(error)
             if error is exc:
                 raise
             raise error from exc

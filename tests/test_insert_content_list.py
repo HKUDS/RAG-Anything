@@ -43,6 +43,7 @@ def _install_minimal_lightrag_stubs():
 try:
     from raganything.base import DocStatus
     from raganything.processor import ProcessorMixin
+    from raganything.callbacks import CallbackManager, MetricsCallback
 except ModuleNotFoundError as exc:
     if exc.name != "lightrag":
         raise
@@ -52,6 +53,7 @@ except ModuleNotFoundError as exc:
     _install_minimal_lightrag_stubs()
     from raganything.base import DocStatus  # noqa: E402
     from raganything.processor import ProcessorMixin  # noqa: E402
+    from raganything.callbacks import CallbackManager, MetricsCallback  # noqa: E402
 
 
 class FakeDocStatus:
@@ -231,3 +233,34 @@ def test_insert_content_list_keeps_status_for_multimodal_only_content():
         DocStatus.HANDLING,
     )
     assert processor.events[2] == ("multimodal", "doc-content-list", "source.pdf")
+
+
+@pytest.mark.parametrize(
+    "item, failing_step, stage",
+    [
+        ({"type": "text", "text": "hello"}, "insert", "text_insert"),
+        ({"type": "image", "img_path": "/tmp/image.png"}, "multimodal", "multimodal"),
+    ],
+)
+def test_insert_content_list_reports_failures_to_callbacks(item, failing_step, stage):
+    processor = DummyProcessor()
+    processor.callback_manager = CallbackManager()
+    metrics = MetricsCallback()
+    processor.callback_manager.register(metrics)
+
+    async def fail(*args, **kwargs):
+        raise RuntimeError("model unavailable")
+
+    if failing_step == "insert":
+        processor.lightrag.ainsert = fail
+    else:
+        processor._process_multimodal_content = fail
+
+    with pytest.raises(RuntimeError, match="model unavailable"):
+        asyncio.run(processor.insert_content_list([item], file_path="source.pdf"))
+
+    assert metrics.metrics["documents_failed"] == 1
+    assert metrics.metrics["documents_processed"] == 0
+    assert metrics.metrics["errors"] == [
+        {"file": "source.pdf", "error": "model unavailable", "stage": stage}
+    ]
