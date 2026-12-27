@@ -76,6 +76,11 @@ This keeps parser artifacts from being overwritten when different directories
 contain files with the same name, and gives repeated runs for the same input a
 stable output location.
 
+When `output_dir` is nested inside a recursively scanned input directory,
+the scan skips that output directory. This also applies to dry runs,
+incremental runs, and `process_folder_complete()`. It still considers files
+passed explicitly to `BatchParser.process_batch()` as inputs.
+
 A non-incremental run invalidates any existing incremental manifest entries for
 its input files before parsing, since it can replace their saved artifacts.
 The next incremental run reparses those files; unrelated entries are preserved.
