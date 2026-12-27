@@ -86,8 +86,10 @@ class BatchParser:
             max_workers: Maximum number of parallel workers (at least 1)
             show_progress: Whether to show progress bars
             timeout_per_file: Per-worker time limit in seconds, measured from
-                when a worker starts a file. An over-limit parse is marked failed
-                but its running thread is not forcibly stopped.
+                when a worker starts a file. An over-limit parse is marked failed.
+                MinerU is stopped at the limit unless ``timeout`` is passed to
+                the batch call; the other parsers run in the worker thread,
+                which cannot be stopped.
             skip_installation_check: Skip parser installation check (useful for testing)
         """
         # ThreadPoolExecutor rejects these only once a batch runs, where the
@@ -536,6 +538,15 @@ class BatchParser:
         if invalidated:
             self._save_incremental_manifest(output_dir, manifest)
 
+        # MinerU is a separate process that can be stopped at the limit. Added
+        # after the incremental digest, which must not depend on the limit.
+        parser_kwargs = dict(kwargs)
+        if (
+            self.timeout_per_file is not None
+            and (self.parser_type or "mineru").strip().lower() == "mineru"
+        ):
+            parser_kwargs.setdefault("timeout", self.timeout_per_file)
+
         # Process files in parallel
         successful_files = []
         failed_files = []
@@ -568,7 +579,7 @@ class BatchParser:
                         started_at[file_path] = started
                     started_events[file_path].set()
                     result = self.process_single_file(
-                        file_path, output_dir, parse_method, **kwargs
+                        file_path, output_dir, parse_method, **parser_kwargs
                     )
                     if (
                         self.timeout_per_file is not None

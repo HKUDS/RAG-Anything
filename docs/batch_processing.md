@@ -290,8 +290,25 @@ OUTPUT_DIR=./parsed_output
 - **skip_installation_check**: Skip parser installation check (default: `False`)
 
 The timer excludes time spent waiting in the worker queue. When the limit expires,
-that file is reported as failed, but Python cannot forcibly stop an already-running
-thread; its parser may continue until it returns and delay the overall batch call.
+that file is reported as failed. What happens to its parser depends on the parser:
+
+- **MinerU** is a separate process. RAG-Anything stops it, together with the local
+  server it starts, so the worker can go on with the next file. The stop itself can
+  take up to 30 seconds. In a program that ignores Ctrl-C, such as a Celery worker,
+  only the MinerU command is killed and its server ends after its current work.
+  Raise `timeout_per_file` for long documents, and on the first run if MinerU still
+  has to download its models. A `timeout` passed to
+  `process_batch()` replaces this limit for MinerU: `timeout=None` lets it finish,
+  but the file is still reported as failed after `timeout_per_file` seconds.
+- **Docling, PaddleOCR and custom parsers** run in a thread of the Python process,
+  which cannot be stopped. They continue until they return and can delay the overall
+  batch call.
+
+`process_documents_batch()`, its async version and `process_documents_with_rag_batch()`
+always use the default of 300 seconds; `process_folder_complete()` has no limit.
+LibreOffice converts Office files first, with its own limit,
+`LIBREOFFICE_CONVERT_TIMEOUT` (default: `600` seconds); the MinerU limit starts
+after that.
 
 ### Multimodal ingestion concurrency
 
