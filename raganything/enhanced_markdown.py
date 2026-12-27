@@ -447,7 +447,7 @@ class EnhancedMarkdownConverter:
 
             # Create temporary markdown file
             with tempfile.NamedTemporaryFile(
-                mode="w", suffix=".md", delete=False
+                mode="w", suffix=".md", delete=False, encoding="utf-8"
             ) as temp_file:
                 temp_file.write(markdown_content)
                 temp_md_path = temp_file.name
