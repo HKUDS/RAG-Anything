@@ -2,7 +2,7 @@
 
 import logging
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -31,6 +31,31 @@ async def test_image_fallback_keeps_captions_whole(query, caption, footnote):
     )
     assert "Image captions: A revenue chart" in description
     assert "Image footnotes: Values in millions" in description
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("primary", [None, "", "original.png"])
+async def test_image_path_alias_reaches_vision_model(query, tmp_path, primary):
+    alias = tmp_path / "alias.png"
+    alias.touch()
+    content = {"type": "image", "image_path": str(alias)}
+    expected = alias
+    if primary:
+        expected = tmp_path / primary
+        expected.touch()
+        content["img_path"] = str(expected)
+    elif primary == "":
+        content["img_path"] = ""
+    processor = SimpleNamespace(
+        _encode_image_to_base64=Mock(return_value="encoded"),
+        modal_caption_func=AsyncMock(return_value="image description"),
+    )
+
+    result = await query._describe_image_for_query(processor, content)
+
+    assert result == "image description"
+    processor._encode_image_to_base64.assert_called_once_with(str(expected))
+    assert processor.modal_caption_func.call_args.kwargs["image_data"] == "encoded"
 
 
 @pytest.mark.asyncio
