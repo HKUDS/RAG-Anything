@@ -13,6 +13,7 @@ import time
 from .batch_parser import BatchParser, BatchProcessingResult
 from .base import DocStatus
 from .document_controls import DocumentCancelledError
+from .parse_options import apply_mineru_config_defaults
 
 if TYPE_CHECKING:
     from .config import RAGAnythingConfig
@@ -262,7 +263,7 @@ class BatchMixin:
             skip_installation_check=True,  # Skip installation check for better UX
         )
 
-        # Process batch
+        apply_mineru_config_defaults(self.config, kwargs)
         return batch_parser.process_batch(
             file_paths=file_paths,
             output_dir=output_dir,
@@ -317,7 +318,7 @@ class BatchMixin:
             skip_installation_check=True,  # Skip installation check for better UX
         )
 
-        # Process batch asynchronously
+        apply_mineru_config_defaults(self.config, kwargs)
         return await batch_parser.process_batch_async(
             file_paths=file_paths,
             output_dir=output_dir,
