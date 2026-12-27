@@ -361,6 +361,73 @@ def test_conflicting_continuation_text_preserves_both_tables(
     assert merge_continued_tables(blocks) == blocks
 
 
+def test_content_between_tables_survives_page_mapping():
+    from raganything.utils import separate_content_with_page_map
+
+    first = {"type": "table", "page_idx": 0, "table_body": "| A |\n|---|\n| 1 |"}
+    second = {**first, "page_idx": 1, "table_caption": ["Continued"]}
+    note = "Q3 costs rose by 12%."
+    middle = {"type": "text", "page_idx": 1, "content": note}
+    blocks = merge_continued_tables([first, middle, second])
+    text, tables, pages = separate_content_with_page_map(blocks)
+    assert text == note
+    assert pages == [(0, len(note), 1)]
+    assert len(tables) == 2
+
+
+@pytest.mark.parametrize(
+    "middle",
+    [
+        {"text": " ", "content": "Table 2 (continued)"},
+        {"content": "Demand continued to fall in Q3."},
+        {"text": "Demand continued to fall in Q3."},
+        {"text": "A note", "content": "Table 1 (continued)"},
+        {"img_path": "figure.png"},
+    ],
+)
+def test_substantive_or_conflicting_block_prevents_merge(middle):
+    first = {
+        "type": "table",
+        "page_idx": 0,
+        "table_body": "| A |\n|---|\n| 1 |",
+        "table_caption": ["Table 1"],
+    }
+    second = {**first, "page_idx": 1, "table_caption": ["Continued"]}
+    blocks = [first, {"type": "text", **middle}, second]
+    assert merge_continued_tables(blocks) == blocks
+
+
+@pytest.mark.parametrize("field", ["text", "content"])
+@pytest.mark.parametrize("note", ["表1显示需求持续下降。", "The cont. value is 3."])
+def test_prose_cannot_supply_a_continuation_marker(field, note):
+    first = {"type": "table", "page_idx": 0, "table_body": "| A |\n|---|\n| 1 |"}
+    second = {**first, "page_idx": 1}
+    blocks = [first, {"type": "text", field: note}, second]
+    assert merge_continued_tables(blocks) == blocks
+
+
+@pytest.mark.parametrize("field", ["text", "content"])
+@pytest.mark.parametrize(
+    "label",
+    [
+        "Table 1 (continued)",
+        "Continued from previous page",
+        "Table 1: Continued",
+        "Table 1 — continued",
+        "Table 1 (continued).",
+        "_Table 1 (continued)_",
+        "表 1（续）",
+    ],
+)
+def test_standalone_continuation_label(field, label):
+    first = {"type": "table", "page_idx": 0, "table_body": "| A |\n|---|\n| 1 |"}
+    second = {**first, "page_idx": 1, "table_body": "| A |\n|---|\n| 2 |"}
+    marker = {"type": "text", "page_idx": 1, field: label}
+    (merged,) = merge_continued_tables([first, marker, second])
+    assert merged["page_idx_end"] == 1
+    assert "| 2 |" in merged["table_body"]
+
+
 def test_consumed_label_constrains_only_its_own_table():
     def table(page):
         return {
