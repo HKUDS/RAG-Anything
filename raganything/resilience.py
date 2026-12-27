@@ -14,6 +14,7 @@ import asyncio
 import functools
 import inspect
 import logging
+import math
 import threading
 import time
 from typing import Any, Callable, Optional, Sequence, Type, TypeVar
@@ -57,6 +58,19 @@ except ImportError:
     pass
 
 
+def _validate_retry(
+    max_attempts: int, base_delay: float, max_delay: float, exponential_base: float
+) -> None:
+    if max_attempts < 1:
+        raise ValueError("max_attempts must be >= 1")
+    if not (math.isfinite(base_delay) and math.isfinite(max_delay)):
+        raise ValueError("base_delay and max_delay must be finite")
+    if base_delay < 0 or max_delay < 0:
+        raise ValueError("base_delay and max_delay must be >= 0")
+    if not math.isfinite(exponential_base) or exponential_base <= 0:
+        raise ValueError("exponential_base must be finite and > 0")
+
+
 def retry(
     max_attempts: int = 3,
     base_delay: float = 1.0,
@@ -91,12 +105,7 @@ def retry(
         def call_llm(prompt: str) -> str:
             return openai.ChatCompletion.create(...)
     """
-    if max_attempts < 1:
-        raise ValueError("max_attempts must be >= 1")
-    if base_delay < 0 or max_delay < 0:
-        raise ValueError("base_delay and max_delay must be >= 0")
-    if exponential_base <= 0:
-        raise ValueError("exponential_base must be > 0")
+    _validate_retry(max_attempts, base_delay, max_delay, exponential_base)
 
     if retryable_exceptions is None:
         retryable_exceptions = _DEFAULT_RETRYABLE
@@ -176,12 +185,7 @@ def async_retry(
         async def call_llm_async(prompt: str) -> str:
             return await aclient.chat.completions.create(...)
     """
-    if max_attempts < 1:
-        raise ValueError("max_attempts must be >= 1")
-    if base_delay < 0 or max_delay < 0:
-        raise ValueError("base_delay and max_delay must be >= 0")
-    if exponential_base <= 0:
-        raise ValueError("exponential_base must be > 0")
+    _validate_retry(max_attempts, base_delay, max_delay, exponential_base)
 
     if retryable_exceptions is None:
         retryable_exceptions = _DEFAULT_RETRYABLE
