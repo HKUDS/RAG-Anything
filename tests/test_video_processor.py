@@ -34,6 +34,30 @@ class _FakeLightRAG:
     max_parallel_insert: int = 2
 
 
+@pytest.mark.parametrize("raises", [False, True])
+def test_failed_frame_write_removes_temporary_file(monkeypatch, tmp_path, raises):
+    processor = VideoModalProcessor(
+        lightrag=_FakeLightRAG(), modal_caption_func=AsyncMock()
+    )
+    cv2 = MagicMock()
+    cap = cv2.VideoCapture.return_value
+    cap.get.return_value = 30
+    cap.read.return_value = (True, object())
+    cv2.imwrite.return_value = False
+    if raises:
+        cv2.imwrite.side_effect = RuntimeError("encoding failed")
+    monkeypatch.setattr("raganything.modalprocessors_video._load_cv2", lambda: cv2)
+    monkeypatch.setattr("tempfile.tempdir", str(tmp_path))
+
+    if raises:
+        with pytest.raises(RuntimeError, match="encoding failed"):
+            processor._extract_frame_at("video.mp4", 1.0)
+    else:
+        assert processor._extract_frame_at("video.mp4", 1.0) is None
+    cap.release.assert_called_once()
+    assert not list(tmp_path.glob("raganything_vframe_*"))
+
+
 class TestIsVideoFile:
     """Test video file detection."""
 
