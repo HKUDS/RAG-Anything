@@ -728,6 +728,8 @@ class QueryMixin:
                 description = await self._describe_generic_for_query(
                     processor, content, content_type
                 )
+            if not isinstance(description, str) or not description.strip():
+                raise ValueError("The caption provider returned no description")
         except Exception as e:
             self.logger.error(f"Error generating {content_type} description: {str(e)}")
             return f"{content_type} content: {str(content)[:100]}", False
