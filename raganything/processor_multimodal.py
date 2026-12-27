@@ -97,8 +97,7 @@ class MultimodalIngestMixin:
                         f"Document {doc_id} multimodal content is already processed"
                     )
                     if existing_doc_status.get("status") == DocStatus.HANDLING:
-                        self._begin_document_commit()
-                        await self._mark_multimodal_processing_complete(doc_id)
+                        await self._commit_document(doc_id)
                     return
                 if (
                     existing_doc_status
@@ -147,8 +146,7 @@ class MultimodalIngestMixin:
 
         # Both paths have stored their chunks. A failed status write must reach
         # the ingestion's error handler without running the processors again.
-        self._begin_document_commit()
-        await self._mark_multimodal_processing_complete(doc_id)
+        await self._commit_document(doc_id)
 
         log_message = "Multimodal content processing complete"
         self.logger.info(log_message)
@@ -167,6 +165,9 @@ class MultimodalIngestMixin:
             )
 
     async def _mark_multimodal_failed(self, doc_id, file_path, error):
+        ingestion = self._current_ingestion(doc_id)
+        if ingestion is not None and await ingestion.wanted_elsewhere():
+            return
         current = await self.lightrag.doc_status.get_by_id(doc_id)
         updates = {
             "status": DocStatus.FAILED,
