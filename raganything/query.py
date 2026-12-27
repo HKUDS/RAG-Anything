@@ -434,8 +434,13 @@ class QueryMixin:
                 and cache.global_config.get("enable_llm_cache", True)
             )
 
-            # Generate cache key for multimodal query
+            # Context and prompt requests need the current index. Only their
+            # enhanced input is reusable across document changes.
+            retrieval_only = mode != "bypass" and (
+                kwargs.get("only_need_context") or kwargs.get("only_need_prompt")
+            )
             cache_key = None
+            enhanced_query = None
             if use_cache:
                 cache_key = self._generate_multimodal_cache_key(
                     query,
@@ -444,6 +449,9 @@ class QueryMixin:
                     system_prompt=system_prompt,
                     **kwargs,
                 )
+                if retrieval_only:
+                    # Never interpret a previously cached context/prompt as input.
+                    cache_key = f"input:{cache_key}"
 
                 try:
                     cached_result = await cache.get_by_id(cache_key)
@@ -451,45 +459,52 @@ class QueryMixin:
                         self.logger.info(
                             f"Multimodal query cache hit: {cache_key[:16]}..."
                         )
-                        return cached_result["return"]
+                        if not retrieval_only:
+                            return cached_result["return"]
+                        enhanced_query = cached_result["return"]
                 except Exception as e:
                     self.logger.debug(f"Error accessing multimodal query cache: {e}")
 
-            # Process multimodal content to generate enhanced query text
-            (
-                enhanced_query,
-                descriptions_complete,
-            ) = await self._process_multimodal_query_content(query, multimodal_content)
-
-            self.logger.info(
-                f"Generated enhanced query length: {len(enhanced_query)} characters"
-            )
+            write_cache = False
+            if enhanced_query is None:
+                (
+                    enhanced_query,
+                    descriptions_complete,
+                ) = await self._process_multimodal_query_content(
+                    query, multimodal_content
+                )
+                # A partial description must not prevent a later retry.
+                write_cache = use_cache and descriptions_complete
+                self.logger.info(
+                    f"Generated enhanced query length: {len(enhanced_query)} characters"
+                )
 
             # Execute enhanced query
             result = await self.aquery(
                 enhanced_query, mode=mode, system_prompt=system_prompt, **kwargs
             )
 
-            # A partial answer must not prevent a later description retry.
-            cache_answer = use_cache and descriptions_complete
-            if cache_answer and isinstance(result, str):
+            cache_value = enhanced_query if retrieval_only else result
+            if write_cache and isinstance(cache_value, str):
                 try:
                     cache_entry = {
-                        "return": result,
-                        "cache_type": "multimodal_query",
+                        "return": cache_value,
+                        "cache_type": "multimodal_query_input"
+                        if retrieval_only
+                        else "multimodal_query",
                         "original_query": query,
                         "multimodal_content_count": len(multimodal_content),
                         "mode": mode,
                     }
                     await cache.upsert({cache_key: cache_entry})
                     self.logger.info(
-                        f"Saved multimodal query result to cache: {cache_key[:16]}..."
+                        f"Saved multimodal query to cache: {cache_key[:16]}..."
                     )
                 except Exception as e:
                     self.logger.debug(f"Error saving multimodal query to cache: {e}")
 
             # Ensure cache is persisted to disk
-            if cache_answer:
+            if write_cache:
                 try:
                     await cache.index_done_callback()
                 except Exception as e:
