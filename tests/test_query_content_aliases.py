@@ -107,6 +107,9 @@ async def test_query_enhancement_preserves_parser_content(query, content, expect
         modal_caption_func=AsyncMock(side_effect=lambda prompt, **kwargs: prompt)
     )
     query.modal_processors = {content["type"]: processor}
-    result = await query._process_multimodal_query_content("Explain this", [content])
+    result, descriptions_complete = await query._process_multimodal_query_content(
+        "Explain this", [content]
+    )
+    assert descriptions_complete
     assert "Explain this" in result
     assert expected in result
