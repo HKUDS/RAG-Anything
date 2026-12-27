@@ -75,7 +75,7 @@ def harness(monkeypatch, tmp_path):
                 dispatch=lambda event, **kwargs: self.events.append((event, kwargs))
             )
 
-        async def _ensure_lightrag_initialized(self):
+        async def _ensure_lightrag_initialized(self, *, require_parser: bool = True):
             return {"success": not self.init_error, "error": "init failure"}
 
         async def _insert_text(self, input, ids, **kwargs):
@@ -350,7 +350,14 @@ def test_retry_completion_write_failure_is_not_reported_as_success(
     result = h.run()
     assert result["successful_rag_files"] == 0
     assert result["failed_rag_files"] == 1
-    assert storage.entries[doc_id]["status"] == DocStatus.HANDLING
+    assert storage.entries[doc_id]["status"] == DocStatus.FAILED
+    assert storage.entries[doc_id]["error_msg"] == "completion write unavailable"
+    assert storage.entries[doc_id]["multimodal_processed"] is True
+    assert h.multimodal_calls == []
+
+    monkeypatch.setattr(storage, "upsert", original_upsert)
+    assert h.run()["successful_rag_files"] == 1
+    assert h.run()["skipped_rag_files"] == 1
     assert h.multimodal_calls == []
 
 

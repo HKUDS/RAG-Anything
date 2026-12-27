@@ -603,6 +603,8 @@ if __name__ == "__main__":
 
 #### 3. Batch Processing
 
+When using MinerU, batch parsing inherits `mineru_backend`, `mineru_vlm_url` and `mineru_source` from the configuration. Explicit call arguments take precedence. Recursive scans skip a nested output directory so generated files stay out of the next batch.
+
 ```python
 # Process multiple documents
 await rag.process_folder_complete(
@@ -630,6 +632,8 @@ class CustomModalProcessor(GenericModalProcessor):
 ```
 
 #### 5. Query Options
+
+If a media description fails, `aquery_with_multimodal` can still answer from available context. It leaves the partial answer out of the query cache so repeating the query retries the description.
 
 RAG-Anything provides three types of query methods:
 
@@ -840,7 +844,9 @@ if __name__ == "__main__":
 
 #### 7. Direct Content List Insertion
 
-For scenarios where you already have a pre-parsed content list (e.g., from external parsers or previous processing), you can directly insert it into RAGAnything without document parsing:
+Use `insert_content_list` to index pre-parsed blocks without installing the document parser. You still need the models used by those blocks. Failures during text insertion or multimodal processing trigger `on_document_error`. If the final status write fails, the call raises so you can retry.
+
+For audio, a custom transcription callback can return a single timestamped segment or a list of segments. When a transcript exceeds the chunk budget, each split keeps its source segment's time range. If a transcription dependency is missing, restore it and retry ingestion.
 
 ```python
 import asyncio

@@ -8,10 +8,12 @@ Ensures that:
 - _run_mineru_command correctly constructs -b, -u, and --source CLI flags for remote execution
 """
 
+import logging
 from unittest.mock import MagicMock, patch
 
 import pytest
 
+from raganything import RAGAnything
 from raganything.config import RAGAnythingConfig
 from raganything.parser import MineruParser
 from raganything.processor import ProcessorMixin
@@ -104,10 +106,76 @@ async def test_parse_document_explicit_kwargs_override_config(tmp_path):
     assert call_kwargs["vlm_url"] == "http://local-override:9000"
 
 
-def test_run_mineru_command_flags_for_remote_vlm(tmp_path):
+@pytest.fixture
+def mineru_batch(tmp_path, monkeypatch):
+    pdf = tmp_path / "document.pdf"
+    pdf.write_bytes(b"%PDF-1.4 test")
+    config = RAGAnythingConfig(
+        working_dir=str(tmp_path / "storage"),
+        parser_output_dir=str(tmp_path / "output"),
+        parser="mineru",
+        mineru_backend="vlm-http-client",
+        mineru_vlm_url="http://remote-gpu.invalid:8000",
+        mineru_source="modelscope",
+    )
+    parse = MagicMock(return_value=[{"type": "text", "text": "sample"}])
+    monkeypatch.setattr(MineruParser, "parse_document", parse)
+    return str(pdf), config, parse
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    ("parser_name", "options", "expected_backend", "expected_source"),
+    [
+        ("mineru", {}, "vlm-http-client", "modelscope"),
+        (" MinerU ", {}, "vlm-http-client", "modelscope"),
+        ("mineru", {"backend": "pipeline", "source": None}, "pipeline", None),
+    ],
+    ids=["defaults", "normalized-name", "overrides"],
+)
+async def test_batch_propagates_remote_mineru_config(
+    mineru_batch, asynchronous, parser_name, options, expected_backend, expected_source
+):
+    pdf, config, parse = mineru_batch
+    config.parser = parser_name
+    rag = RAGAnything(config=config)
+
+    if asynchronous:
+        result = await rag.process_documents_batch_async(
+            [pdf], show_progress=False, **options
+        )
+    else:
+        result = rag.process_documents_batch([pdf], show_progress=False, **options)
+
+    assert result.successful_files == [pdf]
+    parse.assert_called_once()
+    assert parse.call_args.kwargs["backend"] == expected_backend
+    assert parse.call_args.kwargs["vlm_url"] == "http://remote-gpu.invalid:8000"
+    assert parse.call_args.kwargs["source"] == expected_source
+
+
+def test_batch_reparses_when_configured_mineru_url_changes(mineru_batch):
+    pdf, config, parse = mineru_batch
+    config.parser = " MinerU "
+    rag = RAGAnything(config=config)
+    options = {"show_progress": False, "incremental": True}
+
+    assert rag.process_documents_batch([pdf], **options).successful_files == [pdf]
+    assert rag.process_documents_batch([pdf], **options).skipped_files == [pdf]
+    config.mineru_vlm_url = "http://remote-gpu.invalid:9000"
+    assert rag.process_documents_batch([pdf], **options).successful_files == [pdf]
+    assert [call.kwargs["vlm_url"] for call in parse.call_args_list] == [
+        "http://remote-gpu.invalid:8000",
+        "http://remote-gpu.invalid:9000",
+    ]
+
+
+def test_run_mineru_command_flags_for_remote_vlm(tmp_path, caplog):
     """_run_mineru_command must append -b, -u, and --source to the command line."""
     fake_input = tmp_path / "doc.pdf"
     fake_output = tmp_path / "out"
+    vlm_url = "http://test-user:fake-secret@remote-gpu.invalid:8000"
 
     captured_cmds = []
 
@@ -117,18 +185,21 @@ def test_run_mineru_command_flags_for_remote_vlm(tmp_path):
         mock_proc.poll = MagicMock(return_value=0)
         mock_proc.wait = MagicMock(return_value=0)
         mock_proc.stdout = MagicMock()
-        mock_proc.stdout.readline = MagicMock(return_value="")
+        mock_proc.stdout.readline = MagicMock(side_effect=[f"Server: {vlm_url}\n", ""])
         mock_proc.stderr = MagicMock()
         mock_proc.stderr.readline = MagicMock(return_value="")
         return mock_proc
 
-    with patch("subprocess.Popen", side_effect=fake_popen):
+    with (
+        patch("subprocess.Popen", side_effect=fake_popen),
+        caplog.at_level(logging.INFO, logger=MineruParser.logger.name),
+    ):
         MineruParser._run_mineru_command(
             input_path=fake_input,
             output_dir=fake_output,
             method="auto",
             backend="vlm-http-client",
-            vlm_url="http://remote-gpu:8000",
+            vlm_url=vlm_url,
             source="huggingface",
         )
 
@@ -137,6 +208,9 @@ def test_run_mineru_command_flags_for_remote_vlm(tmp_path):
     assert "-b" in cmd
     assert cmd[cmd.index("-b") + 1] == "vlm-http-client"
     assert "-u" in cmd
-    assert cmd[cmd.index("-u") + 1] == "http://remote-gpu:8000"
+    assert cmd[cmd.index("-u") + 1] == vlm_url
     assert "--source" in cmd
     assert cmd[cmd.index("--source") + 1] == "huggingface"
+    assert "Executing mineru command:" in caplog.text
+    assert "Server: " in caplog.text
+    assert "fake-secret" not in caplog.text

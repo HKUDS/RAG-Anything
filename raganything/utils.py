@@ -215,6 +215,17 @@ _CONTINUATION_MARKER_RE = re.compile(
     r")$"
 )
 
+# Unlike a caption, an intervening block can be ordinary prose. A keyword
+# inside a sentence ("Demand continued to fall") is not a standalone label.
+_STANDALONE_LABEL_RE = re.compile(
+    r"(?:table\s*\d+(?:[.-]\d+)*[a-z]?[\s.:：–—-]+)?cont(?:inued)?"
+    r"|continued\s+(?:from\s+previous|on\s+next)\s+page"
+    r"|.*[(（]\s*(?:cont(?:inued)?\.?|续|續)\s*[)）]"
+    r"|[续續]表(?:\s*\d+(?:[.-]\d+)*[a-z]?)?"
+    r"|表\s*\d+(?:[.-]\d+)*[a-z]?\s*续",
+    re.IGNORECASE,
+)
+
 _MD_SEPARATOR_CELL_RE = re.compile(r"^:?-{2,}:?$")
 _HTML_TR_RE = re.compile(r"<tr\b[^>]*>.*?</tr>", flags=re.IGNORECASE | re.DOTALL)
 _HTML_CELL_RE = re.compile(
@@ -243,12 +254,14 @@ def _is_ignorable_intervening_block(item: Dict[str, Any]) -> bool:
     """Return True if an item between two page-boundary tables is empty or a continuation label."""
     if not isinstance(item, dict):
         return False
-    if item.get("type", "text") != "text":
+    if item.get("type", "text") != "text" or is_multimodal_block(item):
         return False
-    text = str(item.get("text", "") or "").strip()
+    text = extract_block_text(item).strip()
     if not text:
         return True
-    return _is_continuation_caption(text)
+    return _is_continuation_caption(text) and bool(
+        _STANDALONE_LABEL_RE.fullmatch(text.strip("*_` ").rstrip(".。"))
+    )
 
 
 def _split_md_row(line: str) -> Optional[List[str]]:
@@ -527,7 +540,7 @@ def merge_continued_tables(content_list: List[Dict[str, Any]]) -> List[Dict[str,
         prev_captions = normalize_caption_list(item.get("table_caption"))
         curr_captions = normalize_caption_list(next_item.get("table_caption"))
         markers = curr_captions + [
-            str(block.get("text", "")) for block in result[i + 1 : j]
+            extract_block_text(block) for block in result[i + 1 : j]
         ]
         if not any(_is_continuation_caption(text) for text in markers):
             i += 1

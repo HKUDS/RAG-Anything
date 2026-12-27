@@ -1174,7 +1174,7 @@ class Parser:
         # A backtick fence's info string cannot contain a backtick, so a line
         # like ```cmd``` is inline code, not an opening fence (CommonMark).
         fence_re = re.compile(r"^(`{3,}(?=[^`]*$)|~{3,})")
-        heading_re = re.compile(r"^(#{1,6})\s+(.+)$")
+        heading_re = re.compile(r"^(#{1,6})(\s+\S.*)$")
         block_start_re = re.compile(r"^(?:#{1,6}\s+|`{3,}(?=[^`]*$)|~{3,})")
         for index, line in enumerate(lines):
             stripped = line.strip()
@@ -1204,14 +1204,22 @@ class Parser:
                 continue
             if is_markdown:
                 heading = (
-                    heading_re.match(stripped) if stripped.startswith("#") else None
+                    heading_re.match(line.lstrip())
+                    if stripped.startswith("#")
+                    else None
                 )
                 if heading:
                     flush()
+                    # Closing ATX markers must be separated by spaces or tabs.
+                    heading_text = re.sub(
+                        r"[ \t]#+[ \t]*$", "", heading.group(2)
+                    ).strip()
+                    if not heading_text:
+                        continue
                     blocks.append(
                         {
                             "type": "text",
-                            "text": heading.group(2).strip(),
+                            "text": heading_text,
                             "text_level": len(heading.group(1)),
                             "page_idx": 0,
                         }
@@ -1592,6 +1600,11 @@ class MineruParser(Parser):
         if vlm_url:
             cmd.extend(["-u", vlm_url])
 
+        # The remote server URL can include credentials.
+        def redact_vlm_url(message: str) -> str:
+            return message.replace(vlm_url, "<redacted>") if vlm_url else message
+
+        logged_command = redact_vlm_url(" ".join(cmd))
         output_lines = []
         error_lines = []
         # Every stderr line (bounded), for the error message: error_lines only
@@ -1625,7 +1638,7 @@ class MineruParser(Parser):
             from queue import Queue, Empty
 
             # Log the command being executed
-            cls.logger.info(f"Executing mineru command: {' '.join(cmd)}")
+            cls.logger.info("Executing mineru command: %s", logged_command)
 
             env = None
             if custom_env:
@@ -1651,10 +1664,10 @@ class MineruParser(Parser):
                 try:
                     for line in iter(pipe.readline, ""):
                         if line.strip():  # Only add non-empty lines
-                            queue.put((prefix, line.strip()))
+                            queue.put((prefix, redact_vlm_url(line.strip())))
                     pipe.close()
                 except Exception as e:
-                    queue.put((prefix, f"Error reading {prefix}: {e}"))
+                    queue.put((prefix, redact_vlm_url(f"Error reading {prefix}: {e}")))
 
             # Start subprocess
             process = subprocess.Popen(cmd, **subprocess_kwargs)
@@ -1771,8 +1784,10 @@ class MineruParser(Parser):
         except MineruExecutionError:
             raise
         except subprocess.CalledProcessError as e:
+            if vlm_url:
+                e.cmd = [redact_vlm_url(arg) for arg in cmd]
             cls.logger.error(f"Error running mineru subprocess command: {e}")
-            cls.logger.error(f"Command: {' '.join(cmd)}")
+            cls.logger.error("Command: %s", logged_command)
             cls.logger.error(f"Return code: {e.returncode}")
             raise
         except FileNotFoundError:
@@ -1783,7 +1798,9 @@ class MineruParser(Parser):
                 f"{_MINERU_INSTALL_COMMAND} or uv {_MINERU_INSTALL_COMMAND}"
             )
         except Exception as e:
-            error_message = f"Unexpected error running mineru command: {e}"
+            error_message = redact_vlm_url(
+                f"Unexpected error running mineru command: {e}"
+            )
             cls.logger.error(error_message)
             raise RuntimeError(error_message) from e
 
@@ -2034,7 +2051,11 @@ class MineruParser(Parser):
                     content_list = raw_content
 
                 if not isinstance(content_list, list):
-                    raise ValueError("MinerU content list must be a JSON array")
+                    cls.logger.warning(
+                        f"Could not read JSON file {content_file_used}: "
+                        "MinerU content list must be a JSON array"
+                    )
+                    return [], md_content
 
                 # Normalize MinerU field aliases to the names expected by the
                 # existing modal processors.

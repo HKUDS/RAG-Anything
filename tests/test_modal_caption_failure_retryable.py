@@ -11,6 +11,7 @@ import asyncio
 import atexit
 import json
 import uuid
+import wave
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -227,14 +228,17 @@ TRANSCRIPT = "Quarterly revenue in the North region was 42 million."
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["unavailable", "missing_model"])
 async def test_asr_failure_fails_audio_document_and_retry_recovers(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, failure
 ):
     monkeypatch.setattr(MineruParser, "check_installation", lambda self: True)
     asr_state = {"down": True}
 
     async def asr(audio_path):
         if asr_state["down"]:
+            if failure == "missing_model":
+                (tmp_path / "missing-model.bin").read_bytes()
             raise RuntimeError("503 Service Unavailable")
         return [{"start": 0.0, "end": 4.0, "text": TRANSCRIPT}]
 
@@ -245,7 +249,9 @@ async def test_asr_failure_fails_audio_document_and_retry_recovers(
         return np.ones((len(texts), 8), dtype=np.float32)
 
     audio = tmp_path / "meeting.wav"
-    audio.write_bytes(b"RIFF\x00\x00\x00\x00WAVE")
+    with wave.open(str(audio), "wb") as wav:
+        wav.setparams((1, 2, 16000, 0, "NONE", ""))
+        wav.writeframes(b"\x00\x00" * 1600)
     rag = RAGAnything(
         config=RAGAnythingConfig(
             working_dir=str(tmp_path / "rag"),
@@ -284,6 +290,20 @@ async def test_asr_failure_fails_audio_document_and_retry_recovers(
         assert not any("'type': " in chunk["content"] for chunk in chunks)
     finally:
         await _close(rag)
+
+
+@pytest.mark.asyncio
+async def test_missing_audio_source_keeps_fallback(tmp_path):
+    from raganything.modalprocessors_audio import AudioModalProcessor
+
+    asr = AsyncMock()
+    processor = AudioModalProcessor(
+        _lightrag_stub(), modal_caption_func=AsyncMock(), asr_func=asr
+    )
+    item = {"audio_path": str(tmp_path / "absent.wav")}
+    sections = await processor.generate_chunk_sections(item, "audio")
+    assert sections[0]["description"] == str(item)
+    asr.assert_not_called()
 
 
 def _video_processor(tmp_path, caption_func, asr_func):

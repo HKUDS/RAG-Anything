@@ -1,3 +1,4 @@
+import asyncio
 import json
 from unittest.mock import AsyncMock, patch
 
@@ -174,6 +175,75 @@ async def test_process_preprocessed_directory_concurrency(temp_batch_mineru_dir)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("continue_on_error", [False, True])
+async def test_concurrent_preprocessed_batch_failure(
+    temp_batch_mineru_dir, continue_on_error
+):
+    queued_doc = temp_batch_mineru_dir / "doc_gamma"
+    queued_doc.mkdir()
+    (queued_doc / "doc_gamma_content_list.json").write_text(
+        json.dumps([{"type": "text", "text": "Queued document", "page_idx": 0}])
+    )
+    rag = RAGAnything(
+        config=RAGAnythingConfig(
+            working_dir=str(temp_batch_mineru_dir.parent / "rag_storage")
+        )
+    )
+    started = []
+    completed = []
+    beta_started = asyncio.Event()
+    finish_beta = asyncio.Event()
+    beta_finished = asyncio.Event()
+    alpha_failed = asyncio.Event()
+    failure = RuntimeError("Simulated DB insertion error")
+
+    async def insert(*, file_path, **kwargs):
+        started.append(file_path)
+        if file_path == "doc_alpha.pdf":
+            await beta_started.wait()
+            alpha_failed.set()
+            raise failure
+        if file_path == "doc_beta.pdf":
+            beta_started.set()
+            await finish_beta.wait()
+            completed.append("beta")
+            beta_finished.set()
+
+    async def import_batch():
+        try:
+            return await rag.process_preprocessed_directory(
+                temp_batch_mineru_dir,
+                concurrency=2,
+                continue_on_error=continue_on_error,
+            )
+        finally:
+            completed.append("batch")
+
+    with patch.object(rag, "insert_content_list", side_effect=insert):
+        batch = asyncio.create_task(import_batch())
+        try:
+            await asyncio.wait_for(alpha_failed.wait(), timeout=5)
+            # Let the batch observe the failure while beta is still blocked.
+            await asyncio.sleep(0)
+        finally:
+            finish_beta.set()
+
+        if continue_on_error:
+            results = await batch
+            assert [name for name, _ in results] == ["doc_beta", "doc_gamma"]
+            assert started == ["doc_alpha.pdf", "doc_beta.pdf", "doc_gamma.pdf"]
+        else:
+            with pytest.raises(RuntimeError) as caught:
+                await batch
+            await asyncio.wait_for(beta_finished.wait(), timeout=5)
+            assert caught.value is failure
+            assert (completed, started) == (
+                ["beta", "batch"],
+                ["doc_alpha.pdf", "doc_beta.pdf"],
+            )
+
+
+@pytest.mark.asyncio
 async def test_process_preprocessed_directory_error_resilience(temp_batch_mineru_dir):
     """Test process_preprocessed_directory with continue_on_error isolates failures."""
     config = RAGAnythingConfig(
@@ -207,6 +277,22 @@ async def test_process_preprocessed_directory_error_resilience(temp_batch_mineru
         )
         assert len(results) == 1
         assert results[0][0] == "doc_alpha"
+
+
+@pytest.mark.asyncio
+async def test_preprocessed_batch_skips_non_array_content(temp_batch_mineru_dir):
+    invalid = temp_batch_mineru_dir / "doc_alpha" / "doc_alpha_content_list.json"
+    invalid.write_text(json.dumps({"type": "text", "text": "lost"}), encoding="utf-8")
+    config = RAGAnythingConfig(working_dir=str(temp_batch_mineru_dir.parent / "rag"))
+    rag = RAGAnything(config=config)
+    rag.insert_content_list = AsyncMock()
+
+    results = await rag.process_preprocessed_directory(
+        temp_batch_mineru_dir, continue_on_error=True
+    )
+
+    assert [name for name, _ in results] == ["doc_beta"]
+    rag.insert_content_list.assert_awaited_once()
 
 
 @pytest.mark.asyncio
