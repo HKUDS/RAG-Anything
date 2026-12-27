@@ -286,8 +286,13 @@ def _is_md_separator_row(cells: List[str]) -> bool:
 
 def _try_merge_markdown_tables(prev_body: str, curr_body: str) -> Optional[str]:
     """Merge two Markdown pipe tables if their column counts match."""
-    prev_lines = [ln.strip() for ln in prev_body.strip().splitlines() if ln.strip()]
-    curr_lines = [ln.strip() for ln in curr_body.strip().splitlines() if ln.strip()]
+
+    def rows(body: str) -> List[str]:
+        # Only CR and LF end Markdown rows. Unicode separators can be cell text.
+        return [ln.strip() for ln in re.split(r"\r\n?|\n", body) if ln.strip()]
+
+    prev_lines = rows(prev_body)
+    curr_lines = rows(curr_body)
     if not prev_lines or not curr_lines:
         return None
 
