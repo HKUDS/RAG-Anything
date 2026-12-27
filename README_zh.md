@@ -583,6 +583,8 @@ if __name__ == "__main__":
 
 #### 3. 批量处理
 
+使用 MinerU 时，批量解析会沿用配置中的 `mineru_backend`、`mineru_vlm_url` 和 `mineru_source`。调用时显式传入的参数优先。递归扫描会跳过输入目录下的输出目录，避免下次批处理重复读取生成的文件。
+
 ```python
 # 处理多个文档
 await rag.process_folder_complete(
@@ -614,6 +616,8 @@ class CustomModalProcessor(GenericModalProcessor):
 ```
 
 #### 5. 查询选项
+
+如果媒体描述生成失败，`aquery_with_multimodal` 仍可使用已有上下文回答。此时答案不会写入查询缓存，再次查询时会重试生成描述。
 
 RAG-Anything 提供三种类型的查询方法：
 
@@ -823,7 +827,9 @@ if __name__ == "__main__":
 
 #### 7. 直接插入内容列表
 
-当您已经有预解析的内容列表（例如，来自外部解析器或之前的处理结果）时，可以直接插入到 RAGAnything 中而无需文档解析：
+使用 `insert_content_list` 导入预解析的内容块时，无需安装文档解析器，仍需配置相应的处理模型。文本写入或多模态处理失败时会触发 `on_document_error`。如果最终处理状态写入失败，调用会抛出异常，便于重试。
+
+处理音频时，自定义转写回调可以返回单个带时间戳的片段或片段列表。转写文本超过分块预算时，拆分后的各段沿用原片段的时间范围。若转写依赖缺失，补齐后即可重试入库。
 
 ```python
 import asyncio

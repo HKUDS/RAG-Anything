@@ -81,6 +81,10 @@ the scan skips that output directory. This also applies to dry runs,
 incremental runs, and `process_folder_complete()`. It still considers files
 passed explicitly to `BatchParser.process_batch()` as inputs.
 
+Before overwriting output, an incremental run removes the old signatures for
+files scheduled for reparsing. If the run stops early, the next scan retries
+those files without treating partial output as complete.
+
 A non-incremental run invalidates any existing incremental manifest entries for
 its input files before parsing, since it can replace their saved artifacts.
 The next incremental run reparses those files; unrelated entries are preserved.
