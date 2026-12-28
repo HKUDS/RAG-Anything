@@ -635,6 +635,8 @@ class CustomModalProcessor(GenericModalProcessor):
 
 If a media description fails, `aquery_with_multimodal` can still answer from available context. It leaves the partial answer out of the query cache so repeating the query retries the description.
 
+For retrieval modes, `aquery_with_multimodal` reads the current index on every `only_need_context=True` or `only_need_prompt=True` request. With caching enabled, it can reuse the media description across requests with the same inputs and options.
+
 RAG-Anything provides three types of query methods:
 
 **Pure Text Queries** - Direct knowledge base search using LightRAG:
@@ -1133,6 +1135,9 @@ other document so search results cite the correct file. A retained cancellation
 record stays failed with `Cancelled by user` across restarts. You can explicitly
 delete it or submit the file again.
 
+If two submissions share a `doc_id` and one fails, that caller receives the
+error. The document stays complete if the other submission succeeds.
+
 #### 9. Deleting Documents
 
 Use `adelete_by_doc_id` to perform a cascading deletion of a document across both LightRAG and RAG-Anything. Core graph, vector, and document-status deletion is delegated to `LightRAG.adelete_by_doc_id` first; RAG-Anything's internal multimodal completion cache, pre-registration placeholder (`doc-pre-<file_name>`), and optional parsed output directory on disk are cleaned up only after core deletion succeeds:
@@ -1400,7 +1405,7 @@ The [Ollama example](examples/ollama_integration_example.py) accepts `--multimod
 - **Office Documents** - DOC, DOCX, PPT, PPTX, XLS, XLSX
 - **Images** - JPG, PNG, BMP, TIFF, GIF, WebP
 - **Text Files** - TXT, MD
-- **HTML** - HTML, HTM, XHTML (Docling parser only: install it with `pip install docling` and select it with `RAGAnythingConfig(parser="docling")` or `PARSER=docling`). MinerU and PaddleOCR raise an error for these files instead of converting them to PDF with LibreOffice, because that conversion fetches remote URLs and embeds local files referenced by the page. HTML is recognised by file extension: HTML content saved under an Office extension (for example `.doc` or `.xls`) is still converted by LibreOffice
+- **HTML** - HTML, HTM, XHTML (Docling parser only: install it with `pip install docling` and select it with `RAGAnythingConfig(parser="docling")` or `PARSER=docling`). MinerU and PaddleOCR raise an error for these files instead of converting them to PDF with LibreOffice, because that conversion fetches remote URLs and embeds local files referenced by the page. HTML is recognised by file extension: HTML content saved under an Office extension (for example `.doc` or `.xls`) is still converted by LibreOffice. Docling joins inline text runs on the same page, so a change in formatting within a word no longer splits the paragraph. Equations and page breaks still separate blocks.
 
 ### Multimodal Elements
 
