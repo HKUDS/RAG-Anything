@@ -227,6 +227,7 @@ _STANDALONE_LABEL_RE = re.compile(
 )
 
 _MD_SEPARATOR_CELL_RE = re.compile(r"^:?-{2,}:?$")
+_HTML_TABLE_OPEN_RE = re.compile(r"<table(?=[\s>/])", re.IGNORECASE)
 _HTML_TR_RE = re.compile(r"<tr\b[^>]*>.*?</tr>", flags=re.IGNORECASE | re.DOTALL)
 _HTML_CELL_RE = re.compile(
     r"<t[dh]\b([^>]*)>(.*?)</t[dh]>", flags=re.IGNORECASE | re.DOTALL
@@ -554,6 +555,15 @@ def merge_continued_tables(content_list: List[Dict[str, Any]]) -> List[Dict[str,
 
         prev_body_str = format_table_body(get_table_body(item))
         curr_body_str = format_table_body(get_table_body(next_item))
+
+        # A nested row ends the flat row match too early. Keep both blocks
+        # intact, even when a cell contains pipes that look like Markdown.
+        if any(
+            len(_HTML_TABLE_OPEN_RE.findall(body)) > 1
+            for body in (prev_body_str, curr_body_str)
+        ):
+            i += 1
+            continue
 
         merged_body = _try_merge_html_tables(prev_body_str, curr_body_str)
         if merged_body is None:

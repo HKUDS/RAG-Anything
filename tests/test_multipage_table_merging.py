@@ -20,6 +20,26 @@ class TestMergeContinuedTables:
         ]
         assert merge_continued_tables(single) == single
 
+    @pytest.mark.parametrize("nested_page", [0, 1])
+    def test_nested_html_rows_stay_with_their_parent(self, nested_page):
+        tables = []
+        for page in range(2):
+            nested = "<TABLE><tr><td>detail</td></tr></TABLE>"
+            detail = nested if page == nested_page else ""
+            tables.append(
+                {
+                    "type": "table",
+                    "page_idx": page,
+                    "table_caption": ["Continued"] if page else [],
+                    "table_body": (
+                        "<table><tr><th>Month</th></tr>"
+                        f"<tr><td>{page}{detail} subtotal</td></tr></table>"
+                    ),
+                }
+            )
+
+        assert merge_continued_tables(tables) == tables
+
     def test_continuation_follows_all_html_row_groups(self):
         header = "<thead><tr><th>Month</th></tr></thead>"
         first = "<tbody><tr><td>January</td></tr></tbody>"
