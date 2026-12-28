@@ -2876,6 +2876,8 @@ class DoclingParser(Parser):
                     )
                 )
             members = block["children"]
+            is_inline = type == "groups" and block.get("label") == "inline"
+            inline_runs = []
             for member in members:
                 cnt += 1
                 member_tag = member["$ref"]
@@ -2893,6 +2895,15 @@ class DoclingParser(Parser):
                 except (KeyError, ValueError, IndexError) as e:
                     self.logger.warning(f"Could not resolve $ref {member_tag!r}: {e}")
                     continue
+                if (
+                    is_inline
+                    and member_type == "texts"
+                    and member_block.get("label") == "text"
+                    and not member_block.get("children")
+                ):
+                    # Docling keeps spaces in the runs, sometimes in a run of
+                    # their own that read_from_block skips as empty.
+                    inline_runs.append(member_block["orig"])
                 content_list.extend(
                     self.read_from_block_recursive(
                         member_block,
@@ -2903,6 +2914,14 @@ class DoclingParser(Parser):
                         docling_content,
                     )
                 )
+            # Formatting changes inside a paragraph are not paragraph breaks.
+            # Keep mixed groups (e.g. equations) and page boundaries intact.
+            if (
+                len(inline_runs) == len(members)
+                and content_list
+                and len({item["page_idx"] for item in content_list}) == 1
+            ):
+                return [{**content_list[0], "text": "".join(inline_runs)}]
         # read_from_block returns None for items without content
         return [item for item in content_list if item is not None]
 

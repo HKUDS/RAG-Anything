@@ -17,7 +17,7 @@ import pytest
 
 from raganything.parser import DoclingParser
 from raganything.processor import ProcessorMixin
-from raganything.utils import format_table_body
+from raganything.utils import format_table_body, separate_content
 
 PNG_BASE64 = (
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ"
@@ -111,6 +111,64 @@ def _parse_html(tmp_path, monkeypatch, document):
     page.write_text("<html></html>", encoding="utf-8")
     parser = _parser_returning(monkeypatch, document)
     return parser.parse_html(page, output_dir=str(tmp_path / "output"))
+
+
+@pytest.mark.parametrize(
+    "runs",
+    [
+        # <p>CO<sub>2</sub> emissions rose <b>23%</b> in 2025.</p>
+        ["CO", "2 ", "emissions rose ", "23% ", "in 2025."],
+        ["CO2 emissions rose", " ", "23%", " in 2025."],
+    ],
+)
+def test_docling_inline_runs_stay_in_one_paragraph(tmp_path, monkeypatch, runs):
+    document = _document(
+        [{"$ref": "#/groups/0"}, {"$ref": f"#/texts/{len(runs)}"}],
+        groups=[
+            {
+                "label": "inline",
+                "children": [{"$ref": f"#/texts/{i}"} for i in range(len(runs))],
+            }
+        ],
+        texts=[_text("text", run, parent="#/groups/0") for run in runs]
+        + [_text("text", "Next.")],
+    )
+
+    items = _parse_html(tmp_path, monkeypatch, document)
+    text, _ = separate_content(items)
+
+    assert text == "CO2 emissions rose 23% in 2025.\n\nNext."
+
+
+def test_docling_inline_runs_keep_page_and_equation_boundaries(tmp_path, monkeypatch):
+    document = _document(
+        [{"$ref": "#/groups/0"}, {"$ref": "#/groups/1"}],
+        groups=[
+            {
+                "label": "inline",
+                "children": [{"$ref": "#/texts/0"}, {"$ref": "#/texts/1"}],
+            },
+            {
+                "label": "inline",
+                "children": [{"$ref": "#/texts/2"}, {"$ref": "#/texts/3"}],
+            },
+        ],
+        texts=[
+            {**_text("text", "Page one"), "prov": [{"page_no": 1}]},
+            {**_text("text", "Page two"), "prov": [{"page_no": 2}]},
+            _text("text", "For "),
+            _text("formula", "x = 1"),
+        ],
+    )
+
+    items = _parse_html(tmp_path, monkeypatch, document)
+
+    assert [(item["type"], item["text"], item["page_idx"]) for item in items] == [
+        ("text", "Page one", 0),
+        ("text", "Page two", 1),
+        ("text", "For ", 0),
+        ("equation", "x = 1", 0),
+    ]
 
 
 def test_html_pictures_without_image_data_are_skipped(tmp_path, monkeypatch):
