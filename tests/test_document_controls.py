@@ -13,6 +13,7 @@ from lightrag.utils import EmbeddingFunc, Tokenizer
 
 from raganything import DocumentCancelledError, RAGAnything, RAGAnythingConfig
 from raganything.base import DocStatus
+from raganything.modalprocessors import ModalCaptionError
 from raganything.parser import MineruParser
 
 
@@ -1049,6 +1050,137 @@ async def test_cancel_after_the_other_submission_succeeded_keeps_it(rag, llm):
         assert record["status"] == DocStatus.PROCESSED
         assert await has_node(rag, "ALPHA")
         assert await chunk_count(rag, "doc-b") >= 2
+    finally:
+        release.set()
+        await close(rag)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fails", ["early", "late", "both"])
+async def test_caption_failure_keeps_a_concurrent_submission(rag, llm, fails):
+    async def caption(prompt, system_prompt=None, **kwargs):
+        if "entity_info" in prompt:
+            # The first caption is held until the second submission finishes,
+            # including any retry of its caption.
+            turn = "late" if release.is_set() else "early"
+            if fails in (turn, "both"):
+                raise RuntimeError("caption model down")
+        return await llm(prompt, system_prompt, **kwargs)
+
+    async def finish(task, turn):
+        if fails in (turn, "both"):
+            with pytest.raises(ModalCaptionError, match="multimodal"):
+                await asyncio.wait_for(task, 30)
+        else:
+            assert await asyncio.wait_for(task, 30) == "doc-b"
+
+    started, release = hold_first_caption(rag, caption)
+    content = text("alpha") + [TABLE]
+    try:
+        late = asyncio.create_task(
+            rag.insert_content_list(content, "one.pdf", doc_id="doc-b")
+        )
+        await asyncio.wait_for(started.wait(), 30)
+        await finish(
+            rag.insert_content_list(content, "two.pdf", doc_id="doc-b"), "early"
+        )
+        release.set()
+        await finish(late, "late")
+
+        record = await rag.lightrag.doc_status.get_by_id("doc-b")
+        if fails == "both":
+            assert record["status"] == DocStatus.FAILED
+            assert not await rag.is_document_fully_processed("doc-b")
+        else:
+            assert await rag.is_document_fully_processed("doc-b")
+            assert not record.get("error_msg")
+            assert await chunk_count(rag, "doc-b") >= 2
+            assert await has_node(rag, "ALPHA")
+    finally:
+        release.set()
+        await close(rag)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("commit_fails", [False, True])
+async def test_late_parse_failure_respects_the_other_commit(
+    rag, monkeypatch, commit_fails
+):
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def parse(*args, **kwargs):
+        started.set()
+        await release.wait()
+        raise ValueError("parse failed")
+
+    async def fail_commit(doc_id):
+        raise OSError("completion write failed")
+
+    monkeypatch.setattr(rag, "parse_document", parse)
+    try:
+        late = asyncio.create_task(
+            rag.process_document_complete("one.pdf", doc_id="doc-b")
+        )
+        await asyncio.wait_for(started.wait(), 30)
+        if commit_fails:
+            monkeypatch.setattr(
+                rag, "_mark_multimodal_processing_complete", fail_commit
+            )
+            with pytest.raises(OSError, match="completion write failed"):
+                await rag.insert_content_list(text("alpha"), "two.pdf", doc_id="doc-b")
+        else:
+            await rag.insert_content_list(text("alpha"), "two.pdf", doc_id="doc-b")
+        release.set()
+        with pytest.raises(ValueError, match="parse failed"):
+            await asyncio.wait_for(late, 30)
+        record = await rag.lightrag.doc_status.get_by_id("doc-b")
+        if commit_fails:
+            assert record["status"] == DocStatus.FAILED
+            assert record["error_msg"] == "parse failed"
+        else:
+            assert await rag.is_document_fully_processed("doc-b")
+            assert not record.get("error_msg")
+    finally:
+        release.set()
+        await close(rag)
+
+
+@pytest.mark.asyncio
+async def test_failed_forced_reprocessing_after_a_peer_commit_is_retryable(
+    rag, monkeypatch
+):
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def parse(*args, **kwargs):
+        started.set()
+        await release.wait()
+        return [TABLE], "doc-b"
+
+    async def broken(*args, **kwargs):
+        raise RuntimeError("caption model down")
+
+    monkeypatch.setattr(rag, "parse_document", parse)
+    try:
+        late = asyncio.create_task(
+            rag.process_document_complete(
+                "one.pdf", doc_id="doc-b", force_multimodal_reprocess=True
+            )
+        )
+        await asyncio.wait_for(started.wait(), 30)
+        await rag.insert_content_list([TABLE], "two.pdf", doc_id="doc-b")
+        assert await rag.is_document_fully_processed("doc-b")
+
+        # Only now does the delayed submission start its own write.
+        with monkeypatch.context() as patcher:
+            patcher.setattr(rag.modal_processors["table"], "modal_caption_func", broken)
+            release.set()
+            with pytest.raises(ModalCaptionError):
+                await asyncio.wait_for(late, 30)
+        status = await rag.get_document_processing_status("doc-b")
+        assert status["status"] == DocStatus.FAILED
+        assert not status["multimodal_processed"]
+        await rag.insert_content_list([TABLE], "one.pdf", doc_id="doc-b")
+        assert await rag.is_document_fully_processed("doc-b")
     finally:
         release.set()
         await close(rag)

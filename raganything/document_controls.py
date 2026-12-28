@@ -571,8 +571,9 @@ class Ingestion:
         )
         self.cancelled = cancelled
         self.doc_id = doc_id or self.doc_id
-        if cancelled and self._wanted_elsewhere(doc_id):
-            # The same document was submitted again and that one goes on.
+        if await self.wanted_elsewhere():
+            # Fail the caller without invalidating a peer's work. If all
+            # submissions fail, the last one still records the failure.
             self.cleaned = True
             return error
         if cancelled and self.preexisting is not None:
@@ -604,14 +605,23 @@ class Ingestion:
             self.cleaned = await owner._discard_cancelled_document(doc_id)
         return error
 
-    def _wanted_elsewhere(self, doc_id: str | None) -> bool:
-        """Whether another running ingestion of ``doc_id`` was not cancelled."""
-        if self.delivered_elsewhere:
+    async def wanted_elsewhere(self) -> bool:
+        """Whether a peer owns the document's current status."""
+        if not self.doc_id:
+            return False
+        controls = peek_controls(getattr(self.owner, "lightrag", None))
+        if controls and any(
+            g is not self
+            and g.doc_id == self.doc_id
+            and not g.requested
+            and not g.queued
+            for g in controls.groups
+        ):
             return True
-        controls = peek_controls(self.owner.lightrag)
-        return bool(controls and doc_id) and any(
-            g is not self and not g.requested and not g.queued
-            for g in controls.live(doc_id)
+        # A delayed parser can start a forced reprocess *after* the peer
+        # committed. That new HANDLING record still needs its own failure.
+        return self.delivered_elsewhere and (
+            self.cancelled or await self.owner.is_document_fully_processed(self.doc_id)
         )
 
     async def _restore_record(self, doc_id: str | None) -> None:
@@ -646,13 +656,12 @@ class Ingestion:
                 pass
             self._token = None
 
-    def begin_commit(self) -> None:
-        """Stop accepting cancellation once rollback is no longer safe."""
-        self.accepting_cancellation = False
+    def delivered(self) -> None:
+        """Protect the committed document after this ingestion leaves the group."""
         controls = peek_controls(getattr(self.owner, "lightrag", None))
         if controls is not None and self.doc_id:
-            for other in controls.live(self.doc_id):
-                if other is not self:
+            for other in controls.groups:
+                if other is not self and other.doc_id == self.doc_id:
                     other.delivered_elsewhere = True
 
 
@@ -734,11 +743,24 @@ class DocumentControlMixin:
     def _raise_if_cancelled(self, *keys: str | None) -> None:
         raise_if_cancelled(getattr(self, "lightrag", None), *keys)
 
-    def _begin_document_commit(self) -> None:
-        """Declare the current ingestion committed and reject later cancels."""
+    def _current_ingestion(self, doc_id: str) -> Ingestion | None:
         ingestion = _current.get()
+        if (
+            ingestion is not None
+            and ingestion.owner is self
+            and ingestion.doc_id == doc_id
+        ):
+            return ingestion
+        return None
+
+    async def _commit_document(self, doc_id: str) -> None:
+        """Reject cancellation before writing, but notify peers only after success."""
+        ingestion = self._current_ingestion(doc_id)
         if ingestion is not None:
-            ingestion.begin_commit()
+            ingestion.accepting_cancellation = False
+        await self._mark_multimodal_processing_complete(doc_id)
+        if ingestion is not None:
+            ingestion.delivered()
 
     async def _settle_cancelled_document(
         self, doc_id: str, keys: Any, delays: tuple[float, ...] = (0.5, 1, 2, 4) * 60

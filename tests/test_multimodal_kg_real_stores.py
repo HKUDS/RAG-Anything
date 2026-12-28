@@ -7,6 +7,7 @@ import numpy as np
 import asyncio
 import uuid
 from pathlib import Path
+from unittest.mock import AsyncMock
 from lightrag import LightRAG, QueryParam, operate
 from lightrag.utils import EmbeddingFunc, Tokenizer
 from lightrag.kg.shared_storage import initialize_pipeline_status
@@ -49,6 +50,43 @@ TABLE = {
     "table_caption": ["Sales"],
     "page_idx": 0,
 }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flag", ["only_need_context", "only_need_prompt"])
+async def test_multimodal_retrieval_tracks_document_replacement(frontdoor_rag, flag):
+    rag = frontdoor_rag
+
+    async def insert(doc_id, city):
+        await rag.insert_content_list(
+            [{"type": "text", "text": f"ACME will launch in {city}.", "page_idx": 0}],
+            file_path=f"{doc_id}.pdf",
+            doc_id=doc_id,
+        )
+
+    async def retrieve():
+        return await rag.aquery_with_multimodal(
+            "Where will ACME launch?",
+            [TABLE],
+            mode="naive",
+            enable_rerank=False,
+            **{flag: True},
+        )
+
+    try:
+        await insert("doc-old", "Oslo")
+        caption = AsyncMock(return_value="This table is for ACME.")
+        rag.modal_processors["table"].modal_caption_func = caption
+        assert "Oslo" in await retrieve()
+        deleted = await rag.adelete_by_doc_id("doc-old")
+        assert deleted["status"] == "success"
+        assert "Oslo" not in await retrieve()
+        await insert("doc-new", "Tokyo")
+        current = await retrieve()
+        assert "Tokyo" in current and "Oslo" not in current
+        caption.assert_awaited_once()
+    finally:
+        await close_frontdoor(rag)
 
 
 @pytest.mark.asyncio

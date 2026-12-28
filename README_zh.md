@@ -619,6 +619,8 @@ class CustomModalProcessor(GenericModalProcessor):
 
 如果媒体描述生成失败，`aquery_with_multimodal` 仍可使用已有上下文回答。此时答案不会写入查询缓存，再次查询时会重试生成描述。
 
+在检索模式下，`aquery_with_multimodal` 设置 `only_need_context=True` 或 `only_need_prompt=True` 时，每次都会查询当前索引。开启缓存后，相同输入和选项可以复用媒体描述。
+
 RAG-Anything 提供三种类型的查询方法：
 
 **纯文本查询** - 使用LightRAG直接进行知识库搜索：
@@ -1085,6 +1087,8 @@ accepted = rag.cancel_document("doc-report")
 
 取消已入库文档的重复提交会保留原有索引。若首次入库失败，重试时又取消，与其他文档共用的文本片段会归还给原文档，检索引用也会恢复。保留的取消记录会标为失败并注明 `Cancelled by user`，重启后不会自动重试。可以显式删除记录或重新提交文件。
 
+如果同时提交两份 `doc_id` 相同的文档，其中一次失败，调用方会收到相应的错误。另一次提交成功后，文档仍标为已完成。
+
 #### 9. 删除文档
 
 多个文档共用图表实体时，请使用 `RAGAnything.adelete_by_doc_id`。删除其中一份文档后，实体、向量和其余文档的引用仍可检索。删除最后一份文档时，实体也会删除。新入库的多模态片段按文档 ID 区分，内容完全相同的图表可以分别删除。
@@ -1309,7 +1313,7 @@ CPU 批处理镜像的运行方式见[容器文档](docs/docker_deployment.md#�
 - **Office文档** - DOC、DOCX、PPT、PPTX、XLS、XLSX
 - **图像** - JPG、PNG、BMP、TIFF、GIF、WebP
 - **文本文件** - TXT、MD
-- **HTML** - HTML、HTM、XHTML（仅 Docling 解析器：使用 `pip install docling` 安装，并通过 `RAGAnythingConfig(parser="docling")` 或 `PARSER=docling` 选择）。MinerU 和 PaddleOCR 遇到这些文件会直接报错，而不是用 LibreOffice 转成 PDF，因为该转换会请求网页引用的远程 URL 并嵌入其引用的本地文件。HTML 按文件扩展名识别：以 Office 扩展名（如 `.doc`、`.xls`）保存的 HTML 内容仍会交给 LibreOffice 转换
+- **HTML** - HTML、HTM、XHTML（仅 Docling 解析器：使用 `pip install docling` 安装，并通过 `RAGAnythingConfig(parser="docling")` 或 `PARSER=docling` 选择）。MinerU 和 PaddleOCR 遇到这些文件会直接报错，而不是用 LibreOffice 转成 PDF，因为该转换会请求网页引用的远程 URL 并嵌入其引用的本地文件。HTML 按文件扩展名识别：以 Office 扩展名（如 `.doc`、`.xls`）保存的 HTML 内容仍会交给 LibreOffice 转换。Docling 会把同一页内因行内样式变化而拆开的纯文本拼回原段落，保留单词和空格。公式和分页仍会分隔内容块。
 
 ### 多模态元素
 

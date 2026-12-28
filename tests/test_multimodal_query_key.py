@@ -195,3 +195,29 @@ async def test_multimodal_query_ignores_cached_answers_from_before_caption_retry
     assert await query.aquery_with_multimodal("Which city?", content) == "Oslo"
     assert await query.aquery_with_multimodal("Which city?", content) == "Oslo"
     caption.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_multimodal_retrieval_ignores_old_context_and_propagates_errors(
+    caption_query,
+):
+    query, caption = caption_query
+    content = [{"type": "table", "table_body": "city,population\nOslo,700000"}]
+    key = query._generate_multimodal_cache_key(
+        "Which city?", content, "mix", system_prompt=None, only_need_context=True
+    )
+    await query.lightrag.llm_response_cache.upsert({key: {"return": "old context"}})
+    retrieve = AsyncMock(side_effect=["fresh context", RuntimeError("index offline")])
+    query.lightrag.aquery = retrieve
+
+    result = await query.aquery_with_multimodal(
+        "Which city?", content, only_need_context=True
+    )
+    assert result == "fresh context"
+    with pytest.raises(RuntimeError, match="index offline"):
+        await query.aquery_with_multimodal(
+            "Which city?", content, only_need_context=True
+        )
+    assert retrieve.await_count == 2
+    assert "The city is Oslo" in retrieve.await_args.args[0]
+    caption.assert_awaited_once()
