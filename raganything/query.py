@@ -191,6 +191,12 @@ class QueryMixin:
             "version": 2,
             "query": query.strip(),
             "mode": mode,
+            # Both cached answers and retrieval inputs depend on the active prompts.
+            "query_prompts": {
+                key: value
+                for key, value in self._prompt_templates.items()
+                if key.startswith("QUERY_")
+            },
         }
 
         # Normalize multimodal content for stable caching
