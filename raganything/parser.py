@@ -63,6 +63,7 @@ if TYPE_CHECKING:
 
 from raganything.asset_urls import attach_public_media_urls
 from raganything.image_signature import SIGNATURE_BYTES, looks_like_image
+from raganything.parser_paths import parser_output_dir
 from raganything.mineru_content import (
     MineruContentListV2Error,
     convert_mineru_content_list_v2,
@@ -483,10 +484,7 @@ class Parser:
         Returns:
             Path like base_dir/paper_a1b2c3d4/ unique per absolute file path.
         """
-        file_path = Path(file_path).resolve()
-        stem = file_path.stem
-        path_hash = hashlib.md5(str(file_path).encode()).hexdigest()[:8]
-        return Path(base_dir) / f"{stem}_{path_hash}"
+        return parser_output_dir(Path(base_dir), Path(file_path))
 
     @classmethod
     def _libreoffice_command_candidates(cls) -> List[str]:
