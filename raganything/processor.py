@@ -515,8 +515,7 @@ class ProcessorMixin(
             else:
                 # If no multimodal content, mark multimodal processing as complete
                 # This ensures the document status properly reflects completion of all processing
-                self._begin_document_commit()
-                await self._mark_multimodal_processing_complete(doc_id)
+                await self._commit_document(doc_id)
                 self.logger.debug(
                     f"No multimodal content found in document {doc_id}, "
                     "marked multimodal processing as complete",
@@ -1109,8 +1108,7 @@ class ProcessorMixin(
             else:
                 # If no multimodal content, mark multimodal processing as complete
                 # This ensures the document status properly reflects completion of all processing
-                self._begin_document_commit()
-                await self._mark_multimodal_processing_complete(doc_id)
+                await self._commit_document(doc_id)
                 self.logger.debug(
                     f"No multimodal content found in document {doc_id}, marked multimodal processing as complete"
                 )
