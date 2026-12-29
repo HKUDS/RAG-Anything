@@ -1465,3 +1465,160 @@ async def test_a_status_store_that_swallows_errors_deletes_nothing(
         assert await chunk_count(rag, "doc-a") >= 1
     finally:
         await close(rag)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("deleted, survivor", [("doc-b", "doc-a"), ("doc-a", "doc-b")])
+async def test_deleting_one_document_preserves_shared_text(rag, deleted, survivor):
+    try:
+        await rag.insert_content_list(text("alpha"), "a.pdf", doc_id="doc-a")
+        await rag.insert_content_list(text("alpha") + [TABLE], "b.pdf", doc_id="doc-b")
+        store = rag.lightrag.doc_status
+        first = (await store.get_by_id("doc-a"))["chunks_list"]
+        second = (await store.get_by_id("doc-b"))["chunks_list"]
+        shared = set(first).intersection(second)
+        assert shared
+        assert (await rag.adelete_by_doc_id(deleted))["status"] == "success"
+        assert await store.get_by_id(deleted) is None
+        assert await rag.lightrag.full_entities.get_by_id(deleted) is None
+        assert await rag.lightrag.full_relations.get_by_id(deleted) is None
+        await assert_chunks_belong_to(rag, survivor)
+        assert (await rag.adelete_by_doc_id(survivor))["status"] == "success"
+        for chunk_id in shared:
+            assert await rag.lightrag.text_chunks.get_by_id(chunk_id) is None
+            assert await rag.lightrag.chunks_vdb.get_by_id(chunk_id) is None
+    finally:
+        await close(rag)
+
+
+@pytest.mark.asyncio
+async def test_refused_deletion_keeps_shared_links_for_retry(rag, monkeypatch):
+    try:
+        await rag.insert_content_list(text("alpha"), "a.pdf", doc_id="doc-a")
+        await rag.insert_content_list(text("alpha") + [TABLE], "b.pdf", doc_id="doc-b")
+        store = rag.lightrag.doc_status
+        before = await store.get_by_id("doc-b")
+
+        async def busy(*args, **kwargs):
+            return {"status": "not_allowed", "message": "busy"}
+
+        with monkeypatch.context() as patch:
+            patch.setattr(rag.lightrag, "adelete_by_doc_id", busy)
+            assert (await rag.adelete_by_doc_id("doc-b"))["status"] == "not_allowed"
+
+        after = await store.get_by_id("doc-b")
+        assert after["chunks_list"] == before["chunks_list"]
+        assert after["chunks_count"] == before["chunks_count"]
+        assert (await rag.adelete_by_doc_id("doc-a"))["status"] == "success"
+        await assert_chunks_belong_to(rag, "doc-b")
+    finally:
+        await close(rag)
+
+
+@pytest.mark.asyncio
+async def test_deletion_requires_a_complete_list_of_chunk_owners(rag, monkeypatch):
+    try:
+        await rag.insert_content_list(text("alpha"), "a.pdf", doc_id="doc-a")
+        await rag.insert_content_list(text("alpha") + [TABLE], "b.pdf", doc_id="doc-b")
+
+        async def unavailable(*args, **kwargs):
+            raise RuntimeError("status listing unavailable")
+
+        monkeypatch.setattr(rag.lightrag.doc_status, "get_docs_paginated", unavailable)
+        assert (await rag.adelete_by_doc_id("doc-b"))["status"] == "failed"
+        assert await chunk_count(rag, "doc-a") >= 1
+        assert await chunk_count(rag, "doc-b") >= 1
+    finally:
+        await close(rag)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "deleted, expected_path", [("doc-a", "b.pdf"), ("doc-b", "a.pdf")]
+)
+async def test_shared_graph_sources_survive_deletion_and_restart(
+    tmp_path, monkeypatch, deleted, expected_path
+):
+    from lightrag.utils import compute_mdhash_id
+
+    async def extract_pair(prompt, **kwargs):
+        return (
+            "entity<|#|>ALPHA<|#|>organization<|#|>Alpha company.\n"
+            "entity<|#|>BETA<|#|>organization<|#|>Beta company.\n"
+            "relation<|#|>ALPHA<|#|>BETA<|#|>sales<|#|>Alpha sells to Beta.\n"
+            "<|COMPLETE|>"
+        )
+
+    workspace = f"shared-{uuid.uuid4().hex}"
+    rag = make_rag(tmp_path, monkeypatch, extract_pair, workspace)
+    try:
+        for key in ("a", "b"):
+            await rag.insert_content_list(
+                text("alpha"), f"{key}.pdf", doc_id=f"doc-{key}"
+            )
+        assert (await rag.adelete_by_doc_id(deleted))["status"] == "success"
+        await close(rag)
+        rag = make_rag(tmp_path, monkeypatch, extract_pair, workspace)
+        await rag._ensure_lightrag_initialized()
+        db = rag.lightrag
+        graph = db.chunk_entity_relation_graph
+        ent_id = compute_mdhash_id("ALPHA", prefix="ent-")
+        rel_id = compute_mdhash_id("ALPHABETA", prefix="rel-")
+        sources = [
+            await graph.get_node("ALPHA"),
+            await graph.get_edge("ALPHA", "BETA"),
+            await db.entities_vdb.get_by_id(ent_id),
+            await db.relationships_vdb.get_by_id(rel_id),
+        ]
+        assert [row["file_path"] for row in sources] == [expected_path] * 4
+        survivor = "doc-b" if deleted == "doc-a" else "doc-a"
+        assert (await rag.adelete_by_doc_id(survivor))["status"] == "success"
+        assert not await graph.has_node("ALPHA")
+        assert not await graph.has_edge("ALPHA", "BETA")
+        assert not await db.entities_vdb.get_by_id(ent_id)
+        assert not await db.relationships_vdb.get_by_id(rel_id)
+    finally:
+        await close(rag)
+
+
+@pytest.mark.asyncio
+async def test_shared_text_source_refresh_can_be_retried(rag, monkeypatch):
+    from lightrag.constants import GRAPH_FIELD_SEP
+
+    try:
+        for key in ("a", "b", "c"):
+            await rag.insert_content_list(
+                text("alpha"), f"{key}.pdf", doc_id=f"doc-{key}"
+            )
+
+        async def unavailable(*args, **kwargs):
+            raise RuntimeError("entity vector store unavailable")
+
+        with monkeypatch.context() as failure:
+            failure.setattr(rag.lightrag.entities_vdb, "upsert", unavailable)
+            assert (await rag.adelete_by_doc_id("doc-a"))["status"] == "failed"
+        assert await rag.lightrag.doc_status.get_by_id("doc-a") is None
+        assert (await rag.adelete_by_doc_id("doc-a"))["status"] == "success"
+        node = await rag.lightrag.chunk_entity_relation_graph.get_node("ALPHA")
+        assert set(node["file_path"].split(GRAPH_FIELD_SEP)) == {"b.pdf", "c.pdf"}
+        assert await rag.multimodal_status_cache.get_by_id("doc-a") is None
+    finally:
+        await close(rag)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("deleted", ["doc-a", "doc-b"])
+async def test_only_graph_owners_keep_shared_graph_sources(rag, deleted):
+    try:
+        await rag.insert_content_list(text("alpha"), "a.pdf", doc_id="doc-a")
+        await rag.insert_content_list(
+            text("alpha"), "b.pdf", doc_id="doc-b", extract_knowledge_graph=False
+        )
+        survivor = "doc-b" if deleted == "doc-a" else "doc-a"
+        assert (await rag.adelete_by_doc_id(deleted))["status"] == "success"
+        await assert_chunks_belong_to(rag, survivor)
+        assert await has_node(rag, "ALPHA") == (survivor == "doc-a")
+        assert (await rag.adelete_by_doc_id(survivor))["status"] == "success"
+        assert not await has_node(rag, "ALPHA")
+    finally:
+        await close(rag)

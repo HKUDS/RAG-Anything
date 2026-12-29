@@ -1165,6 +1165,8 @@ result = await rag.adelete_by_doc_id(
 print(result["status"], result["media_files_deleted"])
 ```
 
+If two documents contain identical text, `RAGAnything.adelete_by_doc_id` keeps shared text chunks and their vectors for the remaining document. It also updates the source files on graph entities and relationships. If only vector-only documents remain, they keep the text and vectors without inheriting the deleted document’s graph entries. If a source update fails, retry deletion with the same document ID.
+
 Use `RAGAnything.adelete_by_doc_id` when documents share a caption entity. It retains the entity, its vector and references from the surviving documents. The last owner's deletion removes the entity. New multimodal chunks are scoped to their document ID, including identical figures or tables indexed under different document IDs.
 
 For a legacy index, deletion recovers ownership from registered document chunks. If older documents share the same physical caption chunk ID, rebuild those documents from their sources in a fresh workspace before deleting either one. If a shared-caption refresh fails after core deletion, retry the same document ID. Nodes left by deletions that predate this fix require a separate index repair.

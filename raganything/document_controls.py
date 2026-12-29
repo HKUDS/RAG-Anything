@@ -38,6 +38,7 @@ import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
+from copy import copy
 from typing import Any, Awaitable, Callable, TypeVar
 
 from lightrag.exceptions import PipelineCancelledException
@@ -154,7 +155,85 @@ async def release_shared_chunks(
         return None
 
 
-async def _release(lightrag: Any, doc_id: str, owned: set[str]) -> set[str]:
+class _RetainChunks:
+    """Filter physical deletes for this one LightRAG call only."""
+
+    def __init__(self, storage, retained):
+        self.storage = storage
+        self.retained = retained
+
+    def __getattr__(self, name):
+        return getattr(self.storage, name)
+
+    async def delete(self, ids):
+        if removable := set(ids) - self.retained:
+            await self.storage.delete(list(removable))
+
+
+async def delete_with_shared_chunks(
+    lightrag: Any,
+    doc_id: str,
+    delete_llm_cache: bool,
+    before_shared_delete: Callable[[], Awaitable[None]],
+):
+    """Let LightRAG delete only chunks with no surviving document."""
+    # Keep concurrent deletes from choosing an owner that is being removed.
+    async with get_controls(lightrag).releasing:
+        status = lightrag.doc_status
+        record = await status.get_by_id(doc_id)
+        listed = (record or {}).get("chunks_list") or []
+        graph_shared: set[str] = set()
+        shared = await _release(lightrag, doc_id, set(), graph_shared)
+        remaining = [key for key in listed if key not in graph_shared]
+        success = False
+        try:
+            if graph_shared:
+                await before_shared_delete()
+            # When only vector-only documents survive, LightRAG must still see
+            # the chunk ID to drop its graph references. Protect just the text
+            # and vector rows without modifying the live instance's stores.
+            core = lightrag
+            if retained := shared - graph_shared:
+                core = copy(lightrag)
+                core.text_chunks = _RetainChunks(lightrag.text_chunks, retained)
+                core.chunks_vdb = _RetainChunks(lightrag.chunks_vdb, retained)
+            result = await core.adelete_by_doc_id(
+                doc_id, delete_llm_cache=delete_llm_cache
+            )
+            outcome = (
+                result.get("status")
+                if isinstance(result, dict)
+                else getattr(result, "status", None)
+            )
+            success = outcome == "success"
+        finally:
+            # A busy pipeline can refuse deletion. Keep the document's links
+            # for a later attempt without undoing any intervening status update.
+            if graph_shared and not success:
+                current = await status.get_by_id(doc_id)
+                if current and current.get("chunks_list") == remaining:
+                    await status.upsert(
+                        {
+                            doc_id: {
+                                **current,
+                                "chunks_list": listed,
+                                "chunks_count": len(listed),
+                            }
+                        }
+                    )
+                    await status.index_done_callback()
+
+        if success and shared and not remaining:
+            # LightRAG's zero-chunk fast path skips these document indexes.
+            for storage in (lightrag.full_entities, lightrag.full_relations):
+                await storage.delete([doc_id])
+                await storage.index_done_callback()
+        return result
+
+
+async def _release(
+    lightrag: Any, doc_id: str, owned: set[str], graph_shared: set[str] | None = None
+) -> set[str]:
     status = lightrag.doc_status
     record = await status.get_by_id(doc_id)
     listed = (record or {}).get("chunks_list") or []
@@ -185,6 +264,10 @@ async def _release(lightrag: Any, doc_id: str, owned: set[str]) -> set[str]:
             heir = (str(other.get("created_at")), other_id, other.get("file_path"))
             for chunk_id in owned.intersection(other.get("chunks_list") or []):
                 heirs[chunk_id] = min(heirs.get(chunk_id, heir), heir)
+                if graph_shared is not None and not (other.get("metadata") or {}).get(
+                    _VECTOR_ONLY
+                ):
+                    graph_shared.add(chunk_id)
         if page * 200 >= total:
             break
         page += 1
@@ -213,8 +296,9 @@ async def _release(lightrag: Any, doc_id: str, owned: set[str]) -> set[str]:
             await storage.upsert(updates)
             await storage.index_done_callback()
 
-    if record:
-        remaining = [chunk_id for chunk_id in listed if chunk_id not in heirs]
+    released = heirs if graph_shared is None else graph_shared
+    if record and released:
+        remaining = [chunk_id for chunk_id in listed if chunk_id not in released]
         await status.upsert(
             {
                 doc_id: {
