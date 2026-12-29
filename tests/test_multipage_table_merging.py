@@ -333,6 +333,8 @@ def test_same_page_or_unlabelled_tables_remain_separate():
         ("表 1", "續表 2"),
         ("簡明綜合財務狀況表", "簡明綜合現金流量表（續）"),
         ("表 1", "表 1 持續經營"),
+        ("表 1", "表 1 续约成本"),
+        ("表 1", "表 1 业务存续"),
         ("_Table 1_", "Table 2 (continued)"),
         ("Table 1", "_Table 2 (continued)_"),
         ("附Table 1", "附Table 2 (continued)"),
@@ -446,6 +448,41 @@ def test_standalone_continuation_label(field, label):
     (merged,) = merge_continued_tables([first, marker, second])
     assert merged["page_idx_end"] == 1
     assert "| 2 |" in merged["table_body"]
+
+
+@pytest.mark.parametrize(
+    ("first_marker", "next_marker"),
+    [
+        ("表 1 续", "表 1续"),
+        ("表 1（续）", "表 1（续表）"),
+        ("表 1 续上页", "表 1（续上表）"),
+        ("表 1（续1）", "表 1（续2）"),
+        ("表 1（续一）", "表 1（续二）"),
+        ("表 1（续表一）", "表 1（续第 2 页）"),
+    ],
+)
+def test_word_in_caption_keeps_its_own_continuations(first_marker, next_marker):
+    def table(page, caption, row):
+        return {
+            "type": "table",
+            "page_idx": page,
+            "table_caption": [caption],
+            "table_body": f"| Item | USD |\n|---|---|\n{row}",
+        }
+
+    balance = table(0, "合并资产负债表", "| Cash | 90 |")
+    fees = table(1, "表 1 手续费及佣金", "| Fees | 15 |")
+    more = table(2, first_marker, "| Commission | 25 |")
+    total = table(3, next_marker, "| Total | 40 |")
+
+    first, second = merge_continued_tables([balance, fees, more, total])
+
+    assert first == balance
+    assert (second["page_idx"], second["page_idx_end"]) == (1, 3)
+    assert second["table_caption"] == fees["table_caption"]
+    assert second["table_body"] == (
+        fees["table_body"] + "\n| Commission | 25 |\n| Total | 40 |"
+    )
 
 
 def test_consumed_label_constrains_only_its_own_table():

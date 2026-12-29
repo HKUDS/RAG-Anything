@@ -211,7 +211,6 @@ _CONTINUATION_MARKER_RE = re.compile(
     r"|續表(?:\s*\d+(?:[.-]\d+)*[a-z]?)?"
     r"|.*[(（]續[)）]"
     r"|.*[(（]续[)）].*"
-    r"|表\s*\d+.*续.*"
     r")$"
 )
 
@@ -248,7 +247,23 @@ def _is_continuation_caption(text: str) -> bool:
     cleaned = str(text or "").strip()
     if not cleaned or len(cleaned) > 100:
         return False
-    return bool(_CONTINUATION_MARKER_RE.match(cleaned))
+    if _CONTINUATION_MARKER_RE.match(cleaned):
+        return True
+
+    # Look for whole markers after the table number. This admits 表1续
+    # without treating the 续 in 手续费 (fees) or 续约 (renewal) as a marker.
+    number = re.match(r"表\s*\d+(?:[.-]\d+)*[a-z]?", cleaned, re.IGNORECASE)
+    if not number:
+        return False
+    caption = cleaned[number.end() :]
+    if re.search(r"\b(?:续|接续|续[上前]?[表页])\b", caption):
+        return True
+
+    # Numbered continuations include 续1, 续二, 续表三 and 续第 4 页.
+    return any(
+        part.removesuffix("页").isnumeric()
+        for part in re.findall(r"\b续表?(?:第\s*)?(\w+)", caption)
+    )
 
 
 def _is_ignorable_intervening_block(item: Dict[str, Any]) -> bool:
