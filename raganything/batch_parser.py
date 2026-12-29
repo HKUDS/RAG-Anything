@@ -24,6 +24,7 @@ from tqdm import tqdm
 from .batch_inputs import iter_batch_candidates
 from .parse_options import PARSER_CACHE_KWARGS, relevant_parser_kwargs
 from .parser import get_parser
+from .parser_paths import parser_output_dir
 
 
 @dataclass
@@ -239,9 +240,7 @@ class BatchParser:
         provides isolation for files with the same stem. This mirrors the
         collision-avoidance convention used by the built-in parsers.
         """
-        resolved_path = Path(file_path).resolve()
-        path_hash = hashlib.md5(str(resolved_path).encode("utf-8")).hexdigest()[:8]
-        return Path(output_dir) / f"{resolved_path.stem}_{path_hash}"
+        return parser_output_dir(Path(output_dir), Path(file_path))
 
     @staticmethod
     def _manifest_path(output_dir: str) -> Path:

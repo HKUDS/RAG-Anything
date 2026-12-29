@@ -616,6 +616,8 @@ await rag.process_folder_complete(
 )
 ```
 
+BatchParser writes each file to `<output_dir>/<stem>_<path-hash>/`. For long names, it shortens only the stem to fit the filesystem limit and keeps the full eight-character path hash.
+
 For recursive folder ingestion, text and multimodal chunks use the same relative path, so `2023/report.pdf` and `2024/report.pdf` remain distinguishable in retrieval results. In [incremental batch parsing](docs/batch_processing.md#incremental-folder-scans), a file that produces no content blocks is recorded as failed and retried on the next scan.
 
 #### 4. Custom Modal Processors
@@ -632,6 +634,8 @@ class CustomModalProcessor(GenericModalProcessor):
 ```
 
 #### 5. Query Options
+
+When a table uses a footnote to specify units, pass `table_footnote` as a string or list of strings to `aquery_with_multimodal`. For example, pair a revenue value of `42` with `"USD in thousands"`. The table description prompt asks the model to keep the original figures and units. The first query with footnotes after upgrading refreshes the cached answer.
 
 If a media description fails, `aquery_with_multimodal` can still answer from available context. It leaves the partial answer out of the query cache so repeating the query retries the description.
 
