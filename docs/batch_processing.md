@@ -76,6 +76,11 @@ This keeps parser artifacts from being overwritten when different directories
 contain files with the same name, and gives repeated runs for the same input a
 stable output location.
 
+If the directory name would exceed the filesystem component limit, only the
+file stem is shortened. The eight-character hash still uses the full resolved
+input path. Existing macOS directories with long Unicode names remain reusable
+for incremental scans.
+
 When `output_dir` is nested inside a recursively scanned input directory,
 the scan skips that output directory. This also applies to dry runs,
 incremental runs, and `process_folder_complete()`. It still considers files
