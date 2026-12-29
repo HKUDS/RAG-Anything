@@ -169,6 +169,43 @@ def caption_query():
     return query, caption
 
 
+def test_rendered_chart_cache_tracks_only_the_image_processor(tmp_path):
+    chart = tmp_path / "chart.png"
+    chart.write_bytes(b"chart")
+    content = [{"type": "chart", "img_path": chart}]
+    query = QueryMixin()
+    query.modal_processors = {"generic": object()}
+
+    def key():
+        return query._generate_multimodal_cache_key("Describe", content, "mix")
+
+    fallback = key()
+    query.modal_processors["table"] = object()
+    assert key() == fallback
+    query.modal_processors["image"] = object()
+    assert key() != fallback
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("only_need_context", [False, True])
+@pytest.mark.parametrize("enabled_first", [False, True])
+async def test_cache_separates_table_processing_from_raw_fallback(
+    caption_query, only_need_context, enabled_first
+):
+    query, caption = caption_query
+    table = query.modal_processors["table"]
+    content = [{"type": "table", "table_body": "city,population\nOslo,700000"}]
+
+    for enabled in (enabled_first, not enabled_first, enabled_first):
+        query.modal_processors = {"table": table} if enabled else {}
+        result = await query.aquery_with_multimodal(
+            "Which city?", content, only_need_context=only_need_context
+        )
+        assert result == ("Oslo" if enabled else "Uncertain")
+
+    caption.assert_awaited_once()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("only_need_context", [False, True])
 async def test_multimodal_cache_tracks_query_templates(
