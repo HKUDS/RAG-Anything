@@ -41,6 +41,7 @@ import time
 import urllib.parse
 import urllib.request
 import shutil
+import signal
 import sys
 import sysconfig
 from bisect import bisect_left
@@ -78,6 +79,9 @@ _IS_WINDOWS: bool = platform.system() == "Windows"
 _MINERU_REQUIREMENT = "mineru[core]>=3.4.1,<4"
 _MINERU_INSTALL_COMMAND = f'pip install -U "{_MINERU_REQUIREMENT}"'
 _MINERU_FIRST_UNSUPPORTED_MAJOR = 4
+# How long MinerU may take to stop its own server before it is killed. MinerU
+# waits up to 10 seconds for each of its two polite attempts.
+_MINERU_STOP_SECONDS = 30
 # Every MinerU 3.x release declares Requires-Python "<3.14,>=3.10", so the
 # MinerU dependency carries a ``python_version < "3.14"`` marker and newer
 # Pythons get RAG-Anything without MinerU (see _mineru_python_note).
@@ -1531,6 +1535,33 @@ class MineruParser(Parser):
         if temp_dir is not None and temp_dir.exists():
             shutil.rmtree(temp_dir, ignore_errors=True)
 
+    @staticmethod
+    def _stop_mineru_process(process: "subprocess.Popen[str]") -> None:
+        """Stop a running MinerU command together with the server it started.
+
+        MinerU 3.x parses in a ``mineru-api`` child that has its own process
+        group. Killing only the command leaves that child running: until its
+        current work is done on POSIX, and for good on Windows.
+        """
+        if _IS_WINDOWS:
+            subprocess.run(
+                ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                capture_output=True,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+        elif signal.getsignal(signal.SIGINT) == signal.SIG_IGN:
+            # MinerU inherits this (Celery workers, background jobs of a shell
+            # script) and would not react, so do not wait for it.
+            process.kill()
+        else:
+            # As on Ctrl-C, MinerU stops its server before it exits.
+            process.send_signal(signal.SIGINT)
+        try:
+            process.wait(timeout=_MINERU_STOP_SECONDS)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+
     @classmethod
     def _run_mineru_command(
         cls,
@@ -1718,17 +1749,17 @@ class MineruParser(Parser):
                 except Empty:
                     pass
 
-                # Enforce timeout — kill the process and raise if exceeded
+                # Enforce timeout — stop the process and raise if exceeded
                 if timeout is not None and (time.monotonic() - start_time) > timeout:
-                    process.kill()
-                    process.wait()
+                    cls._stop_mineru_process(process)
                     # Give reader threads a moment to drain before raising
                     stdout_thread.join(timeout=1)
                     stderr_thread.join(timeout=1)
                     raise TimeoutError(
                         f"MinerU did not finish within {timeout}s. "
-                        "This often means a model download is stuck due to network issues. "
-                        "Check your internet connection or pre-download the required models."
+                        "A long document may need a higher limit. "
+                        "It can also mean a model download is stuck due to network issues: "
+                        "check your internet connection or pre-download the required models."
                     )
 
                 # Small delay to prevent busy waiting
