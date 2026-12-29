@@ -63,6 +63,16 @@ def test_public_url_encodes_special_path_characters(tmp_path: Path):
     )
 
 
+@pytest.mark.parametrize("suffix", ["?v=2&mode=raw", "#preview", "?v=2#preview"])
+def test_public_url_inserts_asset_before_query_and_fragment(tmp_path, suffix):
+    url = public_url_for_local_path(
+        str(tmp_path / "plot #1.png"),
+        base_url=f"https://cdn.example.com/assets/{suffix}",
+        strip_prefix=str(tmp_path),
+    )
+    assert url == f"https://cdn.example.com/assets/plot%20%231.png{suffix}"
+
+
 def test_attach_respects_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     root = tmp_path / "bundle"
     root.mkdir()
