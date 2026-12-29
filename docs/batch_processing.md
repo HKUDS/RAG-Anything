@@ -408,7 +408,9 @@ chunk and retains `belongs_to` enrichment. Packing is opt-in with
 - Full templated chunks (including neighbor text) are stored for retrieval.
 - Entity extraction runs on **description-only** text packed into
   `chunk_token_size` units, so extract/merge calls scale with caption tokens
-  rather than roughly linearly with image count.
+  rather than roughly linearly with image count. The budget includes the blank lines
+  between descriptions. A single description that exceeds the budget stays
+  intact in its own pack.
 - Packed extraction chunks are stored and tracked for source resolution and deletion.
   They add retrieval candidates and omit `belongs_to` enrichment, so evaluate
   retrieval quality before enabling packing.
