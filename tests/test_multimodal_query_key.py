@@ -170,9 +170,14 @@ def caption_query():
 
 
 @pytest.mark.asyncio
-async def test_multimodal_answer_is_cached_after_caption_recovers(caption_query):
+@pytest.mark.parametrize(
+    "failure", [RuntimeError("temporarily unavailable"), None, "", "  \n"]
+)
+async def test_multimodal_answer_is_cached_after_caption_recovers(
+    caption_query, failure
+):
     query, caption = caption_query
-    caption.side_effect = [RuntimeError("temporarily unavailable"), "The city is Oslo"]
+    caption.side_effect = [failure, "The city is Oslo"]
     content = [{"type": "table", "table_body": "city,population\nOslo,700000"}]
 
     assert await query.aquery_with_multimodal("Which city?", content) == "Uncertain"
