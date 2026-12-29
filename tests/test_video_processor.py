@@ -1,6 +1,5 @@
 """Tests for the VideoModalProcessor."""
 
-import sys
 from dataclasses import dataclass
 from unittest.mock import AsyncMock, MagicMock
 
@@ -46,6 +45,8 @@ def test_video_capture_released_on_decoder_error(monkeypatch, operation):
     monkeypatch.setattr("raganything.modalprocessors_video._load_cv2", lambda: cv2)
 
     if operation == "duration":
+        import sys
+
         scenedetect = MagicMock()
         scenedetect.detect.return_value = []
         monkeypatch.setitem(sys.modules, "scenedetect", scenedetect)
