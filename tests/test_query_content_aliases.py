@@ -130,3 +130,25 @@ async def test_query_enhancement_preserves_parser_content(query, content, expect
     assert descriptions_complete
     assert "Explain this" in result
     assert expected in result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "language,unit_hint",
+    [("en", "Do not rescale"), ("zh", "不要换算"), ("zh-tw", "不要換算")],
+)
+async def test_only_tables_with_notes_request_original_units(
+    query, language, unit_hint
+):
+    from raganything.prompt_manager import prompt_templates_for_language
+
+    query._instance_prompts = prompt_templates_for_language(language)
+    processor = SimpleNamespace(modal_caption_func=AsyncMock(return_value="summary"))
+    table = {"type": "table", "table_body": "Revenue | 42"}
+    await query._describe_table_for_query(processor, table)
+    assert unit_hint not in processor.modal_caption_func.call_args.args[0]
+    table["table_footnote"] = ["USD in thousands", "Net of VAT"]
+    await query._describe_table_for_query(processor, table)
+    prompt = processor.modal_caption_func.call_args.args[0]
+    assert "Revenue | 42" in prompt and "USD in thousands, Net of VAT" in prompt
+    assert unit_hint in prompt

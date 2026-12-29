@@ -371,7 +371,9 @@ PROMPTS["QUERY_IMAGE_ANALYST_SYSTEM"] = (
     "You are a professional image analyst who can accurately describe image content."
 )
 
-PROMPTS["QUERY_TABLE_FOOTNOTES"] = "Footnotes: {table_footnote}"
+PROMPTS["QUERY_TABLE_FOOTNOTES"] = (
+    "Footnotes: {table_footnote}\nKeep the figures and units exactly as printed. Do not rescale the values."
+)
 
 PROMPTS[
     "QUERY_TABLE_ANALYSIS"
