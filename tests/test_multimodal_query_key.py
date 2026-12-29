@@ -170,6 +170,38 @@ def caption_query():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("only_need_context", [False, True])
+async def test_multimodal_cache_tracks_query_templates(
+    caption_query, only_need_context
+):
+    query, caption = caption_query
+    content = [{"type": "table", "table_body": "city,population\nOslo,700000"}]
+    query._instance_prompts = dict(query._prompt_templates.items())
+    query._instance_prompts["QUERY_TABLE_ANALYSIS"] = (
+        "Report the population: {table_data}"
+    )
+
+    def describe(prompt, **kwargs):
+        if prompt.startswith("Identify the city:"):
+            return "The city is Oslo"
+        return "Population: 700000"
+
+    caption.side_effect = describe
+
+    async def ask():
+        return await query.aquery_with_multimodal(
+            "Which city?", content, only_need_context=only_need_context
+        )
+
+    assert await ask() == "Uncertain"
+    query._instance_prompts["QUERY_TABLE_ANALYSIS"] = "Identify the city: {table_data}"
+    assert await ask() == "Oslo"
+    query._instance_prompts["vision_prompt"] = "Unrelated ingestion change"
+    assert await ask() == "Oslo"
+    assert caption.await_count == 2
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "failure", [RuntimeError("temporarily unavailable"), None, "", "  \n"]
 )
