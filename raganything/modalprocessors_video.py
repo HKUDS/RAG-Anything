@@ -267,9 +267,11 @@ class VideoModalProcessor(BaseModalProcessor):
         if not scenes:
             cv2 = _load_cv2()
             cap = cv2.VideoCapture(video_path)
-            total_frames = cap.get(cv2.CAP_PROP_FRAME_COUNT)
-            fps = cap.get(cv2.CAP_PROP_FPS)
-            cap.release()
+            try:
+                total_frames = cap.get(cv2.CAP_PROP_FRAME_COUNT)
+                fps = cap.get(cv2.CAP_PROP_FPS)
+            finally:
+                cap.release()
             if fps > 0:
                 total_duration = total_frames / fps
                 scenes = [(0, total_duration)]
@@ -292,15 +294,16 @@ class VideoModalProcessor(BaseModalProcessor):
         """
         cv2 = _load_cv2()
         cap = cv2.VideoCapture(video_path)
-        fps = cap.get(cv2.CAP_PROP_FPS)
-        if fps <= 0:
-            cap.release()
-            return None
+        try:
+            fps = cap.get(cv2.CAP_PROP_FPS)
+            if fps <= 0:
+                return None
 
-        frame_num = int(timestamp * fps)
-        cap.set(cv2.CAP_PROP_POS_FRAMES, frame_num)
-        ret, frame = cap.read()
-        cap.release()
+            frame_num = int(timestamp * fps)
+            cap.set(cv2.CAP_PROP_POS_FRAMES, frame_num)
+            ret, frame = cap.read()
+        finally:
+            cap.release()
 
         if not ret:
             return None
