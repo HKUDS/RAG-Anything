@@ -758,7 +758,7 @@ class QueryMixin:
         self, processor, content: Dict[str, Any]
     ) -> str:
         """Generate image description for query"""
-        image_path = content.get("img_path")
+        image_path = content.get("img_path") or content.get("image_path")
         captions = normalize_caption_list(
             content.get("image_caption", content.get("img_caption", []))
         )
