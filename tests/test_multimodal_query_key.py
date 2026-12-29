@@ -182,14 +182,26 @@ async def test_multimodal_answer_is_cached_after_caption_recovers(caption_query)
 
 
 @pytest.mark.asyncio
-async def test_multimodal_query_ignores_cached_answers_from_before_caption_retry(
-    caption_query,
+@pytest.mark.parametrize(
+    "fields,old_key",
+    [
+        ({}, "fa5a8841cd829bbd57e8522c1522ec11"),
+        (
+            {"table_footnote": "Population in people"},
+            "a918de8f4377c1202659d3a885d78d69",
+        ),
+    ],
+)
+async def test_multimodal_query_ignores_answers_from_incomplete_descriptions(
+    caption_query, fields, old_key
 ):
     query, caption = caption_query
-    content = [{"type": "table", "table_body": "city,population\nOslo,700000"}]
-    # This is the persisted key for the input above before caption retry handling.
+    content = [
+        {"type": "table", "table_body": "city,population\nOslo,700000", **fields}
+    ]
+    # Persisted keys before caption retry handling and table footnote support.
     await query.lightrag.llm_response_cache.upsert(
-        {"multimodal_query:fa5a8841cd829bbd57e8522c1522ec11": {"return": "Uncertain"}}
+        {f"multimodal_query:{old_key}": {"return": "Uncertain"}}
     )
 
     assert await query.aquery_with_multimodal("Which city?", content) == "Oslo"

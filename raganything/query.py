@@ -198,6 +198,9 @@ class QueryMixin:
         if multimodal_content:
             for item in multimodal_content:
                 if isinstance(item, dict):
+                    if item.get("type") == "table" and item.get("table_footnote"):
+                        # Older descriptions of these tables omitted their units and notes.
+                        cache_data["version"] = 3
                     normalized_item = {}
                     for key, value in item.items():
                         # File contents affect the answer, so use their digest instead
@@ -792,6 +795,12 @@ class QueryMixin:
         """Generate table description for query"""
         table_data = format_table_body(get_table_body(content))
         table_caption = ", ".join(normalize_caption_list(content.get("table_caption")))
+        notes = normalize_caption_list(content.get("table_footnote"))
+        if notes:
+            template = self._prompt_templates.get(
+                "QUERY_TABLE_FOOTNOTES", PROMPTS["QUERY_TABLE_FOOTNOTES"]
+            )
+            table_data += "\n" + template.format(table_footnote=", ".join(notes))
 
         prompt = self._prompt_templates["QUERY_TABLE_ANALYSIS"].format(
             table_data=table_data, table_caption=table_caption

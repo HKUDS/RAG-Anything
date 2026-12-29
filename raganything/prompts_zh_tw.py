@@ -343,6 +343,8 @@ PROMPTS_ZH_TW["QUERY_IMAGE_ANALYST_SYSTEM"] = (
     "你是一位能準確描述圖片內容的專業圖像分析師。"
 )
 
+PROMPTS_ZH_TW["QUERY_TABLE_FOOTNOTES"] = "註腳：{table_footnote}"
+
 PROMPTS_ZH_TW[
     "QUERY_TABLE_ANALYSIS"
 ] = """請分析以下表格數據的主要內容、結構與關鍵資訊：

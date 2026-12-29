@@ -371,6 +371,8 @@ PROMPTS["QUERY_IMAGE_ANALYST_SYSTEM"] = (
     "You are a professional image analyst who can accurately describe image content."
 )
 
+PROMPTS["QUERY_TABLE_FOOTNOTES"] = "Footnotes: {table_footnote}"
+
 PROMPTS[
     "QUERY_TABLE_ANALYSIS"
 ] = """Please analyze the main content, structure, and key information of the following table data:

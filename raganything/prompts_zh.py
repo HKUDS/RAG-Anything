@@ -306,6 +306,8 @@ PROMPTS_ZH["QUERY_IMAGE_ANALYST_SYSTEM"] = (
     "你是一位能准确描述图片内容的专业图像分析师。"
 )
 
+PROMPTS_ZH["QUERY_TABLE_FOOTNOTES"] = "脚注：{table_footnote}"
+
 PROMPTS_ZH["QUERY_TABLE_ANALYSIS"] = """请分析以下表格数据的主要内容、结构和关键信息：
 
 表格数据：

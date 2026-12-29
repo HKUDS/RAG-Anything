@@ -53,6 +53,23 @@ async def test_table_aliases_reach_the_analysis_prompt(query, field):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "notes", ["USD in millions", ["USD in millions", None, " Excludes VAT "]]
+)
+async def test_table_query_keeps_units_and_qualifiers(query, notes):
+    processor = SimpleNamespace(modal_caption_func=AsyncMock(return_value="summary"))
+    await query._describe_table_for_query(
+        processor,
+        {"table_body": "Revenue: 42", "table_footnote": notes},
+    )
+    prompt = processor.modal_caption_func.call_args.args[0]
+    assert "Revenue: 42" in prompt
+    assert "USD in millions" in prompt
+    if isinstance(notes, list):
+        assert "USD in millions, Excludes VAT" in prompt
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("field", ["text", "latex", "equation"])
 async def test_equation_aliases_reach_the_analysis_prompt(query, field):
     processor = SimpleNamespace(
