@@ -58,6 +58,11 @@ CANCELLED_MESSAGE = "Cancelled by user"
 _current: ContextVar["Ingestion | None"] = ContextVar(
     "raganything_ingestion", default=None
 )
+# Document whose pre-run status snapshot is being restored after a cancel;
+# preserve_controls skips re-stamping _VECTOR_ONLY from the aborted run.
+_restoring_doc: ContextVar[str | None] = ContextVar(
+    "raganything_restoring_doc", default=None
+)
 
 
 class DocumentCancelledError(Exception):
@@ -333,7 +338,10 @@ async def is_vector_only(lightrag: Any, doc_id: str | None) -> bool:
     controls = peek_controls(lightrag)
     if not controls or not doc_id:
         return False
-    if any(group.vector_only for group in controls.live(doc_id)):
+    if any(
+        group.vector_only and not group.requested and not group.cancelled
+        for group in controls.live(doc_id)
+    ):
         return True
     status = getattr(lightrag, "doc_status", None)
     record = await status.get_by_id(doc_id) if status is not None else None
@@ -482,11 +490,15 @@ def _install_extraction_hook(lightrag: Any, controls: DocumentControls) -> bool:
             # LightRAG 1.4 replaces metadata even when resetting FAILED to PENDING.
             # Write the flags with the status itself so deletion clears both.
             records = data.copy()
+            restoring = _restoring_doc.get()
             for doc_id, record in data.items():
+                sealed = is_sealed(await status.get_by_id(doc_id))
+                if doc_id == restoring and not sealed:
+                    continue
                 flags = {}
                 if await is_vector_only(lightrag, doc_id):
                     flags[_VECTOR_ONLY] = True
-                if is_sealed(await status.get_by_id(doc_id)):
+                if sealed:
                     # Nothing LightRAG writes later lifts a cancellation.
                     flags[_CANCELLED] = True
                     record = {
@@ -635,7 +647,10 @@ class Ingestion:
             # if it was there before them.
             self.preexisting = writing[0].preexisting
         elif record:
-            self.preexisting = dict(record)
+            snapshot = dict(record)
+            if isinstance(snapshot.get("metadata"), dict):
+                snapshot["metadata"] = dict(snapshot["metadata"])
+            self.preexisting = snapshot
         self.claimed = True
 
     async def failed(
@@ -718,7 +733,11 @@ class Ingestion:
         try:
             status = self.owner.lightrag.doc_status
             if await status.get_by_id(doc_id) != self.preexisting:
-                await status.upsert({doc_id: self.preexisting})
+                token = _restoring_doc.set(doc_id)
+                try:
+                    await status.upsert({doc_id: self.preexisting})
+                finally:
+                    _restoring_doc.reset(token)
                 await status.index_done_callback()
         except Exception as exc:
             self.owner.logger.warning(

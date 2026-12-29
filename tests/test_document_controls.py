@@ -497,6 +497,38 @@ async def test_cancelled_run_of_an_indexed_document_restores_its_status(rag, llm
 
 
 @pytest.mark.asyncio
+async def test_cancelled_vector_only_resubmission_does_not_mark_indexed_doc_vector_only(
+    rag, llm
+):
+    from raganything.document_controls import is_vector_only
+
+    try:
+        await rag.insert_content_list(text("alpha") + [TABLE], "a.pdf", doc_id="doc-a")
+        before = await rag.lightrag.doc_status.get_by_id("doc-a")
+        started, release = llm.state.gate("caption")
+        task = asyncio.create_task(
+            rag.insert_content_list(
+                text("alpha") + [TABLE],
+                "a.pdf",
+                doc_id="doc-a",
+                force_multimodal_reprocess=True,
+                extract_knowledge_graph=False,
+            )
+        )
+        await asyncio.wait_for(started.wait(), 30)
+        assert rag.cancel_document("doc-a") is True
+        with pytest.raises(DocumentCancelledError):
+            await asyncio.wait_for(task, 10)
+        release.set()
+        after = await rag.lightrag.doc_status.get_by_id("doc-a")
+        assert after["status"] == DocStatus.PROCESSED
+        assert after.get("metadata") == before.get("metadata")
+        assert not await is_vector_only(rag.lightrag, "doc-a")
+    finally:
+        await close(rag)
+
+
+@pytest.mark.asyncio
 async def test_cancelled_document_with_shared_text_chunk_is_kept_for_cleanup(rag, llm):
     started, release = llm.state.gate("caption")
     try:
