@@ -735,3 +735,130 @@ async def test_adelete_by_doc_id_handles_lightrag_initialization_failure(tmp_pat
     assert result["media_files_deleted"] is False
     assert doc_id in cache.records
     assert doc_id in lightrag.doc_status.records
+
+
+@pytest.mark.asyncio
+async def test_adelete_by_doc_id_preserves_cache_for_shared_output_dir(tmp_path):
+    """Keep a shared dir cache entry when another owning document is deleted."""
+    output = tmp_path / "output"
+    dir_a = Parser._unique_output_dir(output, tmp_path / "a.pdf").resolve()
+    shared = Parser._unique_output_dir(output, tmp_path / "b.pdf").resolve()
+    for directory in (dir_a, shared):
+        directory.mkdir(parents=True)
+        (directory / "image.png").write_bytes(b"media")
+    lr = FakeLightRAG(
+        doc_status_records={
+            "doc-a": {
+                "file_path": "a.pdf",
+                "metadata": {
+                    "raganything_output_base": str(output),
+                    "raganything_parsed_output_dirs": [str(dir_a), str(shared)],
+                },
+            },
+            "doc-b": {
+                "file_path": "b.pdf",
+                "metadata": {
+                    "raganything_output_base": str(output),
+                    "raganything_parsed_output_dirs": [str(shared)],
+                },
+            },
+        }
+    )
+    cache = InMemoryStorage({"doc-a": {"multimodal_processed": True}})
+    parse_cache = InMemoryStorage(
+        {
+            "cache-a": {"doc_id": "doc-a", "parsed_output_dirs": [str(dir_a)]},
+            "cache-b": {"doc_id": "doc-b", "parsed_output_dirs": [str(shared)]},
+        }
+    )
+    processor = DummyProcessor(lr, cache, tmp_path, parse_cache=parse_cache)
+    result = await processor.adelete_by_doc_id("doc-a", delete_media_files=True)
+    assert result["status"] == "success"
+    assert result["media_files_deleted"] is True
+    assert not dir_a.exists()
+    assert shared.exists()
+    assert "cache-a" not in parse_cache.records
+    assert "cache-b" in parse_cache.records
+
+
+@pytest.mark.asyncio
+async def test_adelete_by_doc_id_preserves_cache_for_skipped_outside_dir(tmp_path):
+    """Keep parse_cache entries for candidate dirs skipped outside output_base."""
+    output = tmp_path / "output"
+    dir_a = Parser._unique_output_dir(output, tmp_path / "a.pdf").resolve()
+    outside = (tmp_path / "outside").resolve()
+    dir_a.mkdir(parents=True)
+    outside.mkdir(parents=True)
+    lr = FakeLightRAG(
+        doc_status_records={
+            "doc-a": {
+                "file_path": "a.pdf",
+                "metadata": {
+                    "raganything_output_base": str(output),
+                    "raganything_parsed_output_dirs": [str(dir_a), str(outside)],
+                },
+            }
+        }
+    )
+    cache = InMemoryStorage({"doc-a": {"multimodal_processed": True}})
+    parse_cache = InMemoryStorage(
+        {
+            "cache-a": {"doc_id": "doc-a", "parsed_output_dirs": [str(dir_a)]},
+            "cache-outside": {
+                "doc_id": "doc-outside",
+                "parsed_output_dirs": [str(outside)],
+            },
+        }
+    )
+    processor = DummyProcessor(lr, cache, tmp_path, parse_cache=parse_cache)
+    result = await processor.adelete_by_doc_id("doc-a", delete_media_files=True)
+    assert result["status"] == "success"
+    assert result["media_files_deleted"] is True
+    assert not dir_a.exists()
+    assert outside.exists()
+    assert "cache-a" not in parse_cache.records
+    assert "cache-outside" in parse_cache.records
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name == "nt", reason="POSIX directory permissions")
+async def test_partial_media_removal_evicts_only_removed_dirs_from_cache(tmp_path):
+    """Evict deleted dir cache entries when another office dir fails removal."""
+    if os.geteuid() == 0:
+        pytest.skip("root can remove files from read-only directories")
+    doc_id = "doc-partial"
+    docx = tmp_path / "deck.docx"
+    output = tmp_path / "output"
+    primary = Parser._unique_output_dir(output, docx).resolve()
+    secondary = Parser._unique_output_dir(output, primary / "deck.pdf").resolve()
+    primary.mkdir(parents=True)
+    secondary.mkdir(parents=True)
+    (secondary / "image.png").write_bytes(b"media")
+    lr = FakeLightRAG(doc_status_records={doc_id: {"file_path": str(docx)}})
+    cache = InMemoryStorage({doc_id: {"multimodal_processed": True}})
+    parse_cache = InMemoryStorage(
+        {
+            "cache-partial": {
+                "doc_id": doc_id,
+                "parsed_output_dirs": [str(primary), str(secondary)],
+            },
+            "cache-secondary": {
+                "doc_id": "doc-other",
+                "parsed_output_dirs": [str(secondary)],
+            },
+        }
+    )
+    processor = DummyProcessor(lr, cache, tmp_path, parse_cache=parse_cache)
+    processor._record_parsed_output_location(doc_id, docx, output)
+    secondary.chmod(0o500)
+    try:
+        result = await processor.adelete_by_doc_id(doc_id, delete_media_files=True)
+        assert result["status"] == "success"
+        assert result["media_files_deleted"] is False
+        assert not primary.exists()
+        assert (secondary / "image.png").exists()
+        assert "cache-partial" not in parse_cache.records
+        assert "cache-secondary" in parse_cache.records
+        assert doc_id in processor._parsed_output_locations
+    finally:
+        secondary.chmod(0o700)

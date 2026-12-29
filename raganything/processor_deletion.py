@@ -382,6 +382,7 @@ class DocumentDeletionMixin:
 
         media_files_deleted = False
         media_cleanup_failed = False
+        removed_dirs: set[str] = set()
         if delete_media_files and candidate_output_dirs:
             for output_base, unique_dir in candidate_output_dirs:
                 if any(
@@ -398,6 +399,7 @@ class DocumentDeletionMixin:
                         and unique_dir.is_dir()
                     ):
                         shutil.rmtree(unique_dir)
+                        removed_dirs.add(str(unique_dir))
                         media_files_deleted = True
                 except Exception as e:
                     media_cleanup_failed = True
@@ -411,11 +413,8 @@ class DocumentDeletionMixin:
                 self._parsed_output_locations.pop(doc_id, None)
 
             parse_cache = getattr(self, "parse_cache", None)
-            if media_files_deleted and parse_cache is not None:
+            if removed_dirs and parse_cache is not None:
                 try:
-                    removed_dirs = {
-                        str(unique_dir) for _, unique_dir in candidate_output_dirs
-                    }
                     stale_keys: list[str] = []
                     for attr_name in ("_data", "entries", "records", "data"):
                         raw_store = getattr(parse_cache, attr_name, None)
