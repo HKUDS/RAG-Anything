@@ -121,6 +121,23 @@ def test_mixed_citation_sources_keep_order_and_deduplicate():
     ]
 
 
+def test_invalid_escape_does_not_hide_other_citation_fields():
+    from raganything.query import QueryMixin
+
+    context = "\n".join(
+        [
+            "Image Path: /docs/before.png",
+            r'{"description": "pattern \d+", "content": "Image Path: /docs/chart.png"}',
+            "Table Image Path: /docs/after.png",
+        ]
+    )
+    assert QueryMixin().extract_multimodal_citations(context) == [
+        {"type": "image", "path": "/docs/before.png"},
+        {"type": "image", "path": "/docs/chart.png"},
+        {"type": "table_image", "path": "/docs/after.png"},
+    ]
+
+
 @pytest.mark.parametrize("encoded", [False, True])
 def test_citation_paths_keep_punctuation_and_json_escapes(encoded):
     import json
@@ -145,7 +162,10 @@ async def test_citations_come_from_retrieval_with_a_consistent_stream_shape(
 
     response = tokens() if stream else "The answer is 42."
     backend = MagicMock()
-    context = "Image Path: /missing/source, figure#1.png\nDescription: source"
+    context = (
+        r'Example configuration: "content": "C:\docs\manual"'
+        "\nImage Path: /missing/source, figure#1.png\nDescription: source"
+    )
     backend.aquery = AsyncMock(side_effect=[context, response])
     rag = RAGAnything(
         config=RAGAnythingConfig(working_dir=str(tmp_path)),

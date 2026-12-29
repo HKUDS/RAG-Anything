@@ -25,7 +25,7 @@ def query_harness():
     query.vision_model_func = None
     query._ensure_lightrag_initialized = AsyncMock(return_value={"success": True})
     query._process_multimodal_query_content = AsyncMock(
-        return_value="enhanced question"
+        return_value=("enhanced question", True)
     )
     return query, cache
 
@@ -88,6 +88,19 @@ async def test_disabled_cache_skips_media_fingerprinting_and_flush(query_harness
     assert await query.aquery_with_multimodal("question", content) == "answer"
     query._fingerprint_local_file.assert_not_called()
     cache.get_by_id.assert_not_awaited()
+    cache.upsert.assert_not_awaited()
+    cache.index_done_callback.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_incomplete_descriptions_skip_cache_write_and_flush(query_harness):
+    query, cache = query_harness
+    query._process_multimodal_query_content.return_value = ("partial question", False)
+    query.lightrag.aquery.return_value = "partial answer"
+
+    result = await query.aquery_with_multimodal("question", [{"type": "table"}])
+
+    assert result == "partial answer"
     cache.upsert.assert_not_awaited()
     cache.index_done_callback.assert_not_awaited()
 

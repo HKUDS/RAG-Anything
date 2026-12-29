@@ -21,8 +21,10 @@ import time
 
 from tqdm import tqdm
 
+from .batch_inputs import iter_batch_candidates
 from .parse_options import PARSER_CACHE_KWARGS, relevant_parser_kwargs
 from .parser import get_parser
+from .parser_paths import parser_output_dir
 
 
 @dataclass
@@ -85,8 +87,10 @@ class BatchParser:
             max_workers: Maximum number of parallel workers (at least 1)
             show_progress: Whether to show progress bars
             timeout_per_file: Per-worker time limit in seconds, measured from
-                when a worker starts a file. An over-limit parse is marked failed
-                but its running thread is not forcibly stopped.
+                when a worker starts a file. An over-limit parse is marked failed.
+                MinerU is stopped at the limit unless ``timeout`` is passed to
+                the batch call; the other parsers run in the worker thread,
+                which cannot be stopped.
             skip_installation_check: Skip parser installation check (useful for testing)
         """
         # ThreadPoolExecutor rejects these only once a batch runs, where the
@@ -133,12 +137,19 @@ class BatchParser:
     def filter_supported_files(
         self, file_paths: List[str], recursive: bool = True
     ) -> List[str]:
+        """Filter explicit file and directory inputs by supported extensions."""
+        return self._filter_supported_files(file_paths, recursive)
+
+    def _filter_supported_files(
+        self, file_paths: List[str], recursive: bool, output_dir: Path | None = None
+    ) -> List[str]:
         """
         Filter file paths to only include supported file types
 
         Args:
             file_paths: List of file paths or directories
             recursive: Whether to search directories recursively
+            output_dir: Skip this directory when discovered inside an input directory
 
         Returns:
             List of supported file paths
@@ -163,22 +174,12 @@ class BatchParser:
                     self.logger.warning(f"Unsupported file type: {path}")
 
             elif path.is_dir():
-                if recursive:
-                    # Recursively find all files
-                    for file_path in path.rglob("*"):
-                        if (
-                            file_path.is_file()
-                            and file_path.suffix.lower() in supported_extensions
-                        ):
-                            add_supported_file(file_path)
-                else:
-                    # Only files in the directory (not subdirectories)
-                    for file_path in path.glob("*"):
-                        if (
-                            file_path.is_file()
-                            and file_path.suffix.lower() in supported_extensions
-                        ):
-                            add_supported_file(file_path)
+                for file_path in iter_batch_candidates(path, recursive, output_dir):
+                    if (
+                        file_path.is_file()
+                        and file_path.suffix.lower() in supported_extensions
+                    ):
+                        add_supported_file(file_path)
 
             else:
                 self.logger.warning(f"Path does not exist: {path}")
@@ -241,9 +242,7 @@ class BatchParser:
         provides isolation for files with the same stem. This mirrors the
         collision-avoidance convention used by the built-in parsers.
         """
-        resolved_path = Path(file_path).resolve()
-        path_hash = hashlib.md5(str(resolved_path).encode("utf-8")).hexdigest()[:8]
-        return Path(output_dir) / f"{resolved_path.stem}_{path_hash}"
+        return parser_output_dir(Path(output_dir), Path(file_path))
 
     @staticmethod
     def _manifest_path(output_dir: str) -> Path:
@@ -455,8 +454,17 @@ class BatchParser:
         """
         start_time = time.time()
 
-        # Filter to supported files
-        supported_files = self.filter_supported_files(file_paths, recursive)
+        # Subclasses can supply their own discovery using the public two-argument hook.
+        filter_files = self.filter_supported_files
+        if (
+            getattr(filter_files, "__func__", None)
+            is BatchParser.filter_supported_files
+        ):
+            supported_files = self._filter_supported_files(
+                file_paths, recursive, Path(output_dir)
+            )
+        else:
+            supported_files = filter_files(file_paths, recursive)
 
         if not supported_files:
             self.logger.warning("No supported files found to process")
@@ -476,6 +484,7 @@ class BatchParser:
         manifest: Dict[str, Dict[str, object]] = {}
         signatures: Dict[str, Dict[str, object]] = {}
         files_to_process = supported_files
+        invalidated = False
         if incremental:
             parse_config = self._parse_config_signature(parse_method, kwargs)
             manifest = self._load_incremental_manifest(output_dir)
@@ -483,7 +492,10 @@ class BatchParser:
             # was cleaned up, the old input signature cannot justify reuse.
             for file_path in supported_files:
                 if not self._file_output_dir(output_dir, file_path).is_dir():
-                    manifest.pop(str(Path(file_path).resolve()), None)
+                    key = str(Path(file_path).resolve())
+                    if key in manifest:
+                        del manifest[key]
+                        invalidated = True
             files_to_process, skipped_files, signatures = (
                 self._filter_incremental_files(supported_files, manifest, parse_config)
             )
@@ -513,18 +525,26 @@ class BatchParser:
         output_path.mkdir(parents=True, exist_ok=True)
 
         if not incremental:
-            # These parses overwrite the same artifacts as incremental runs.
-            # Retire their old signatures before any worker can replace output,
-            # including when a parse fails after writing partial results.
             manifest = self._load_incremental_manifest(output_dir)
-            invalidated = False
-            for file_path in files_to_process:
-                key = str(Path(file_path).resolve())
-                if key in manifest:
-                    del manifest[key]
-                    invalidated = True
-            if invalidated:
-                self._save_incremental_manifest(output_dir, manifest)
+
+        # A worker can replace output before the final manifest write. Retire
+        # the old signatures first so an interrupted reparse cannot reuse them.
+        for file_path in files_to_process:
+            key = str(Path(file_path).resolve())
+            if key in manifest:
+                del manifest[key]
+                invalidated = True
+        if invalidated:
+            self._save_incremental_manifest(output_dir, manifest)
+
+        # MinerU is a separate process that can be stopped at the limit. Added
+        # after the incremental digest, which must not depend on the limit.
+        parser_kwargs = dict(kwargs)
+        if (
+            self.timeout_per_file is not None
+            and (self.parser_type or "mineru").strip().lower() == "mineru"
+        ):
+            parser_kwargs.setdefault("timeout", self.timeout_per_file)
 
         # Process files in parallel
         successful_files = []
@@ -558,7 +578,7 @@ class BatchParser:
                         started_at[file_path] = started
                     started_events[file_path].set()
                     result = self.process_single_file(
-                        file_path, output_dir, parse_method, **kwargs
+                        file_path, output_dir, parse_method, **parser_kwargs
                     )
                     if (
                         self.timeout_per_file is not None

@@ -304,6 +304,16 @@ class AudioModalProcessor(BaseModalProcessor):
                     return [{"start": 0.0, "end": float(duration), "text": text}]
                 return []
 
+        # A custom ASR callable may return just one timed utterance.
+        if (
+            isinstance(raw_result, dict)
+            and "start" in raw_result
+            and "text" in raw_result
+        ):
+            raw_result = [raw_result]
+        elif hasattr(raw_result, "start") and hasattr(raw_result, "text"):
+            raw_result = [raw_result]
+
         segments: List[Dict[str, Any]] = []
         for item in raw_result:
             if isinstance(item, dict):
@@ -542,16 +552,17 @@ class AudioModalProcessor(BaseModalProcessor):
     async def _transcribe_for_ingest(self, audio_path: str) -> List[Dict[str, Any]]:
         """Transcribe for ingestion, marking ASR failures as ``ModalCaptionError``.
 
-        A missing file is permanent and keeps its own error. Any other failure
+        A missing audio source keeps its own error. Any other failure
         (timeout, rate limit, unreachable endpoint) is a failed model call, so
         the item must stay unprocessed and retryable instead of being indexed
         as its raw dict.
         """
         try:
             return await self.atranscribe(audio_path)
-        except FileNotFoundError:
-            raise
         except Exception as exc:
+            # ASR can also fail to find its own model or executable.
+            if isinstance(exc, FileNotFoundError) and not Path(audio_path).is_file():
+                raise
             raise ModalCaptionError(
                 f"{type(self).__name__} transcription failed: {exc}"
             ) from exc
@@ -579,8 +590,11 @@ class AudioModalProcessor(BaseModalProcessor):
     ) -> List[List[Dict[str, Any]]]:
         """Group ordered segments into windows bounded by the chunk token budget.
 
-        Segments are never split mid-utterance, so timestamp alignment is kept.
-        A single oversized segment becomes its own window.
+        Segments that fit the budget are never split mid-utterance. A segment
+        larger than the budget (for example a plain-text transcript, which
+        arrives as one segment covering the whole recording) is split into
+        budget-sized pieces that keep the segment's own start and end, so no
+        window exceeds the budget and every piece stays inside its time range.
         """
         if not segments:
             return []
@@ -590,7 +604,17 @@ class AudioModalProcessor(BaseModalProcessor):
         current: List[Dict[str, Any]] = []
         current_tokens = 0
 
+        pieces: List[Dict[str, Any]] = []
         for seg in segments:
+            if self._count_tokens(seg["text"]) <= budget:
+                pieces.append(seg)
+                continue
+            pieces.extend(
+                {**seg, "text": text}
+                for text in self._split_text_by_tokens(seg["text"], budget)
+            )
+
+        for seg in pieces:
             seg_tokens = self._count_tokens(seg["text"])
             if current and current_tokens + seg_tokens > budget:
                 windows.append(current)
@@ -602,6 +626,38 @@ class AudioModalProcessor(BaseModalProcessor):
         if current:
             windows.append(current)
         return windows
+
+    def _split_text_by_tokens(self, text: str, budget: int) -> List[str]:
+        """Split ``text`` into consecutive pieces of at most ``budget`` tokens.
+
+        Each cut is placed at the last whitespace or sentence punctuation in
+        the second half of the longest prefix that fits, so words stay whole
+        where possible; text without such boundaries (e.g. CJK without
+        punctuation) is cut at the longest fitting prefix.
+        """
+        pieces: List[str] = []
+        rest = text.strip()
+        while rest and self._count_tokens(rest) > budget:
+            # Longest prefix that fits the budget (at least one character).
+            low, high = 1, len(rest)
+            while low < high:
+                mid = (low + high + 1) // 2
+                if self._count_tokens(rest[:mid]) <= budget:
+                    low = mid
+                else:
+                    high = mid - 1
+            cut = low
+            for index in range(low - 1, low // 2, -1):
+                if rest[index].isspace() or rest[index] in ".!?;,。！？；，":
+                    cut = index + 1
+                    break
+            piece = rest[:cut].strip()
+            if piece:
+                pieces.append(piece)
+            rest = rest[cut:].strip()
+        if rest:
+            pieces.append(rest)
+        return pieces
 
     async def generate_description_only(
         self,

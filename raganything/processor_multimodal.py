@@ -69,7 +69,7 @@ class MultimodalIngestMixin:
                 doc_id=doc_id,
             )
 
-        init_result = await self._ensure_lightrag_initialized()
+        init_result = await self._ensure_lightrag_initialized(require_parser=False)
         if not init_result or not init_result.get("success"):
             self.logger.error(
                 "LightRAG initialization failed; skipping multimodal processing"
@@ -83,33 +83,29 @@ class MultimodalIngestMixin:
         else:
             try:
                 existing_doc_status = await self.lightrag.doc_status.get_by_id(doc_id)
-                if existing_doc_status:
-                    multimodal_processed = await self._get_multimodal_processed_flag(
+                multimodal_processed = (
+                    existing_doc_status
+                    and await self._get_multimodal_processed_flag(
                         doc_id, existing_doc_status
                     )
-
-                    if multimodal_processed:
-                        self.logger.info(
-                            f"Document {doc_id} multimodal content is already processed"
-                        )
-                        if existing_doc_status.get("status") == DocStatus.HANDLING:
-                            self._begin_document_commit()
-                            await self._mark_multimodal_processing_complete(doc_id)
-                        return
-
-                    doc_status = existing_doc_status.get("status", "")
-                    if doc_status == DocStatus.PROCESSED and not multimodal_processed:
-                        self.logger.info(
-                            f"Document {doc_id} text processing is complete, but multimodal content still needs processing"
-                        )
-                    elif doc_status == DocStatus.PROCESSED and multimodal_processed:
-                        self.logger.info(
-                            f"Document {doc_id} is fully processed (text + multimodal)"
-                        )
-                        return
-
+                )
             except Exception as e:
                 self.logger.debug(f"Error checking document status for {doc_id}: {e}")
+            else:
+                if multimodal_processed:
+                    self.logger.info(
+                        f"Document {doc_id} multimodal content is already processed"
+                    )
+                    if existing_doc_status.get("status") == DocStatus.HANDLING:
+                        await self._commit_document(doc_id)
+                    return
+                if (
+                    existing_doc_status
+                    and existing_doc_status.get("status") == DocStatus.PROCESSED
+                ):
+                    self.logger.info(
+                        f"Document {doc_id} text processing is complete, but multimodal content still needs processing"
+                    )
 
         log_message = "Starting multimodal content processing..."
         self.logger.info(log_message)
@@ -122,27 +118,6 @@ class MultimodalIngestMixin:
             await self._process_multimodal_content_batch_type_aware(
                 multimodal_items=multimodal_items, file_path=file_path, doc_id=doc_id
             )
-
-            self._begin_document_commit()
-            await self._mark_multimodal_processing_complete(doc_id)
-
-            log_message = "Multimodal content processing complete"
-            self.logger.info(log_message)
-            if pipeline_status_lock and pipeline_status:
-                async with pipeline_status_lock:
-                    pipeline_status["latest_message"] = log_message
-                    pipeline_status["history_messages"].append(log_message)
-
-            if callback_manager is not None:
-                duration = time.time() - mm_start_time
-                callback_manager.dispatch(
-                    "on_multimodal_complete",
-                    file_path=file_path,
-                    processed_count=len(multimodal_items),
-                    duration_seconds=duration,
-                    doc_id=doc_id,
-                )
-
         except DocumentCancelledError:
             raise
         except ModalCaptionError as error:
@@ -169,10 +144,30 @@ class MultimodalIngestMixin:
             finally:
                 skip_kg_for.reset(token)
 
-            self._begin_document_commit()
-            await self._mark_multimodal_processing_complete(doc_id)
+        # Both paths have stored their chunks. A failed status write must reach
+        # the ingestion's error handler without running the processors again.
+        await self._commit_document(doc_id)
+
+        log_message = "Multimodal content processing complete"
+        self.logger.info(log_message)
+        if pipeline_status_lock and pipeline_status:
+            async with pipeline_status_lock:
+                pipeline_status["latest_message"] = log_message
+                pipeline_status["history_messages"].append(log_message)
+
+        if callback_manager is not None:
+            callback_manager.dispatch(
+                "on_multimodal_complete",
+                file_path=file_path,
+                processed_count=len(multimodal_items),
+                duration_seconds=time.time() - mm_start_time,
+                doc_id=doc_id,
+            )
 
     async def _mark_multimodal_failed(self, doc_id, file_path, error):
+        ingestion = self._current_ingestion(doc_id)
+        if ingestion is not None and await ingestion.wanted_elsewhere():
+            return
         current = await self.lightrag.doc_status.get_by_id(doc_id)
         updates = {
             "status": DocStatus.FAILED,
@@ -307,8 +302,6 @@ class MultimodalIngestMixin:
             ) from first_error
 
         self.logger.info("Individual multimodal content processing complete")
-        self._begin_document_commit()
-        await self._mark_multimodal_processing_complete(doc_id)
 
     def _modal_description_only_text(self, data: dict[str, Any]) -> str:
         """Build compact KG-extraction text for one multimodal item."""

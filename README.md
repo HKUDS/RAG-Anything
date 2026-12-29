@@ -603,6 +603,8 @@ if __name__ == "__main__":
 
 #### 3. Batch Processing
 
+When using MinerU, batch parsing inherits `mineru_backend`, `mineru_vlm_url` and `mineru_source` from the configuration. Explicit call arguments take precedence. Recursive scans skip a nested output directory so generated files stay out of the next batch.
+
 ```python
 # Process multiple documents
 await rag.process_folder_complete(
@@ -613,6 +615,10 @@ await rag.process_folder_complete(
     max_workers=4
 )
 ```
+
+BatchParser writes each file to `<output_dir>/<stem>_<path-hash>/`. For long names, it shortens only the stem to fit the filesystem limit and keeps the full eight-character path hash.
+
+By default, `BatchParser` stops MinerU after 300 seconds per file. For large files or first-time model downloads, raise the limit with `BatchParser(timeout_per_file=900)`. See [batch timeouts](docs/batch_processing.md) for per-call overrides. This limit does not apply to `process_folder_complete()`.
 
 For recursive folder ingestion, text and multimodal chunks use the same relative path, so `2023/report.pdf` and `2024/report.pdf` remain distinguishable in retrieval results. In [incremental batch parsing](docs/batch_processing.md#incremental-folder-scans), a file that produces no content blocks is recorded as failed and retried on the next scan.
 
@@ -630,6 +636,14 @@ class CustomModalProcessor(GenericModalProcessor):
 ```
 
 #### 5. Query Options
+
+When a table uses a footnote to specify units, pass `table_footnote` as a string or list of strings to `aquery_with_multimodal`. For example, pair a revenue value of `42` with `"USD in thousands"`. The table description prompt asks the model to keep the original figures and units.
+
+Image queries accept `image_path` as an alias for `img_path`. A nonempty `img_path` takes precedence. Multimodal queries now include the active `QUERY_*` templates in the cache key. Repeating a query after upgrading or editing these templates may call the model again.
+
+If a media description fails or comes back blank, `aquery_with_multimodal` can still answer from available context. It leaves the partial answer out of the query cache so repeating the query retries the description.
+
+For retrieval modes, `aquery_with_multimodal` reads the current index on every `only_need_context=True` or `only_need_prompt=True` request. With caching enabled, it can reuse the media description across requests with the same inputs and options.
 
 RAG-Anything provides three types of query methods:
 
@@ -840,7 +854,9 @@ if __name__ == "__main__":
 
 #### 7. Direct Content List Insertion
 
-For scenarios where you already have a pre-parsed content list (e.g., from external parsers or previous processing), you can directly insert it into RAGAnything without document parsing:
+Use `insert_content_list` to index pre-parsed blocks without installing the document parser. You still need the models used by those blocks. Failures during text insertion or multimodal processing trigger `on_document_error`. If the final status write fails, the call raises so you can retry.
+
+For audio, a custom transcription callback can return a single timestamped segment or a list of segments. When a transcript exceeds the chunk budget, each split keeps its source segment's time range. If a transcription dependency is missing, restore it and retry ingestion.
 
 ```python
 import asyncio
@@ -1127,6 +1143,9 @@ other document so search results cite the correct file. A retained cancellation
 record stays failed with `Cancelled by user` across restarts. You can explicitly
 delete it or submit the file again.
 
+If two submissions share a `doc_id` and one fails, that caller receives the
+error. The document stays complete if the other submission succeeds.
+
 #### 9. Deleting Documents
 
 Use `adelete_by_doc_id` to perform a cascading deletion of a document across both LightRAG and RAG-Anything. Core graph, vector, and document-status deletion is delegated to `LightRAG.adelete_by_doc_id` first; RAG-Anything's internal multimodal completion cache, pre-registration placeholder (`doc-pre-<file_name>`), and optional parsed output directory on disk are cleaned up only after core deletion succeeds:
@@ -1145,6 +1164,8 @@ result = await rag.adelete_by_doc_id(
 )
 print(result["status"], result["media_files_deleted"])
 ```
+
+If two documents contain identical text, `RAGAnything.adelete_by_doc_id` keeps shared text chunks and their vectors for the remaining document. It also updates the source files on graph entities and relationships. If only vector-only documents remain, they keep the text and vectors without inheriting the deleted document’s graph entries. If a source update fails, retry deletion with the same document ID.
 
 Use `RAGAnything.adelete_by_doc_id` when documents share a caption entity. It retains the entity, its vector and references from the surviving documents. The last owner's deletion removes the entity. New multimodal chunks are scoped to their document ID, including identical figures or tables indexed under different document IDs.
 
@@ -1394,7 +1415,7 @@ The [Ollama example](examples/ollama_integration_example.py) accepts `--multimod
 - **Office Documents** - DOC, DOCX, PPT, PPTX, XLS, XLSX
 - **Images** - JPG, PNG, BMP, TIFF, GIF, WebP
 - **Text Files** - TXT, MD
-- **HTML** - HTML, HTM, XHTML (Docling parser only: install it with `pip install docling` and select it with `RAGAnythingConfig(parser="docling")` or `PARSER=docling`). MinerU and PaddleOCR raise an error for these files instead of converting them to PDF with LibreOffice, because that conversion fetches remote URLs and embeds local files referenced by the page. HTML is recognised by file extension: HTML content saved under an Office extension (for example `.doc` or `.xls`) is still converted by LibreOffice
+- **HTML** - HTML, HTM, XHTML (Docling parser only: install it with `pip install docling` and select it with `RAGAnythingConfig(parser="docling")` or `PARSER=docling`). MinerU and PaddleOCR raise an error for these files instead of converting them to PDF with LibreOffice, because that conversion fetches remote URLs and embeds local files referenced by the page. HTML is recognised by file extension: HTML content saved under an Office extension (for example `.doc` or `.xls`) is still converted by LibreOffice. Docling joins inline text runs on the same page, so a change in formatting within a word no longer splits the paragraph. Equations and page breaks still separate blocks.
 
 ### Multimodal Elements
 

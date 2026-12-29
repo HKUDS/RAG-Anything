@@ -10,9 +10,11 @@ from pathlib import Path
 from typing import List, Dict, Any, Optional, TYPE_CHECKING
 import time
 
+from .batch_inputs import iter_batch_candidates
 from .batch_parser import BatchParser, BatchProcessingResult
 from .base import DocStatus
 from .document_controls import DocumentCancelledError
+from .parse_options import apply_mineru_config_defaults
 
 if TYPE_CHECKING:
     from .config import RAGAnythingConfig
@@ -97,9 +99,8 @@ class BatchMixin:
             ext.lower() if ext.startswith(".") else f".{ext.lower()}"
             for ext in file_extensions
         }
-        candidates = (
-            folder_path_obj.rglob("*") if recursive else folder_path_obj.glob("*")
-        )
+        output_path = Path(output_dir)
+        candidates = iter_batch_candidates(folder_path_obj, recursive, output_path)
         files_to_process = [
             path
             for path in candidates
@@ -115,7 +116,6 @@ class BatchMixin:
         )
 
         # Create output directory if it doesn't exist
-        output_path = Path(output_dir)
         output_path.mkdir(parents=True, exist_ok=True)
 
         # Process files with controlled concurrency
@@ -193,9 +193,13 @@ class BatchMixin:
         # Process results
         successful_files = []
         failed_files = []
-        for result in results:
-            if isinstance(result, Exception):
-                failed_files.append(("unknown", str(result)))
+        for path, result in zip(files_to_process, results):
+            # gather returns a cancelled child here. Cancelling the folder
+            # itself still raises at the await above.
+            if isinstance(result, asyncio.CancelledError):
+                failed_files.append((str(path), "cancelled"))
+            elif isinstance(result, Exception):
+                failed_files.append((str(path), str(result)))
             else:
                 success, file_path, error = result
                 if success:
@@ -262,7 +266,7 @@ class BatchMixin:
             skip_installation_check=True,  # Skip installation check for better UX
         )
 
-        # Process batch
+        apply_mineru_config_defaults(self.config, kwargs)
         return batch_parser.process_batch(
             file_paths=file_paths,
             output_dir=output_dir,
@@ -317,7 +321,7 @@ class BatchMixin:
             skip_installation_check=True,  # Skip installation check for better UX
         )
 
-        # Process batch asynchronously
+        apply_mineru_config_defaults(self.config, kwargs)
         return await batch_parser.process_batch_async(
             file_paths=file_paths,
             output_dir=output_dir,

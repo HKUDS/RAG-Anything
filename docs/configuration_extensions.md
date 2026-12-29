@@ -118,6 +118,7 @@ after the model recovers.
 `merge_continued_tables=True` (`MERGE_CONTINUED_TABLES=true`) opts into merging
 adjacent-page table fragments with matching columns and an explicit continuation
 caption/label. Same-page, unlabelled and conflicting numbered tables stay separate.
+If either fragment contains nested HTML tables, both fragments stay separate to preserve the inner rows and surrounding cells.
 Traditional Chinese continuation labels such as `續表 1` and `財務狀況表（續）` are recognized. A different title before `（續）` keeps the tables separate.
 The result retains `page_idx`, `page_idx_end` and source images in `table_img_paths`.
 Changing this setting invalidates the parse cache. The default is `False`.
@@ -205,7 +206,8 @@ optional CPU batch image.
 可重新提交文档。
 
 跨页表格合并默认关闭。启用后只合并相邻页、有明确续表标记且列数匹配的表格，
-保留起止页码及各页图片路径。同页表格、无标记表格和编号冲突的表格不会合并；
+保留起止页码及各页图片路径。同页表格、无标记表格和编号冲突的表格不会合并。
+任一片段中含有嵌套 HTML 表格时，两个片段会保持独立，以保留内层表格和外层单元格的内容。
 支持繁体中文续表标记，例如 `續表 1` 和 `財務狀況表（續）`。如果 `（續）` 前的表名和上一页不同，两个表会保持独立。
 切换开关会使原解析缓存失效。
 

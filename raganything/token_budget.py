@@ -85,6 +85,11 @@ def strip_html_comments(body: str) -> str:
 def truncate_table(body, budget, count_tokens):
     if budget <= 0 or count_tokens(body) <= budget:
         return body
+    # Padding around a pipe table is neither its header nor a data row.
+    # Keep the original whitespace for plain text and under-budget inputs.
+    stripped = body.strip(" \t\r\n")
+    if stripped.startswith("|") and stripped.endswith("|"):
+        body = stripped
     # A commented-out row would become visible when rebuilt without its
     # surrounding comment. Ignore it before counting tables or finding rows.
     html = strip_html_comments(body)

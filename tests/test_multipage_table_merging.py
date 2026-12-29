@@ -20,6 +20,26 @@ class TestMergeContinuedTables:
         ]
         assert merge_continued_tables(single) == single
 
+    @pytest.mark.parametrize("nested_page", [0, 1])
+    def test_nested_html_rows_stay_with_their_parent(self, nested_page):
+        tables = []
+        for page in range(2):
+            nested = "<TABLE><tr><td>detail</td></tr></TABLE>"
+            detail = nested if page == nested_page else ""
+            tables.append(
+                {
+                    "type": "table",
+                    "page_idx": page,
+                    "table_caption": ["Continued"] if page else [],
+                    "table_body": (
+                        "<table><tr><th>Month</th></tr>"
+                        f"<tr><td>{page}{detail} subtotal</td></tr></table>"
+                    ),
+                }
+            )
+
+        assert merge_continued_tables(tables) == tables
+
     def test_continuation_follows_all_html_row_groups(self):
         header = "<thead><tr><th>Month</th></tr></thead>"
         first = "<tbody><tr><td>January</td></tr></tbody>"
@@ -44,12 +64,18 @@ class TestMergeContinuedTables:
         assert body.count("Month") == 1
         assert body.index("January") < body.index("February") < body.index("March")
 
-    def test_html_continuation_ignores_commented_rows_and_closing_tags(self):
+    @pytest.mark.parametrize(
+        "hidden",
+        [
+            "<!-- old row\n<tr><td>obsolete</td></tr> -->",
+            "<!-- <table><tr><td>obsolete</td></tr></table> -->",
+        ],
+    )
+    def test_html_continuation_ignores_commented_rows_and_closing_tags(self, hidden):
         header = "<tr><th>Month</th></tr>"
         first = "<tr><td>January</td></tr>"
         second = '<tr><td title="HTML begins with <!--">February</td></tr>'
         third = "<tr><td>March</td></tr>"
-        hidden = "<!-- old row\n<tr><td>obsolete</td></tr> -->"
         tables = [
             {
                 "type": "table",
@@ -73,6 +99,37 @@ class TestMergeContinuedTables:
         assert second in body
         assert body.index("January") < body.index("February") < body.index("March")
         assert body.index("March") < body.index("</tbody>")
+
+    def test_commented_table_does_not_promote_a_cell_example_to_a_table(self):
+        example = "<table><tr><td>sample</td></tr></table>"
+        tables = [
+            {
+                "type": "table",
+                "page_idx": page,
+                "table_caption": ["Continued"] if page else [],
+                "table_data": [
+                    ["Month", "Example"],
+                    [month, example + ("<!-- <table>old</table> -->" if page else "")],
+                ],
+            }
+            for page, month in enumerate(("January", "February"))
+        ]
+
+        assert merge_continued_tables(tables) == tables
+
+    def test_incompatible_html_tables_with_commented_pipes_stay_separate(self):
+        hidden = "<!-- <table><tr><td>A | B</td></tr></table> -->"
+        tables = [
+            {
+                "type": "table",
+                "page_idx": page,
+                "table_caption": ["Continued"] if page else [],
+                "table_body": f"<table>{hidden}<tr><td>{page}</td>{extra}</tr></table>",
+            }
+            for page, extra in enumerate(("<td>total</td>", ""))
+        ]
+
+        assert merge_continued_tables(tables) == tables
 
     def test_merge_two_page_markdown_table_with_repeated_header(self):
         content_list = [
@@ -389,6 +446,73 @@ def test_conflicting_continuation_text_preserves_both_tables(
         second["table_caption"] = [next_caption]
     blocks = [first, marker, second]
     assert merge_continued_tables(blocks) == blocks
+
+
+def test_content_between_tables_survives_page_mapping():
+    from raganything.utils import separate_content_with_page_map
+
+    first = {"type": "table", "page_idx": 0, "table_body": "| A |\n|---|\n| 1 |"}
+    second = {**first, "page_idx": 1, "table_caption": ["Continued"]}
+    note = "Q3 costs rose by 12%."
+    middle = {"type": "text", "page_idx": 1, "content": note}
+    blocks = merge_continued_tables([first, middle, second])
+    text, tables, pages = separate_content_with_page_map(blocks)
+    assert text == note
+    assert pages == [(0, len(note), 1)]
+    assert len(tables) == 2
+
+
+@pytest.mark.parametrize(
+    "middle",
+    [
+        {"text": " ", "content": "Table 2 (continued)"},
+        {"content": "Demand continued to fall in Q3."},
+        {"text": "Demand continued to fall in Q3."},
+        {"text": "A note", "content": "Table 1 (continued)"},
+        {"img_path": "figure.png"},
+    ],
+)
+def test_substantive_or_conflicting_block_prevents_merge(middle):
+    first = {
+        "type": "table",
+        "page_idx": 0,
+        "table_body": "| A |\n|---|\n| 1 |",
+        "table_caption": ["Table 1"],
+    }
+    second = {**first, "page_idx": 1, "table_caption": ["Continued"]}
+    blocks = [first, {"type": "text", **middle}, second]
+    assert merge_continued_tables(blocks) == blocks
+
+
+@pytest.mark.parametrize("field", ["text", "content"])
+@pytest.mark.parametrize("note", ["表1显示需求持续下降。", "The cont. value is 3."])
+def test_prose_cannot_supply_a_continuation_marker(field, note):
+    first = {"type": "table", "page_idx": 0, "table_body": "| A |\n|---|\n| 1 |"}
+    second = {**first, "page_idx": 1}
+    blocks = [first, {"type": "text", field: note}, second]
+    assert merge_continued_tables(blocks) == blocks
+
+
+@pytest.mark.parametrize("field", ["text", "content"])
+@pytest.mark.parametrize(
+    "label",
+    [
+        "Table 1 (continued)",
+        "Continued from previous page",
+        "Table 1: Continued",
+        "Table 1 — continued",
+        "Table 1 (continued).",
+        "_Table 1 (continued)_",
+        "表 1（续）",
+    ],
+)
+def test_standalone_continuation_label(field, label):
+    first = {"type": "table", "page_idx": 0, "table_body": "| A |\n|---|\n| 1 |"}
+    second = {**first, "page_idx": 1, "table_body": "| A |\n|---|\n| 2 |"}
+    marker = {"type": "text", "page_idx": 1, field: label}
+    (merged,) = merge_continued_tables([first, marker, second])
+    assert merged["page_idx_end"] == 1
+    assert "| 2 |" in merged["table_body"]
 
 
 def test_consumed_label_constrains_only_its_own_table():

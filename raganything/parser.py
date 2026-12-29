@@ -41,6 +41,7 @@ import time
 import urllib.parse
 import urllib.request
 import shutil
+import signal
 import sys
 import sysconfig
 from bisect import bisect_left
@@ -63,6 +64,7 @@ if TYPE_CHECKING:
 
 from raganything.asset_urls import attach_public_media_urls
 from raganything.image_signature import SIGNATURE_BYTES, looks_like_image
+from raganything.parser_paths import parser_output_dir
 from raganything.mineru_content import (
     MineruContentListV2Error,
     convert_mineru_content_list_v2,
@@ -77,6 +79,9 @@ _IS_WINDOWS: bool = platform.system() == "Windows"
 _MINERU_REQUIREMENT = "mineru[core]>=3.4.1,<4"
 _MINERU_INSTALL_COMMAND = f'pip install -U "{_MINERU_REQUIREMENT}"'
 _MINERU_FIRST_UNSUPPORTED_MAJOR = 4
+# How long MinerU may take to stop its own server before it is killed. MinerU
+# waits up to 10 seconds for each of its two polite attempts.
+_MINERU_STOP_SECONDS = 30
 # Every MinerU 3.x release declares Requires-Python "<3.14,>=3.10", so the
 # MinerU dependency carries a ``python_version < "3.14"`` marker and newer
 # Pythons get RAG-Anything without MinerU (see _mineru_python_note).
@@ -483,10 +488,7 @@ class Parser:
         Returns:
             Path like base_dir/paper_a1b2c3d4/ unique per absolute file path.
         """
-        file_path = Path(file_path).resolve()
-        stem = file_path.stem
-        path_hash = hashlib.md5(str(file_path).encode()).hexdigest()[:8]
-        return Path(base_dir) / f"{stem}_{path_hash}"
+        return parser_output_dir(Path(base_dir), Path(file_path))
 
     @classmethod
     def _libreoffice_command_candidates(cls) -> List[str]:
@@ -1174,7 +1176,7 @@ class Parser:
         # A backtick fence's info string cannot contain a backtick, so a line
         # like ```cmd``` is inline code, not an opening fence (CommonMark).
         fence_re = re.compile(r"^(`{3,}(?=[^`]*$)|~{3,})")
-        heading_re = re.compile(r"^(#{1,6})\s+(.+)$")
+        heading_re = re.compile(r"^(#{1,6})(\s+\S.*)$")
         block_start_re = re.compile(r"^(?:#{1,6}\s+|`{3,}(?=[^`]*$)|~{3,})")
         for index, line in enumerate(lines):
             stripped = line.strip()
@@ -1204,14 +1206,22 @@ class Parser:
                 continue
             if is_markdown:
                 heading = (
-                    heading_re.match(stripped) if stripped.startswith("#") else None
+                    heading_re.match(line.lstrip())
+                    if stripped.startswith("#")
+                    else None
                 )
                 if heading:
                     flush()
+                    # Closing ATX markers must be separated by spaces or tabs.
+                    heading_text = re.sub(
+                        r"[ \t]#+[ \t]*$", "", heading.group(2)
+                    ).strip()
+                    if not heading_text:
+                        continue
                     blocks.append(
                         {
                             "type": "text",
-                            "text": heading.group(2).strip(),
+                            "text": heading_text,
                             "text_level": len(heading.group(1)),
                             "page_idx": 0,
                         }
@@ -1525,6 +1535,33 @@ class MineruParser(Parser):
         if temp_dir is not None and temp_dir.exists():
             shutil.rmtree(temp_dir, ignore_errors=True)
 
+    @staticmethod
+    def _stop_mineru_process(process: "subprocess.Popen[str]") -> None:
+        """Stop a running MinerU command together with the server it started.
+
+        MinerU 3.x parses in a ``mineru-api`` child that has its own process
+        group. Killing only the command leaves that child running: until its
+        current work is done on POSIX, and for good on Windows.
+        """
+        if _IS_WINDOWS:
+            subprocess.run(
+                ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                capture_output=True,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+        elif signal.getsignal(signal.SIGINT) == signal.SIG_IGN:
+            # MinerU inherits this (Celery workers, background jobs of a shell
+            # script) and would not react, so do not wait for it.
+            process.kill()
+        else:
+            # As on Ctrl-C, MinerU stops its server before it exits.
+            process.send_signal(signal.SIGINT)
+        try:
+            process.wait(timeout=_MINERU_STOP_SECONDS)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+
     @classmethod
     def _run_mineru_command(
         cls,
@@ -1592,6 +1629,11 @@ class MineruParser(Parser):
         if vlm_url:
             cmd.extend(["-u", vlm_url])
 
+        # The remote server URL can include credentials.
+        def redact_vlm_url(message: str) -> str:
+            return message.replace(vlm_url, "<redacted>") if vlm_url else message
+
+        logged_command = redact_vlm_url(" ".join(cmd))
         output_lines = []
         error_lines = []
         # Every stderr line (bounded), for the error message: error_lines only
@@ -1625,7 +1667,7 @@ class MineruParser(Parser):
             from queue import Queue, Empty
 
             # Log the command being executed
-            cls.logger.info(f"Executing mineru command: {' '.join(cmd)}")
+            cls.logger.info("Executing mineru command: %s", logged_command)
 
             env = None
             if custom_env:
@@ -1651,10 +1693,10 @@ class MineruParser(Parser):
                 try:
                     for line in iter(pipe.readline, ""):
                         if line.strip():  # Only add non-empty lines
-                            queue.put((prefix, line.strip()))
+                            queue.put((prefix, redact_vlm_url(line.strip())))
                     pipe.close()
                 except Exception as e:
-                    queue.put((prefix, f"Error reading {prefix}: {e}"))
+                    queue.put((prefix, redact_vlm_url(f"Error reading {prefix}: {e}")))
 
             # Start subprocess
             process = subprocess.Popen(cmd, **subprocess_kwargs)
@@ -1707,17 +1749,17 @@ class MineruParser(Parser):
                 except Empty:
                     pass
 
-                # Enforce timeout — kill the process and raise if exceeded
+                # Enforce timeout — stop the process and raise if exceeded
                 if timeout is not None and (time.monotonic() - start_time) > timeout:
-                    process.kill()
-                    process.wait()
+                    cls._stop_mineru_process(process)
                     # Give reader threads a moment to drain before raising
                     stdout_thread.join(timeout=1)
                     stderr_thread.join(timeout=1)
                     raise TimeoutError(
                         f"MinerU did not finish within {timeout}s. "
-                        "This often means a model download is stuck due to network issues. "
-                        "Check your internet connection or pre-download the required models."
+                        "A long document may need a higher limit. "
+                        "It can also mean a model download is stuck due to network issues: "
+                        "check your internet connection or pre-download the required models."
                     )
 
                 # Small delay to prevent busy waiting
@@ -1771,8 +1813,10 @@ class MineruParser(Parser):
         except MineruExecutionError:
             raise
         except subprocess.CalledProcessError as e:
+            if vlm_url:
+                e.cmd = [redact_vlm_url(arg) for arg in cmd]
             cls.logger.error(f"Error running mineru subprocess command: {e}")
-            cls.logger.error(f"Command: {' '.join(cmd)}")
+            cls.logger.error("Command: %s", logged_command)
             cls.logger.error(f"Return code: {e.returncode}")
             raise
         except FileNotFoundError:
@@ -1783,7 +1827,9 @@ class MineruParser(Parser):
                 f"{_MINERU_INSTALL_COMMAND} or uv {_MINERU_INSTALL_COMMAND}"
             )
         except Exception as e:
-            error_message = f"Unexpected error running mineru command: {e}"
+            error_message = redact_vlm_url(
+                f"Unexpected error running mineru command: {e}"
+            )
             cls.logger.error(error_message)
             raise RuntimeError(error_message) from e
 
@@ -2034,7 +2080,11 @@ class MineruParser(Parser):
                     content_list = raw_content
 
                 if not isinstance(content_list, list):
-                    raise ValueError("MinerU content list must be a JSON array")
+                    cls.logger.warning(
+                        f"Could not read JSON file {content_file_used}: "
+                        "MinerU content list must be a JSON array"
+                    )
+                    return [], md_content
 
                 # Normalize MinerU field aliases to the names expected by the
                 # existing modal processors.
@@ -2855,6 +2905,8 @@ class DoclingParser(Parser):
                     )
                 )
             members = block["children"]
+            is_inline = type == "groups" and block.get("label") == "inline"
+            inline_runs = []
             for member in members:
                 cnt += 1
                 member_tag = member["$ref"]
@@ -2872,6 +2924,15 @@ class DoclingParser(Parser):
                 except (KeyError, ValueError, IndexError) as e:
                     self.logger.warning(f"Could not resolve $ref {member_tag!r}: {e}")
                     continue
+                if (
+                    is_inline
+                    and member_type == "texts"
+                    and member_block.get("label") == "text"
+                    and not member_block.get("children")
+                ):
+                    # Docling keeps spaces in the runs, sometimes in a run of
+                    # their own that read_from_block skips as empty.
+                    inline_runs.append(member_block["orig"])
                 content_list.extend(
                     self.read_from_block_recursive(
                         member_block,
@@ -2882,6 +2943,14 @@ class DoclingParser(Parser):
                         docling_content,
                     )
                 )
+            # Formatting changes inside a paragraph are not paragraph breaks.
+            # Keep mixed groups (e.g. equations) and page boundaries intact.
+            if (
+                len(inline_runs) == len(members)
+                and content_list
+                and len({item["page_idx"] for item in content_list}) == 1
+            ):
+                return [{**content_list[0], "text": "".join(inline_runs)}]
         # read_from_block returns None for items without content
         return [item for item in content_list if item is not None]
 

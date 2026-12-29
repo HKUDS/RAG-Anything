@@ -216,7 +216,19 @@ _CONTINUATION_MARKER_RE = re.compile(
     r")$"
 )
 
+# Unlike a caption, an intervening block can be ordinary prose. A keyword
+# inside a sentence ("Demand continued to fall") is not a standalone label.
+_STANDALONE_LABEL_RE = re.compile(
+    r"(?:table\s*\d+(?:[.-]\d+)*[a-z]?[\s.:：–—-]+)?cont(?:inued)?"
+    r"|continued\s+(?:from\s+previous|on\s+next)\s+page"
+    r"|.*[(（]\s*(?:cont(?:inued)?\.?|续|續)\s*[)）]"
+    r"|[续續]表(?:\s*\d+(?:[.-]\d+)*[a-z]?)?"
+    r"|表\s*\d+(?:[.-]\d+)*[a-z]?\s*续",
+    re.IGNORECASE,
+)
+
 _MD_SEPARATOR_CELL_RE = re.compile(r"^:?-{2,}:?$")
+_HTML_TABLE_OPEN_RE = re.compile(r"<table(?=[\s>/])", re.IGNORECASE)
 _HTML_TR_RE = re.compile(r"<tr\b[^>]*>.*?</tr>", flags=re.IGNORECASE | re.DOTALL)
 _HTML_CELL_RE = re.compile(
     r"<t[dh]\b([^>]*)>(.*?)</t[dh]>", flags=re.IGNORECASE | re.DOTALL
@@ -244,12 +256,14 @@ def _is_ignorable_intervening_block(item: Dict[str, Any]) -> bool:
     """Return True if an item between two page-boundary tables is empty or a continuation label."""
     if not isinstance(item, dict):
         return False
-    if item.get("type", "text") != "text":
+    if item.get("type", "text") != "text" or is_multimodal_block(item):
         return False
-    text = str(item.get("text", "") or "").strip()
+    text = extract_block_text(item).strip()
     if not text:
         return True
-    return _is_continuation_caption(text)
+    return _is_continuation_caption(text) and bool(
+        _STANDALONE_LABEL_RE.fullmatch(text.strip("*_` ").rstrip(".。"))
+    )
 
 
 def _split_md_row(line: str) -> Optional[List[str]]:
@@ -371,10 +385,6 @@ def _html_header_row_count(body: str, rows: List[str]) -> int:
 
 def _try_merge_html_tables(prev_body: str, curr_body: str) -> Optional[str]:
     """Merge two HTML <table> blocks if their column counts match."""
-    # Copying a commented-out <tr> without its comment makes it visible.
-    # A commented closing tag can also hide the inserted rows.
-    prev_body = strip_html_comments(prev_body)
-    curr_body = strip_html_comments(curr_body)
     if "<table" not in prev_body.lower() or "<table" not in curr_body.lower():
         return None
 
@@ -532,7 +542,7 @@ def merge_continued_tables(content_list: List[Dict[str, Any]]) -> List[Dict[str,
         prev_captions = normalize_caption_list(item.get("table_caption"))
         curr_captions = normalize_caption_list(next_item.get("table_caption"))
         markers = curr_captions + [
-            str(block.get("text", "")) for block in result[i + 1 : j]
+            extract_block_text(block) for block in result[i + 1 : j]
         ]
         if not any(_is_continuation_caption(text) for text in markers):
             i += 1
@@ -547,8 +557,23 @@ def merge_continued_tables(content_list: List[Dict[str, Any]]) -> List[Dict[str,
         prev_body_str = format_table_body(get_table_body(item))
         curr_body_str = format_table_body(get_table_body(next_item))
 
-        merged_body = _try_merge_html_tables(prev_body_str, curr_body_str)
-        if merged_body is None:
+        # Only discount commented tables when both outer blocks are HTML.
+        # A Markdown cell can itself contain an entire HTML table as an example.
+        bodies = (prev_body_str, curr_body_str)
+        html_bodies = tuple(strip_html_comments(body) for body in bodies)
+        outer_html = all(_HTML_TABLE_OPEN_RE.match(b.lstrip()) for b in html_bodies)
+        if outer_html:
+            bodies = html_bodies
+
+        # A nested row ends the flat row match too early. Keep both blocks
+        # intact, even when a cell contains pipes that look like Markdown.
+        if any(len(_HTML_TABLE_OPEN_RE.findall(body)) > 1 for body in bodies):
+            i += 1
+            continue
+
+        merged_body = _try_merge_html_tables(*html_bodies)
+        # Pipes in incompatible HTML tables are cell text, not Markdown columns.
+        if merged_body is None and not outer_html:
             merged_body = _try_merge_markdown_tables(prev_body_str, curr_body_str)
 
         if merged_body is None:

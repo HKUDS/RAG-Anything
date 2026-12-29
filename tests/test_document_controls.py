@@ -13,6 +13,7 @@ from lightrag.utils import EmbeddingFunc, Tokenizer
 
 from raganything import DocumentCancelledError, RAGAnything, RAGAnythingConfig
 from raganything.base import DocStatus
+from raganything.modalprocessors import ModalCaptionError
 from raganything.parser import MineruParser
 
 
@@ -691,6 +692,49 @@ async def test_cancel_interrupts_multimodal_captioning_in_flight(rag, llm):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_document_first", [False, True])
+async def test_caller_cancellation_drains_caption_cleanup(
+    rag, monkeypatch, cancel_document_first
+):
+    started, cleaning = asyncio.Event(), asyncio.Event()
+    release, closed = asyncio.Event(), asyncio.Event()
+
+    async def caption(**kwargs):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cleaning.set()
+            await release.wait()
+            closed.set()
+
+    try:
+        await rag._ensure_lightrag_initialized()
+        monkeypatch.setattr(
+            rag.modal_processors["table"], "generate_chunk_sections", caption
+        )
+        task = asyncio.create_task(
+            rag.insert_content_list([TABLE], "a.pdf", doc_id="doc-a")
+        )
+        await asyncio.wait_for(started.wait(), 30)
+        if cancel_document_first:
+            assert rag.cancel_document("doc-a")
+        else:
+            task.cancel()
+        await asyncio.wait_for(cleaning.wait(), 10)
+        assert not task.done()
+        if cancel_document_first:
+            task.cancel()  # Caller times out during cancel_document cleanup.
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 10)
+        assert closed.is_set()
+    finally:
+        release.set()
+        await close(rag)
+
+
+@pytest.mark.asyncio
 async def test_cancel_returns_while_the_parser_is_still_running(rag, tmp_path):
     (tmp_path / "a.txt").write_text("The alpha company.", encoding="utf-8")
     parsing = asyncio.Event()
@@ -1012,6 +1056,137 @@ async def test_cancel_after_the_other_submission_succeeded_keeps_it(rag, llm):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("fails", ["early", "late", "both"])
+async def test_caption_failure_keeps_a_concurrent_submission(rag, llm, fails):
+    async def caption(prompt, system_prompt=None, **kwargs):
+        if "entity_info" in prompt:
+            # The first caption is held until the second submission finishes,
+            # including any retry of its caption.
+            turn = "late" if release.is_set() else "early"
+            if fails in (turn, "both"):
+                raise RuntimeError("caption model down")
+        return await llm(prompt, system_prompt, **kwargs)
+
+    async def finish(task, turn):
+        if fails in (turn, "both"):
+            with pytest.raises(ModalCaptionError, match="multimodal"):
+                await asyncio.wait_for(task, 30)
+        else:
+            assert await asyncio.wait_for(task, 30) == "doc-b"
+
+    started, release = hold_first_caption(rag, caption)
+    content = text("alpha") + [TABLE]
+    try:
+        late = asyncio.create_task(
+            rag.insert_content_list(content, "one.pdf", doc_id="doc-b")
+        )
+        await asyncio.wait_for(started.wait(), 30)
+        await finish(
+            rag.insert_content_list(content, "two.pdf", doc_id="doc-b"), "early"
+        )
+        release.set()
+        await finish(late, "late")
+
+        record = await rag.lightrag.doc_status.get_by_id("doc-b")
+        if fails == "both":
+            assert record["status"] == DocStatus.FAILED
+            assert not await rag.is_document_fully_processed("doc-b")
+        else:
+            assert await rag.is_document_fully_processed("doc-b")
+            assert not record.get("error_msg")
+            assert await chunk_count(rag, "doc-b") >= 2
+            assert await has_node(rag, "ALPHA")
+    finally:
+        release.set()
+        await close(rag)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("commit_fails", [False, True])
+async def test_late_parse_failure_respects_the_other_commit(
+    rag, monkeypatch, commit_fails
+):
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def parse(*args, **kwargs):
+        started.set()
+        await release.wait()
+        raise ValueError("parse failed")
+
+    async def fail_commit(doc_id):
+        raise OSError("completion write failed")
+
+    monkeypatch.setattr(rag, "parse_document", parse)
+    try:
+        late = asyncio.create_task(
+            rag.process_document_complete("one.pdf", doc_id="doc-b")
+        )
+        await asyncio.wait_for(started.wait(), 30)
+        if commit_fails:
+            monkeypatch.setattr(
+                rag, "_mark_multimodal_processing_complete", fail_commit
+            )
+            with pytest.raises(OSError, match="completion write failed"):
+                await rag.insert_content_list(text("alpha"), "two.pdf", doc_id="doc-b")
+        else:
+            await rag.insert_content_list(text("alpha"), "two.pdf", doc_id="doc-b")
+        release.set()
+        with pytest.raises(ValueError, match="parse failed"):
+            await asyncio.wait_for(late, 30)
+        record = await rag.lightrag.doc_status.get_by_id("doc-b")
+        if commit_fails:
+            assert record["status"] == DocStatus.FAILED
+            assert record["error_msg"] == "parse failed"
+        else:
+            assert await rag.is_document_fully_processed("doc-b")
+            assert not record.get("error_msg")
+    finally:
+        release.set()
+        await close(rag)
+
+
+@pytest.mark.asyncio
+async def test_failed_forced_reprocessing_after_a_peer_commit_is_retryable(
+    rag, monkeypatch
+):
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def parse(*args, **kwargs):
+        started.set()
+        await release.wait()
+        return [TABLE], "doc-b"
+
+    async def broken(*args, **kwargs):
+        raise RuntimeError("caption model down")
+
+    monkeypatch.setattr(rag, "parse_document", parse)
+    try:
+        late = asyncio.create_task(
+            rag.process_document_complete(
+                "one.pdf", doc_id="doc-b", force_multimodal_reprocess=True
+            )
+        )
+        await asyncio.wait_for(started.wait(), 30)
+        await rag.insert_content_list([TABLE], "two.pdf", doc_id="doc-b")
+        assert await rag.is_document_fully_processed("doc-b")
+
+        # Only now does the delayed submission start its own write.
+        with monkeypatch.context() as patcher:
+            patcher.setattr(rag.modal_processors["table"], "modal_caption_func", broken)
+            release.set()
+            with pytest.raises(ModalCaptionError):
+                await asyncio.wait_for(late, 30)
+        status = await rag.get_document_processing_status("doc-b")
+        assert status["status"] == DocStatus.FAILED
+        assert not status["multimodal_processed"]
+        await rag.insert_content_list([TABLE], "one.pdf", doc_id="doc-b")
+        assert await rag.is_document_fully_processed("doc-b")
+    finally:
+        release.set()
+        await close(rag)
+
+
+@pytest.mark.asyncio
 async def test_cancelling_both_submissions_one_after_the_other(rag, llm):
     extracting, extract = llm.state.gate("alpha")
     captions = [asyncio.Event(), asyncio.Event()]
@@ -1288,5 +1463,162 @@ async def test_a_status_store_that_swallows_errors_deletes_nothing(
         await assert_still_cancelled(rag, "doc-b")
         assert (await rag.adelete_by_doc_id("doc-b"))["status"] == "failed"
         assert await chunk_count(rag, "doc-a") >= 1
+    finally:
+        await close(rag)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("deleted, survivor", [("doc-b", "doc-a"), ("doc-a", "doc-b")])
+async def test_deleting_one_document_preserves_shared_text(rag, deleted, survivor):
+    try:
+        await rag.insert_content_list(text("alpha"), "a.pdf", doc_id="doc-a")
+        await rag.insert_content_list(text("alpha") + [TABLE], "b.pdf", doc_id="doc-b")
+        store = rag.lightrag.doc_status
+        first = (await store.get_by_id("doc-a"))["chunks_list"]
+        second = (await store.get_by_id("doc-b"))["chunks_list"]
+        shared = set(first).intersection(second)
+        assert shared
+        assert (await rag.adelete_by_doc_id(deleted))["status"] == "success"
+        assert await store.get_by_id(deleted) is None
+        assert await rag.lightrag.full_entities.get_by_id(deleted) is None
+        assert await rag.lightrag.full_relations.get_by_id(deleted) is None
+        await assert_chunks_belong_to(rag, survivor)
+        assert (await rag.adelete_by_doc_id(survivor))["status"] == "success"
+        for chunk_id in shared:
+            assert await rag.lightrag.text_chunks.get_by_id(chunk_id) is None
+            assert await rag.lightrag.chunks_vdb.get_by_id(chunk_id) is None
+    finally:
+        await close(rag)
+
+
+@pytest.mark.asyncio
+async def test_refused_deletion_keeps_shared_links_for_retry(rag, monkeypatch):
+    try:
+        await rag.insert_content_list(text("alpha"), "a.pdf", doc_id="doc-a")
+        await rag.insert_content_list(text("alpha") + [TABLE], "b.pdf", doc_id="doc-b")
+        store = rag.lightrag.doc_status
+        before = await store.get_by_id("doc-b")
+
+        async def busy(*args, **kwargs):
+            return {"status": "not_allowed", "message": "busy"}
+
+        with monkeypatch.context() as patch:
+            patch.setattr(rag.lightrag, "adelete_by_doc_id", busy)
+            assert (await rag.adelete_by_doc_id("doc-b"))["status"] == "not_allowed"
+
+        after = await store.get_by_id("doc-b")
+        assert after["chunks_list"] == before["chunks_list"]
+        assert after["chunks_count"] == before["chunks_count"]
+        assert (await rag.adelete_by_doc_id("doc-a"))["status"] == "success"
+        await assert_chunks_belong_to(rag, "doc-b")
+    finally:
+        await close(rag)
+
+
+@pytest.mark.asyncio
+async def test_deletion_requires_a_complete_list_of_chunk_owners(rag, monkeypatch):
+    try:
+        await rag.insert_content_list(text("alpha"), "a.pdf", doc_id="doc-a")
+        await rag.insert_content_list(text("alpha") + [TABLE], "b.pdf", doc_id="doc-b")
+
+        async def unavailable(*args, **kwargs):
+            raise RuntimeError("status listing unavailable")
+
+        monkeypatch.setattr(rag.lightrag.doc_status, "get_docs_paginated", unavailable)
+        assert (await rag.adelete_by_doc_id("doc-b"))["status"] == "failed"
+        assert await chunk_count(rag, "doc-a") >= 1
+        assert await chunk_count(rag, "doc-b") >= 1
+    finally:
+        await close(rag)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "deleted, expected_path", [("doc-a", "b.pdf"), ("doc-b", "a.pdf")]
+)
+async def test_shared_graph_sources_survive_deletion_and_restart(
+    tmp_path, monkeypatch, deleted, expected_path
+):
+    from lightrag.utils import compute_mdhash_id
+
+    async def extract_pair(prompt, **kwargs):
+        return (
+            "entity<|#|>ALPHA<|#|>organization<|#|>Alpha company.\n"
+            "entity<|#|>BETA<|#|>organization<|#|>Beta company.\n"
+            "relation<|#|>ALPHA<|#|>BETA<|#|>sales<|#|>Alpha sells to Beta.\n"
+            "<|COMPLETE|>"
+        )
+
+    workspace = f"shared-{uuid.uuid4().hex}"
+    rag = make_rag(tmp_path, monkeypatch, extract_pair, workspace)
+    try:
+        for key in ("a", "b"):
+            await rag.insert_content_list(
+                text("alpha"), f"{key}.pdf", doc_id=f"doc-{key}"
+            )
+        assert (await rag.adelete_by_doc_id(deleted))["status"] == "success"
+        await close(rag)
+        rag = make_rag(tmp_path, monkeypatch, extract_pair, workspace)
+        await rag._ensure_lightrag_initialized()
+        db = rag.lightrag
+        graph = db.chunk_entity_relation_graph
+        ent_id = compute_mdhash_id("ALPHA", prefix="ent-")
+        rel_id = compute_mdhash_id("ALPHABETA", prefix="rel-")
+        sources = [
+            await graph.get_node("ALPHA"),
+            await graph.get_edge("ALPHA", "BETA"),
+            await db.entities_vdb.get_by_id(ent_id),
+            await db.relationships_vdb.get_by_id(rel_id),
+        ]
+        assert [row["file_path"] for row in sources] == [expected_path] * 4
+        survivor = "doc-b" if deleted == "doc-a" else "doc-a"
+        assert (await rag.adelete_by_doc_id(survivor))["status"] == "success"
+        assert not await graph.has_node("ALPHA")
+        assert not await graph.has_edge("ALPHA", "BETA")
+        assert not await db.entities_vdb.get_by_id(ent_id)
+        assert not await db.relationships_vdb.get_by_id(rel_id)
+    finally:
+        await close(rag)
+
+
+@pytest.mark.asyncio
+async def test_shared_text_source_refresh_can_be_retried(rag, monkeypatch):
+    from lightrag.constants import GRAPH_FIELD_SEP
+
+    try:
+        for key in ("a", "b", "c"):
+            await rag.insert_content_list(
+                text("alpha"), f"{key}.pdf", doc_id=f"doc-{key}"
+            )
+
+        async def unavailable(*args, **kwargs):
+            raise RuntimeError("entity vector store unavailable")
+
+        with monkeypatch.context() as failure:
+            failure.setattr(rag.lightrag.entities_vdb, "upsert", unavailable)
+            assert (await rag.adelete_by_doc_id("doc-a"))["status"] == "failed"
+        assert await rag.lightrag.doc_status.get_by_id("doc-a") is None
+        assert (await rag.adelete_by_doc_id("doc-a"))["status"] == "success"
+        node = await rag.lightrag.chunk_entity_relation_graph.get_node("ALPHA")
+        assert set(node["file_path"].split(GRAPH_FIELD_SEP)) == {"b.pdf", "c.pdf"}
+        assert await rag.multimodal_status_cache.get_by_id("doc-a") is None
+    finally:
+        await close(rag)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("deleted", ["doc-a", "doc-b"])
+async def test_only_graph_owners_keep_shared_graph_sources(rag, deleted):
+    try:
+        await rag.insert_content_list(text("alpha"), "a.pdf", doc_id="doc-a")
+        await rag.insert_content_list(
+            text("alpha"), "b.pdf", doc_id="doc-b", extract_knowledge_graph=False
+        )
+        survivor = "doc-b" if deleted == "doc-a" else "doc-a"
+        assert (await rag.adelete_by_doc_id(deleted))["status"] == "success"
+        await assert_chunks_belong_to(rag, survivor)
+        assert await has_node(rag, "ALPHA") == (survivor == "doc-a")
+        assert (await rag.adelete_by_doc_id(survivor))["status"] == "success"
+        assert not await has_node(rag, "ALPHA")
     finally:
         await close(rag)

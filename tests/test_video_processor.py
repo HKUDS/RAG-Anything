@@ -34,6 +34,58 @@ class _FakeLightRAG:
     max_parallel_insert: int = 2
 
 
+@pytest.mark.parametrize("operation", ["get", "set", "read", "duration"])
+def test_video_capture_released_on_decoder_error(monkeypatch, operation):
+    processor = VideoModalProcessor(
+        lightrag=_FakeLightRAG(), modal_caption_func=AsyncMock()
+    )
+    cv2 = MagicMock()
+    cap = cv2.VideoCapture.return_value
+    cap.get.return_value = 30
+    monkeypatch.setattr("raganything.modalprocessors_video._load_cv2", lambda: cv2)
+
+    if operation == "duration":
+        import sys
+
+        scenedetect = MagicMock()
+        scenedetect.detect.return_value = []
+        monkeypatch.setitem(sys.modules, "scenedetect", scenedetect)
+        cap.get.side_effect = RuntimeError("decoder failed")
+    else:
+        getattr(cap, operation).side_effect = RuntimeError("decoder failed")
+
+    with pytest.raises(RuntimeError, match="decoder failed"):
+        if operation == "duration":
+            processor._detect_scenes("video.mp4")
+        else:
+            processor._extract_frame_at("video.mp4", 1.0)
+    cap.release.assert_called_once_with()
+
+
+@pytest.mark.parametrize("raises", [False, True])
+def test_failed_frame_write_removes_temporary_file(monkeypatch, tmp_path, raises):
+    processor = VideoModalProcessor(
+        lightrag=_FakeLightRAG(), modal_caption_func=AsyncMock()
+    )
+    cv2 = MagicMock()
+    cap = cv2.VideoCapture.return_value
+    cap.get.return_value = 30
+    cap.read.return_value = (True, object())
+    cv2.imwrite.return_value = False
+    if raises:
+        cv2.imwrite.side_effect = RuntimeError("encoding failed")
+    monkeypatch.setattr("raganything.modalprocessors_video._load_cv2", lambda: cv2)
+    monkeypatch.setattr("tempfile.tempdir", str(tmp_path))
+
+    if raises:
+        with pytest.raises(RuntimeError, match="encoding failed"):
+            processor._extract_frame_at("video.mp4", 1.0)
+    else:
+        assert processor._extract_frame_at("video.mp4", 1.0) is None
+    cap.release.assert_called_once()
+    assert not list(tmp_path.glob("raganything_vframe_*"))
+
+
 class TestIsVideoFile:
     """Test video file detection."""
 

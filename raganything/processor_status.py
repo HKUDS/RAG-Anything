@@ -440,6 +440,7 @@ class DocumentStatusSyncMixin:
             self.logger.warning(
                 f"Error marking multimodal processing as complete for document {doc_id}: {e}"
             )
+            raise
 
     async def is_document_fully_processed(self, doc_id: str) -> bool:
         """

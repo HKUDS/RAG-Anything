@@ -38,7 +38,8 @@ import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
-from typing import Any, Awaitable, TypeVar
+from copy import copy
+from typing import Any, Awaitable, Callable, TypeVar
 
 from lightrag.exceptions import PipelineCancelledException
 from lightrag.utils import logger
@@ -154,7 +155,85 @@ async def release_shared_chunks(
         return None
 
 
-async def _release(lightrag: Any, doc_id: str, owned: set[str]) -> set[str]:
+class _RetainChunks:
+    """Filter physical deletes for this one LightRAG call only."""
+
+    def __init__(self, storage, retained):
+        self.storage = storage
+        self.retained = retained
+
+    def __getattr__(self, name):
+        return getattr(self.storage, name)
+
+    async def delete(self, ids):
+        if removable := set(ids) - self.retained:
+            await self.storage.delete(list(removable))
+
+
+async def delete_with_shared_chunks(
+    lightrag: Any,
+    doc_id: str,
+    delete_llm_cache: bool,
+    before_shared_delete: Callable[[], Awaitable[None]],
+):
+    """Let LightRAG delete only chunks with no surviving document."""
+    # Keep concurrent deletes from choosing an owner that is being removed.
+    async with get_controls(lightrag).releasing:
+        status = lightrag.doc_status
+        record = await status.get_by_id(doc_id)
+        listed = (record or {}).get("chunks_list") or []
+        graph_shared: set[str] = set()
+        shared = await _release(lightrag, doc_id, set(), graph_shared)
+        remaining = [key for key in listed if key not in graph_shared]
+        success = False
+        try:
+            if graph_shared:
+                await before_shared_delete()
+            # When only vector-only documents survive, LightRAG must still see
+            # the chunk ID to drop its graph references. Protect just the text
+            # and vector rows without modifying the live instance's stores.
+            core = lightrag
+            if retained := shared - graph_shared:
+                core = copy(lightrag)
+                core.text_chunks = _RetainChunks(lightrag.text_chunks, retained)
+                core.chunks_vdb = _RetainChunks(lightrag.chunks_vdb, retained)
+            result = await core.adelete_by_doc_id(
+                doc_id, delete_llm_cache=delete_llm_cache
+            )
+            outcome = (
+                result.get("status")
+                if isinstance(result, dict)
+                else getattr(result, "status", None)
+            )
+            success = outcome == "success"
+        finally:
+            # A busy pipeline can refuse deletion. Keep the document's links
+            # for a later attempt without undoing any intervening status update.
+            if graph_shared and not success:
+                current = await status.get_by_id(doc_id)
+                if current and current.get("chunks_list") == remaining:
+                    await status.upsert(
+                        {
+                            doc_id: {
+                                **current,
+                                "chunks_list": listed,
+                                "chunks_count": len(listed),
+                            }
+                        }
+                    )
+                    await status.index_done_callback()
+
+        if success and shared and not remaining:
+            # LightRAG's zero-chunk fast path skips these document indexes.
+            for storage in (lightrag.full_entities, lightrag.full_relations):
+                await storage.delete([doc_id])
+                await storage.index_done_callback()
+        return result
+
+
+async def _release(
+    lightrag: Any, doc_id: str, owned: set[str], graph_shared: set[str] | None = None
+) -> set[str]:
     status = lightrag.doc_status
     record = await status.get_by_id(doc_id)
     listed = (record or {}).get("chunks_list") or []
@@ -185,6 +264,10 @@ async def _release(lightrag: Any, doc_id: str, owned: set[str]) -> set[str]:
             heir = (str(other.get("created_at")), other_id, other.get("file_path"))
             for chunk_id in owned.intersection(other.get("chunks_list") or []):
                 heirs[chunk_id] = min(heirs.get(chunk_id, heir), heir)
+                if graph_shared is not None and not (other.get("metadata") or {}).get(
+                    _VECTOR_ONLY
+                ):
+                    graph_shared.add(chunk_id)
         if page * 200 >= total:
             break
         page += 1
@@ -213,8 +296,9 @@ async def _release(lightrag: Any, doc_id: str, owned: set[str]) -> set[str]:
             await storage.upsert(updates)
             await storage.index_done_callback()
 
-    if record:
-        remaining = [chunk_id for chunk_id in listed if chunk_id not in heirs]
+    released = heirs if graph_shared is None else graph_shared
+    if record and released:
+        remaining = [chunk_id for chunk_id in listed if chunk_id not in released]
         await status.upsert(
             {
                 doc_id: {
@@ -286,6 +370,18 @@ def raise_if_cancelled(lightrag: Any, *keys: str | None) -> None:
         raise DocumentCancelledError(CANCELLED_MESSAGE)
 
 
+async def _cancel_and_drain(work: asyncio.Future) -> None:
+    """Cancel a stage once and retrieve its outcome before closing the ingestion."""
+    work.cancel()
+    drain = asyncio.gather(work, return_exceptions=True)
+    try:
+        await asyncio.shield(drain)
+    except asyncio.CancelledError:
+        # A caller timeout during cancel_document must not cancel cleanup too.
+        await drain
+        raise
+
+
 async def cancellable(
     lightrag: Any, keys: Any, awaitable: Awaitable[T], scoped: bool = True
 ) -> T:
@@ -311,8 +407,7 @@ async def cancellable(
         if inspect.iscoroutine(awaitable):
             awaitable.close()
         elif isinstance(awaitable, asyncio.Future):
-            awaitable.cancel()
-            await asyncio.gather(awaitable, return_exceptions=True)
+            await _cancel_and_drain(awaitable)
         raise DocumentCancelledError(CANCELLED_MESSAGE)
     work = asyncio.ensure_future(awaitable)
     loop = asyncio.get_running_loop()
@@ -326,13 +421,11 @@ async def cancellable(
                 controls.waiters.discard(waiter)
                 waiter.cancel()
             if not work.done() and stopped():
-                work.cancel()
-                await asyncio.gather(work, return_exceptions=True)
                 raise DocumentCancelledError(CANCELLED_MESSAGE)
-        return work.result()
-    except asyncio.CancelledError:
-        work.cancel()  # the caller itself was cancelled
+    except (asyncio.CancelledError, DocumentCancelledError):
+        await _cancel_and_drain(work)
         raise
+    return work.result()
 
 
 def cancel_ingestions(lightrag: Any, doc: str) -> bool:
@@ -562,8 +655,9 @@ class Ingestion:
         )
         self.cancelled = cancelled
         self.doc_id = doc_id or self.doc_id
-        if cancelled and self._wanted_elsewhere(doc_id):
-            # The same document was submitted again and that one goes on.
+        if await self.wanted_elsewhere():
+            # Fail the caller without invalidating a peer's work. If all
+            # submissions fail, the last one still records the failure.
             self.cleaned = True
             return error
         if cancelled and self.preexisting is not None:
@@ -595,14 +689,23 @@ class Ingestion:
             self.cleaned = await owner._discard_cancelled_document(doc_id)
         return error
 
-    def _wanted_elsewhere(self, doc_id: str | None) -> bool:
-        """Whether another running ingestion of ``doc_id`` was not cancelled."""
-        if self.delivered_elsewhere:
+    async def wanted_elsewhere(self) -> bool:
+        """Whether a peer owns the document's current status."""
+        if not self.doc_id:
+            return False
+        controls = peek_controls(getattr(self.owner, "lightrag", None))
+        if controls and any(
+            g is not self
+            and g.doc_id == self.doc_id
+            and not g.requested
+            and not g.queued
+            for g in controls.groups
+        ):
             return True
-        controls = peek_controls(self.owner.lightrag)
-        return bool(controls and doc_id) and any(
-            g is not self and not g.requested and not g.queued
-            for g in controls.live(doc_id)
+        # A delayed parser can start a forced reprocess *after* the peer
+        # committed. That new HANDLING record still needs its own failure.
+        return self.delivered_elsewhere and (
+            self.cancelled or await self.owner.is_document_fully_processed(self.doc_id)
         )
 
     async def _restore_record(self, doc_id: str | None) -> None:
@@ -637,13 +740,12 @@ class Ingestion:
                 pass
             self._token = None
 
-    def begin_commit(self) -> None:
-        """Stop accepting cancellation once rollback is no longer safe."""
-        self.accepting_cancellation = False
+    def delivered(self) -> None:
+        """Protect the committed document after this ingestion leaves the group."""
         controls = peek_controls(getattr(self.owner, "lightrag", None))
         if controls is not None and self.doc_id:
-            for other in controls.live(self.doc_id):
-                if other is not self:
+            for other in controls.groups:
+                if other is not self and other.doc_id == self.doc_id:
                     other.delivered_elsewhere = True
 
 
@@ -697,6 +799,7 @@ class DocumentControlMixin:
         file_name: str,
         vector_only: bool = False,
         file_path: str | None = None,
+        on_error: Callable[[BaseException], None] | None = None,
     ) -> AsyncIterator[None]:
         """Register one ingestion; turn a cancellation into a clean abort."""
         ingestion = self._ingestion(vector_only)
@@ -709,6 +812,8 @@ class DocumentControlMixin:
             yield
         except Exception as exc:
             error = await ingestion.failed(exc, doc_id, file_name)
+            if on_error is not None:
+                on_error(error)
             if error is exc:
                 raise
             raise error from exc
@@ -722,11 +827,24 @@ class DocumentControlMixin:
     def _raise_if_cancelled(self, *keys: str | None) -> None:
         raise_if_cancelled(getattr(self, "lightrag", None), *keys)
 
-    def _begin_document_commit(self) -> None:
-        """Declare the current ingestion committed and reject later cancels."""
+    def _current_ingestion(self, doc_id: str) -> Ingestion | None:
         ingestion = _current.get()
+        if (
+            ingestion is not None
+            and ingestion.owner is self
+            and ingestion.doc_id == doc_id
+        ):
+            return ingestion
+        return None
+
+    async def _commit_document(self, doc_id: str) -> None:
+        """Reject cancellation before writing, but notify peers only after success."""
+        ingestion = self._current_ingestion(doc_id)
         if ingestion is not None:
-            ingestion.begin_commit()
+            ingestion.accepting_cancellation = False
+        await self._mark_multimodal_processing_complete(doc_id)
+        if ingestion is not None:
+            ingestion.delivered()
 
     async def _settle_cancelled_document(
         self, doc_id: str, keys: Any, delays: tuple[float, ...] = (0.5, 1, 2, 4) * 60

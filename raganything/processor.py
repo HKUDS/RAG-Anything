@@ -25,6 +25,7 @@ from raganything.document_controls import (
 from raganything.parse_options import (
     PARSER_CACHE_KWARGS as _PARSER_CACHE_KWARGS,  # noqa: F401
 )
+from raganything.parse_options import apply_mineru_config_defaults
 from raganything.parser import (
     HTML_FILE_EXTENSIONS,
     MineruExecutionError,
@@ -94,14 +95,7 @@ class ProcessorMixin(
         if display_stats is None:
             display_stats = self.config.display_content_stats
 
-        # Populate parser/backend options from config if not explicitly overridden
-        if self.config.parser == "mineru":
-            if "backend" not in kwargs and getattr(self.config, "mineru_backend", None):
-                kwargs["backend"] = self.config.mineru_backend
-            if "vlm_url" not in kwargs and getattr(self.config, "mineru_vlm_url", None):
-                kwargs["vlm_url"] = self.config.mineru_vlm_url
-            if "source" not in kwargs and getattr(self.config, "mineru_source", None):
-                kwargs["source"] = self.config.mineru_source
+        apply_mineru_config_defaults(self.config, kwargs)
 
         self.logger.info(f"Starting document parsing: {file_path}")
 
@@ -521,8 +515,7 @@ class ProcessorMixin(
             else:
                 # If no multimodal content, mark multimodal processing as complete
                 # This ensures the document status properly reflects completion of all processing
-                self._begin_document_commit()
-                await self._mark_multimodal_processing_complete(doc_id)
+                await self._commit_document(doc_id)
                 self.logger.debug(
                     f"No multimodal content found in document {doc_id}, "
                     "marked multimodal processing as complete",
@@ -962,8 +955,8 @@ class ProcessorMixin(
         callback_manager = getattr(self, "callback_manager", None)
         doc_start_time = time.time()
 
-        # Ensure LightRAG is initialized
-        init_result = await self._ensure_lightrag_initialized()
+        # The caller supplied pre-parsed content, so only LightRAG is required.
+        init_result = await self._ensure_lightrag_initialized(require_parser=False)
         if not init_result or not init_result.get("success"):
             raise RuntimeError(
                 f"LightRAG initialization failed: {(init_result or {}).get('error', 'unknown error')}"
@@ -989,12 +982,24 @@ class ProcessorMixin(
             )
 
         file_ref = self._get_file_reference(file_path)
+        stage = "text_insert"
+
+        def report_error(error: BaseException) -> None:
+            if callback_manager is not None:
+                callback_manager.dispatch(
+                    "on_document_error",
+                    file_path=file_path,
+                    doc_id=doc_id,
+                    stage=stage,
+                    error=error,
+                )
 
         async with self._document_scope(
             doc_id,
             file_ref,
             vector_only=extract_knowledge_graph is False,
             file_path=file_path,
+            on_error=report_error,
         ):
             # Display content statistics if requested
             if display_stats:
@@ -1089,6 +1094,7 @@ class ProcessorMixin(
                 # file_ref was resolved before insertion so doc_status can be initialized early
                 pass
 
+            stage = "multimodal"
             self._raise_if_cancelled(doc_id, file_ref)
 
             # Step 3: Process multimodal content (using specialized processors)
@@ -1102,8 +1108,7 @@ class ProcessorMixin(
             else:
                 # If no multimodal content, mark multimodal processing as complete
                 # This ensures the document status properly reflects completion of all processing
-                self._begin_document_commit()
-                await self._mark_multimodal_processing_complete(doc_id)
+                await self._commit_document(doc_id)
                 self.logger.debug(
                     f"No multimodal content found in document {doc_id}, marked multimodal processing as complete"
                 )
@@ -1267,7 +1272,9 @@ class ProcessorMixin(
             force_multimodal_reprocess: If True, re-process multimodal items.
             include_layout_blocks: If True, keep v2 headers/footers.
             concurrency: Number of concurrent document ingestion tasks (default: 1).
-            continue_on_error: If True, log errors and continue batch on individual failures.
+            continue_on_error: If True, log errors and continue after individual failures.
+                Otherwise, stop starting imports after the first failure, let in-progress
+                imports finish, and raise the first error.
             **kwargs: Extra parameters passed to process_preprocessed_output.
 
         Returns:
@@ -1294,11 +1301,14 @@ class ProcessorMixin(
         if not doc_dirs:
             return []
 
-        results: list[tuple[str, tuple[list[dict[str, Any]], str]]] = []
+        first_error: Exception | None = None
         semaphore = asyncio.Semaphore(max(1, concurrency))
 
         async def _process_one(doc_dir: Path):
+            nonlocal first_error
             async with semaphore:
+                if first_error is not None:
+                    return None
                 self.logger.info(f"Ingesting preprocessed directory: {doc_dir.name}")
                 try:
                     res = await self.process_preprocessed_output(
@@ -1311,28 +1321,27 @@ class ProcessorMixin(
                         include_layout_blocks=include_layout_blocks,
                         **kwargs,
                     )
-                    return doc_dir.name, res, None
+                    return doc_dir.name, res
                 except Exception as exc:
                     self.logger.error(
                         f"Failed ingesting preprocessed directory {doc_dir.name}: {exc}"
                     )
-                    if not continue_on_error:
-                        raise
-                    return doc_dir.name, None, exc
+                    if not continue_on_error and first_error is None:
+                        first_error = exc
+                    return None
 
         if concurrency > 1 and len(doc_dirs) > 1:
-            tasks = [_process_one(d) for d in doc_dirs]
-            batch_outcomes = await asyncio.gather(*tasks, return_exceptions=False)
-            for folder_name, res, _err in batch_outcomes:
-                if res is not None:
-                    results.append((folder_name, res))
+            batch_outcomes = await asyncio.gather(*(_process_one(d) for d in doc_dirs))
         else:
+            batch_outcomes = []
             for doc_dir in doc_dirs:
-                folder_name, res, _err = await _process_one(doc_dir)
-                if res is not None:
-                    results.append((folder_name, res))
+                batch_outcomes.append(await _process_one(doc_dir))
+                if first_error is not None:
+                    break
 
-        return results
+        if first_error is not None:
+            raise first_error
+        return [outcome for outcome in batch_outcomes if outcome is not None]
 
     async def _process_multimodal_content_batch_type_aware(
         self, multimodal_items: list[dict[str, Any]], file_path: str, doc_id: str

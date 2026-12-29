@@ -129,11 +129,14 @@ class _CallbackQueryHarness(QueryMixin):
 
     async def _process_multimodal_query_content(
         self, base_query: str, multimodal_content: list[dict[str, Any]]
-    ) -> str:
+    ) -> tuple[str, bool]:
         await asyncio.sleep(0)
         if self.caption_error is not None:
             raise self.caption_error
-        return f"User query: {base_query}\n\nRelated multimodal content description:\ntable summary"
+        return (
+            f"User query: {base_query}\n\nRelated multimodal content description:\ntable summary",
+            True,
+        )
 
     @staticmethod
     async def _stream(*chunks: str):

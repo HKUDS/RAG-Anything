@@ -12,11 +12,13 @@ from pathlib import Path
 from raganything.modal_ownership import (
     document_caption_entities,
     refresh_surviving_captions,
+    refresh_shared_sources,
 )
 from typing import Any
 
 from raganything.document_controls import (
     clear_cancelled,
+    delete_with_shared_chunks,
     is_sealed,
     release_shared_chunks,
 )
@@ -262,11 +264,36 @@ class DocumentDeletionMixin:
                 await document_caption_entities(self.lightrag, doc_id, current_status)
             )
             if names and cache:
-                await cache.upsert(
-                    {doc_id: {**cached, "pending_caption_refresh": sorted(names)}}
-                )
+                cached = {**cached, "pending_caption_refresh": sorted(names)}
+                await cache.upsert({doc_id: cached})
                 await cache.index_done_callback()
-            lr_res = await adelete_fn(doc_id, delete_llm_cache=delete_llm_cache)
+
+            # Core deletion discards the document indexes. Keep the affected keys
+            # until the graph and both vector stores have been refreshed.
+            pending = cached.get("pending_shared_sources", {})
+
+            async def remember_sources():
+                entities = await self.lightrag.full_entities.get_by_id(doc_id) or {}
+                relations = await self.lightrag.full_relations.get_by_id(doc_id) or {}
+                pending.update(
+                    file_path=current_status["file_path"],
+                    entities=entities.get("entity_names", []),
+                    relations=relations.get("relation_pairs", []),
+                )
+                if cache:
+                    await cache.upsert(
+                        {doc_id: {**cached, "pending_shared_sources": pending}}
+                    )
+                    await cache.index_done_callback()
+
+            if (current_status or {}).get("chunks_list") and not is_sealed(
+                current_status
+            ):
+                lr_res = await delete_with_shared_chunks(
+                    self.lightrag, doc_id, delete_llm_cache, remember_sources
+                )
+            else:
+                lr_res = await adelete_fn(doc_id, delete_llm_cache=delete_llm_cache)
             if hasattr(lr_res, "status"):
                 lightrag_result = {
                     "status": lr_res.status,
@@ -328,12 +355,14 @@ class DocumentDeletionMixin:
             }
 
         try:
+            if pending:
+                await refresh_shared_sources(self.lightrag, **pending)
             await refresh_surviving_captions(self.lightrag, names)
         except Exception as exc:
             return {
                 "status": "failed",
                 "doc_id": doc_id,
-                "message": f"Failed to refresh shared caption entities: {exc}",
+                "message": f"Failed to refresh shared graph sources: {exc}",
                 "multimodal_status_deleted": False,
                 "media_files_deleted": False,
                 "lightrag_result": lightrag_result,
