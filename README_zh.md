@@ -596,6 +596,8 @@ await rag.process_folder_complete(
 )
 ```
 
+使用 `BatchParser` 时，每个文件默认限时 300 秒，超时会停止 MinerU。大文件或首次下载模型时，可用 `BatchParser(timeout_per_file=900)` 延长时限。单次调用的覆盖方式见[批量处理指南](docs/batch_processing.md)。此限制不适用于 `process_folder_complete()`。
+
 递归处理文件夹时，同一文档的文本块和多模态块都保留相对于输入目录的路径，检索结果中可以区分 `2023/report.pdf` 和 `2024/report.pdf`。使用[增量批量解析](docs/batch_processing.md#incremental-folder-scans)时，没有解析出内容块的文件会标记为失败，下次扫描会重试。
 
 使用增强批量解析器 `BatchParser` 时，每个输入文件都会在 `output_dir` 下分配独立的输出目录，格式为 `<文件名>_<路径哈希>/`。路径哈希取自输入文件的绝对路径，因此不同目录中的同名文件不会共享批处理输出目录；同一个文件重复处理时也会使用稳定的位置。目录名过长时，只会截短文件名部分，保留完整的 8 位路径哈希。
@@ -617,9 +619,11 @@ class CustomModalProcessor(GenericModalProcessor):
 
 #### 5. 查询选项
 
-用 `aquery_with_multimodal` 查询表格时，可通过 `table_footnote` 传入一条脚注或多条脚注组成的列表。例如，营收一栏写着 `42`，脚注可以写 `单位为千美元`。生成表格描述时，提示词会要求模型保留原始数字和单位。升级后首次查询带脚注的表格时，会重新生成答案。
+用 `aquery_with_multimodal` 查询表格时，可通过 `table_footnote` 传入一条脚注或多条脚注组成的列表。例如，营收一栏写着 `42`，脚注可以写 `单位为千美元`。生成表格描述时，提示词会要求模型保留原始数字和单位。
 
-如果媒体描述生成失败，`aquery_with_multimodal` 仍可使用已有上下文回答。此时答案不会写入查询缓存，再次查询时会重试生成描述。
+图片查询可以用 `image_path` 代替 `img_path`。两个字段都有值时优先使用 `img_path`。多模态查询的缓存键现在包含当前使用的 `QUERY_*` 提示词模板。升级或修改这些模板后，再次查询可能会重新调用模型。
+
+如果媒体描述生成失败或只返回空白，`aquery_with_multimodal` 仍可使用已有上下文回答。此时答案不会写入查询缓存，再次查询时会重试生成描述。
 
 在检索模式下，`aquery_with_multimodal` 设置 `only_need_context=True` 或 `only_need_prompt=True` 时，每次都会查询当前索引。开启缓存后，相同输入和选项可以复用媒体描述。
 
