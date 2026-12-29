@@ -61,7 +61,12 @@ def public_url_for_local_path(
     except (ValueError, OSError, RuntimeError):
         return None
     encoded_path = quote(rel.as_posix(), safe="/")
-    return f"{base_url.rstrip('/')}/{encoded_path}"
+    # Append to the path without rewriting an existing query or fragment.
+    base, hash_mark, fragment = base_url.partition("#")
+    path, question_mark, query = base.partition("?")
+    return (
+        f"{path.rstrip('/')}/{encoded_path}{question_mark}{query}{hash_mark}{fragment}"
+    )
 
 
 def attach_public_media_urls(item: dict) -> None:
