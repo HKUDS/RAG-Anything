@@ -262,6 +262,49 @@ def test_html_table_with_thead_and_row_header_th_truncates():
     assert "rows omitted for context budget; total rows: 30" in truncated_multi
 
 
+def test_html_budget_keeps_scoped_column_headers_with_empty_corner():
+    from raganything.token_budget import TokenBudgetError, truncate_table
+
+    header = (
+        '<tr><td></td><th scope="col" colspan="2">Quarter</th></tr>'
+        "<tr><th>Metric</th><th>Q1</th><th>Q2</th></tr>"
+    )
+    row = '<tr><th scope="row">Sales</th><td>2</td><td>3</td></tr>'
+    body = "<table>" + header + row * 10 + "</table>"
+    expected = (
+        "<table><tbody>"
+        + header
+        + "<!-- 10 rows omitted for context budget; total rows: 10 -->"
+        + "</tbody></table>"
+    )
+    assert truncate_table(body, len(expected), len) == expected
+    with pytest.raises(TokenBudgetError, match="header"):
+        truncate_table(body, len(expected) - 1, len)
+
+
+def test_html_budget_counts_row_labels_as_data_even_without_td():
+    from raganything.token_budget import truncate_table
+
+    header = "<tr><th>Region</th><th>Year</th></tr>"
+    label = '<tr><th scope="row" colspan="2">EMEA</th></tr>'
+    row = '<tr><th scope="row">Paris</th><td>2025</td></tr>'
+    body = "<table>" + header + label + row * 9 + "</table>"
+    result = truncate_table(body, 240, len)
+    assert header + label in result
+    assert "total rows: 10" in result
+
+
+def test_html_budget_handles_data_cells_with_optional_end_tags():
+    from raganything.token_budget import truncate_table
+
+    header = "<tr><th>City</th><th>Year</th></tr>"
+    row = "<tr><th>Paris</th><td>2025</tr>"
+    body = "<table>" + header + row * 10 + "</table>"
+    result = truncate_table(body, 200, len)
+    assert header + row in result
+    assert "total rows: 10" in result
+
+
 def test_html_table_without_thead_distinguishes_column_and_row_headers():
     from raganything.token_budget import truncate_table
 
