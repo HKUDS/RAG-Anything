@@ -458,6 +458,9 @@ def test_standalone_continuation_label(field, label):
         ("表 1 续上页", "表 1（续上表）"),
         ("表 1（续1）", "表 1（续2）"),
         ("表 1（续一）", "表 1（续二）"),
+        ("表 1（续页1）", "表 1（续页2）"),
+        ("表 1 手续费及佣金续表", "表 1 手续费及佣金续表二"),
+        ("表 1 手续费及佣金续页1", "表 1 手续费及佣金续页2"),
         ("表 1（续表一）", "表 1（续第 2 页）"),
     ],
 )
@@ -483,6 +486,21 @@ def test_word_in_caption_keeps_its_own_continuations(first_marker, next_marker):
     assert second["table_body"] == (
         fees["table_body"] + "\n| Commission | 25 |\n| Total | 40 |"
     )
+
+
+@pytest.mark.parametrize("caption", ["表1长期支出明细续表", "表1支出明细续页数量"])
+def test_attached_continuation_requires_the_same_title_and_a_complete_marker(caption):
+    pages = [
+        {
+            "type": "table",
+            "page_idx": i,
+            "table_caption": [title],
+            "table_body": f"| Item | USD |\n|---|---|\n| Cost | {i} |",
+        }
+        for i, title in enumerate(["表1支出明细", caption])
+    ]
+
+    assert merge_continued_tables(pages) == pages
 
 
 def test_consumed_label_constrains_only_its_own_table():

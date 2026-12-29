@@ -242,7 +242,7 @@ _HTML_DATA_CELL_RE = re.compile(r"<td\b[^>]*>(.*?)</td>", re.IGNORECASE | re.DOT
 _HTML_TAG_STRIP_RE = re.compile(r"<[^>]+>")
 
 
-def _is_continuation_caption(text: str) -> bool:
+def _is_continuation_caption(text: str, previous: Optional[List[str]] = None) -> bool:
     """Return True if a short caption/text line marks a continued table."""
     cleaned = str(text or "").strip()
     if not cleaned or len(cleaned) > 100:
@@ -255,6 +255,17 @@ def _is_continuation_caption(text: str) -> bool:
     number = re.match(r"表\s*\d+(?:[.-]\d+)*[a-z]?", cleaned, re.IGNORECASE)
     if not number:
         return False
+    # OCR can join a repeated title and its marker without a space.
+    # Only split off a complete suffix from a title on the preceding page.
+    if previous:
+        title, _, suffix = cleaned.rpartition("续")
+        if (
+            title in previous
+            and suffix.startswith(("表", "页"))
+            and (len(suffix) == 1 or suffix[1:].isnumeric())
+        ):
+            return True
+
     caption = cleaned[number.end() :]
     if re.search(r"\b(?:续|接续|续[上前]?[表页])\b", caption):
         return True
@@ -262,7 +273,7 @@ def _is_continuation_caption(text: str) -> bool:
     # Numbered continuations include 续1, 续二, 续表三 and 续第 4 页.
     return any(
         part.removesuffix("页").isnumeric()
-        for part in re.findall(r"\b续表?(?:第\s*)?(\w+)", caption)
+        for part in re.findall(r"\b续[表页]?(?:第\s*)?(\w+)", caption)
     )
 
 
@@ -469,13 +480,11 @@ def _can_merge_table_captions(
         match = re.fullmatch(r"(.+?)[(（]續[)）]", caption.strip())
         if match and match[1].strip() not in prev_captions:
             return False
-    if all(_is_continuation_caption(c) for c in curr_captions):
-        return True
     prev_norm = {c.strip().lower() for c in prev_captions if c.strip()}
     curr_norm = {
         c.strip().lower()
         for c in curr_captions
-        if c.strip() and not _is_continuation_caption(c)
+        if c.strip() and not _is_continuation_caption(c, prev_captions)
     }
     if not curr_norm:
         return True
@@ -558,7 +567,7 @@ def merge_continued_tables(content_list: List[Dict[str, Any]]) -> List[Dict[str,
         markers = curr_captions + [
             extract_block_text(block) for block in result[i + 1 : j]
         ]
-        if not any(_is_continuation_caption(text) for text in markers):
+        if not any(_is_continuation_caption(text, prev_captions) for text in markers):
             i += 1
             continue
         numbers = _table_numbers(prev_captions + markers)
@@ -599,7 +608,9 @@ def merge_continued_tables(content_list: List[Dict[str, Any]]) -> List[Dict[str,
 
         combined_captions = list(prev_captions)
         for cap in curr_captions:
-            if cap not in combined_captions and not _is_continuation_caption(cap):
+            if cap not in combined_captions and not _is_continuation_caption(
+                cap, prev_captions
+            ):
                 combined_captions.append(cap)
         if combined_captions or "table_caption" in item or "table_caption" in next_item:
             item["table_caption"] = combined_captions
