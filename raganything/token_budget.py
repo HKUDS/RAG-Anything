@@ -2,14 +2,14 @@
 
 import re
 
+from raganything.table_headers import leading_column_headers
+
 _HTML_COMMENT_RE = re.compile(r"<!--.*?(?:-->|\Z)", re.DOTALL)
 _TABLE_OPEN_RE = re.compile(r"<table(?=[\s>/])", re.IGNORECASE)
 _TR_RE = re.compile(r"<tr(?=[\s>/])[^>]*>.*?</tr\s*>", re.IGNORECASE | re.DOTALL)
 _THEAD_RE = re.compile(
     r"<thead(?=[\s>/])[^>]*>(.*?)</thead\s*>", re.IGNORECASE | re.DOTALL
 )
-_TH_RE = re.compile(r"<th(?=[\s>/])", re.IGNORECASE)
-_TD_RE = re.compile(r"<td(?=[\s>/])", re.IGNORECASE)
 _CAPTION_RE = re.compile(
     r"<caption(?=[\s>/])[^>]*>.*?</caption\s*>", re.IGNORECASE | re.DOTALL
 )
@@ -61,12 +61,8 @@ def _html_header_row_count(body, rows):
         thead_rows = _TR_RE.findall(thead.group(1))
         if thead_rows:
             return len(thead_rows)
-    header_count = 0
-    for row in rows:
-        if not _TH_RE.search(row) or _TD_RE.search(row):
-            break
-        header_count += 1
-    return max(1, header_count)
+    # Even a headerless key-value table retains its first row for context.
+    return max(1, leading_column_headers(rows))
 
 
 def truncate_table(body, budget, count_tokens):
