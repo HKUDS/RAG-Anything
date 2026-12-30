@@ -144,8 +144,21 @@ class MultimodalIngestMixin:
             finally:
                 skip_kg_for.reset(token)
 
-        # Both paths have stored their chunks. A failed status write must reach
-        # the ingestion's error handler without running the processors again.
+        # Vector-only inserts skip the graph merge and its _insert_done().
+        # Flush both chunk stores outside the batch fallback so a failed save
+        # cannot rerun captions or publish a completed document.
+        if await is_vector_only(self.lightrag, doc_id):
+            try:
+                for storage in (self.lightrag.text_chunks, self.lightrag.chunks_vdb):
+                    if await storage.index_done_callback() is False:
+                        raise RuntimeError(
+                            f"Failed to persist vector-only chunks for {doc_id} "
+                            f"in {storage.namespace}"
+                        )
+            except Exception as error:
+                await self._mark_multimodal_failed(doc_id, file_path, error)
+                raise
+
         await self._commit_document(doc_id)
 
         log_message = "Multimodal content processing complete"

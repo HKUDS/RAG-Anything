@@ -128,8 +128,18 @@ async def chunk_count(rag, doc_id):
     return len([c for c in await rag.lightrag.text_chunks.get_by_ids(ids) if c])
 
 
+async def check_vector_only_chunks(rag, llm):
+    await rag._ensure_lightrag_initialized()
+    assert await rag.is_document_fully_processed("doc-a")
+    result = await rag.lightrag.aquery_data(
+        "alpha", QueryParam(mode="naive", enable_rerank=False)
+    )
+    assert len(result["data"]["chunks"]) >= 2
+    await assert_chunks_belong_to(rag, "doc-a")
+
+
 @pytest.mark.asyncio
-async def test_vector_only_document_has_chunks_but_no_graph(rag, llm):
+async def test_vector_only_document_has_chunks_but_no_graph(rag, llm, tmp_path):
     try:
         await rag.insert_content_list(
             text("alpha") + [TABLE],
@@ -145,6 +155,42 @@ async def test_vector_only_document_has_chunks_but_no_graph(rag, llm):
         assert not await has_node(rag, "ALPHA")
         assert not await has_node(rag, "Tbl (table)")
         assert not (await rag.lightrag.full_entities.get_by_id("doc-a"))
+        # The writer still has the chunks in memory. Check a fresh reader.
+        await run_in_new_process(tmp_path, rag, check_vector_only_chunks)
+    finally:
+        await close(rag)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("force", [False, True])
+async def test_vector_only_table_save_failure_is_retryable(rag, llm, force):
+    try:
+        await rag._ensure_lightrag_initialized()
+        if force:
+            await rag.insert_content_list(
+                [TABLE], "a.pdf", doc_id="doc-a", extract_knowledge_graph=False
+            )
+        with patch.object(
+            rag.lightrag.chunks_vdb, "index_done_callback", return_value=False
+        ) as save:
+            with pytest.raises(RuntimeError, match="persist.*chunks"):
+                await rag.insert_content_list(
+                    [TABLE],
+                    "a.pdf",
+                    doc_id="doc-a",
+                    extract_knowledge_graph=False,
+                    force_multimodal_reprocess=force,
+                )
+            save.assert_awaited_once()
+        status = await rag.get_document_processing_status("doc-a")
+        assert status["status"] == DocStatus.FAILED
+        assert not status["multimodal_processed"]
+
+        await rag.insert_content_list(
+            [TABLE], "a.pdf", doc_id="doc-a", extract_knowledge_graph=False
+        )
+        assert await rag.is_document_fully_processed("doc-a")
+        assert llm.state.extractions == []
     finally:
         await close(rag)
 
