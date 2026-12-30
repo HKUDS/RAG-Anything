@@ -1415,7 +1415,7 @@ The [Ollama example](examples/ollama_integration_example.py) accepts `--multimod
 
 - **PDFs** - Research papers, reports, presentations
 - **Office Documents** - DOC, DOCX, PPT, PPTX, XLS, XLSX
-- **Images** - JPG, PNG, BMP, TIFF, GIF, WebP
+- **Images** - JPG, PNG, BMP, TIFF (all pages of a multi-page scan), GIF, WebP
 - **Text Files** - TXT, MD
 - **HTML** - HTML, HTM, XHTML (Docling parser only: install it with `pip install docling` and select it with `RAGAnythingConfig(parser="docling")` or `PARSER=docling`). MinerU and PaddleOCR raise an error for these files instead of converting them to PDF with LibreOffice, because that conversion fetches remote URLs and embeds local files referenced by the page. HTML is recognised by file extension: HTML content saved under an Office extension (for example `.doc` or `.xls`) is still converted by LibreOffice. Docling joins inline text runs on the same page, so a change in formatting within a word no longer splits the paragraph. Equations and page breaks still separate blocks.
 

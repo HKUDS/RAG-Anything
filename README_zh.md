@@ -1321,7 +1321,7 @@ CPU 批处理镜像的运行方式见[容器文档](docs/docker_deployment.md#�
 
 - **PDF** - 研究论文、报告、演示文稿
 - **Office文档** - DOC、DOCX、PPT、PPTX、XLS、XLSX
-- **图像** - JPG、PNG、BMP、TIFF、GIF、WebP
+- **图像** - JPG、PNG、BMP、TIFF（多页扫描件会解析所有页面）、GIF、WebP
 - **文本文件** - TXT、MD
 - **HTML** - HTML、HTM、XHTML（仅 Docling 解析器：使用 `pip install docling` 安装，并通过 `RAGAnythingConfig(parser="docling")` 或 `PARSER=docling` 选择）。MinerU 和 PaddleOCR 遇到这些文件会直接报错，而不是用 LibreOffice 转成 PDF，因为该转换会请求网页引用的远程 URL 并嵌入其引用的本地文件。HTML 按文件扩展名识别：以 Office 扩展名（如 `.doc`、`.xls`）保存的 HTML 内容仍会交给 LibreOffice 转换。Docling 会把同一页内因行内样式变化而拆开的纯文本拼回原段落，保留单词和空格。公式和分页仍会分隔内容块。
 
