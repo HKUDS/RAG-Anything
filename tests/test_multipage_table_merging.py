@@ -193,6 +193,23 @@ class TestMergeContinuedTables:
 
         assert merge_continued_tables(tables) == tables
 
+    def test_markdown_page_break_preserves_unicode_inside_cells(self):
+        header = "| City | Note |\r\n| --- | --- |"
+        first = "| Oslo | Paid\u2028in full |"
+        second = "| Lima | Due\u0085tomorrow |"
+        pages = [
+            {
+                "type": "table",
+                "table_body": header + "\r" + row,
+                "table_caption": ["Sales (continued)" if index else "Sales"],
+                "page_idx": index,
+            }
+            for index, row in enumerate((first, second))
+        ]
+
+        (table,) = merge_continued_tables(pages)
+        assert table["table_body"].split("\n") == [*header.split("\r\n"), first, second]
+
     def test_merge_two_page_markdown_table_with_repeated_header(self):
         content_list = [
             {
