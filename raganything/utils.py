@@ -16,6 +16,7 @@ from lightrag.utils import logger
 
 from raganything.image_signature import SIGNATURE_BYTES, looks_like_image
 from raganything.mineru_content import list_item_texts
+from raganything.token_budget import strip_html_comments
 
 
 MODAL_CONTENT_TYPES = frozenset(
@@ -382,6 +383,31 @@ def _html_header_row_count(body: str, rows: List[str]) -> int:
     return len(rows)
 
 
+def _is_outer_html_table(body: str) -> bool:
+    """A pipe outside the table can put the entire HTML example in one cell."""
+    opening = _HTML_TABLE_OPEN_RE.search(body)
+    if not opening:
+        return False
+    closing = re.search(r"</table\s*>", body, re.IGNORECASE)
+    before = body[: opening.start()]
+    after = body[closing.end() :] if closing else ""
+    if "|" not in before and "|" not in after:
+        return True
+
+    # A wrapper may contain a pipe in its own attributes or figure caption.
+    wrapper = re.match(r"\s*<([a-z][\w:-]*)(?=[\s>])", before, re.IGNORECASE)
+    if not wrapper:
+        return False
+    depth = 0
+    for tag in re.finditer(rf"<(/?){wrapper[1]}(?=[\s>])[^>]*>", body, re.IGNORECASE):
+        if tag[0].endswith("/>"):
+            continue
+        depth += -1 if tag[1] else 1
+        if depth == 0:
+            return not body[tag.end() :].strip()
+    return False
+
+
 def _try_merge_html_tables(prev_body: str, curr_body: str) -> Optional[str]:
     """Merge two HTML <table> blocks if their column counts match."""
     if "<table" not in prev_body.lower() or "<table" not in curr_body.lower():
@@ -556,18 +582,25 @@ def merge_continued_tables(content_list: List[Dict[str, Any]]) -> List[Dict[str,
         prev_body_str = format_table_body(get_table_body(item))
         curr_body_str = format_table_body(get_table_body(next_item))
 
+        # Strip archived HTML only when both outer tables are HTML. Markdown
+        # cells may contain entire HTML examples, including comments.
+        bodies = (prev_body_str, curr_body_str)
+        html_bodies = tuple(strip_html_comments(body) for body in bodies)
+        outer_html = [_is_outer_html_table(body) for body in html_bodies]
+        if all(outer_html):
+            bodies = html_bodies
+
         # A nested row ends the flat row match too early. Keep both blocks
         # intact, even when a cell contains pipes that look like Markdown.
-        if any(
-            len(_HTML_TABLE_OPEN_RE.findall(body)) > 1
-            for body in (prev_body_str, curr_body_str)
-        ):
+        if any(len(_HTML_TABLE_OPEN_RE.findall(body)) > 1 for body in bodies):
             i += 1
             continue
 
-        merged_body = _try_merge_html_tables(prev_body_str, curr_body_str)
-        if merged_body is None:
-            merged_body = _try_merge_markdown_tables(prev_body_str, curr_body_str)
+        merged_body = None
+        if all(outer_html):
+            merged_body = _try_merge_html_tables(*bodies)
+        elif not any(outer_html):
+            merged_body = _try_merge_markdown_tables(*bodies)
 
         if merged_body is None:
             i += 1
