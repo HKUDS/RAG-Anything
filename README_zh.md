@@ -1079,6 +1079,8 @@ answer = await rag.aquery("报告的结论是什么？", mode="naive")
 
 `insert_content_list`、`process_folder_complete` 和 `process_documents_with_rag_batch` 也支持该参数。新文档默认构建图谱。仅写入向量的设置会在自动重试、工作区重启和强制重跑多模态处理时保留。若要更改设置，请删除该文档后重新入库。使用此功能需要 LightRAG 1.4.x 的 `_process_extract_entities` 接口，存储后端需保留文档状态中的元数据。
 
+仅写入向量时，系统会先保存多模态片段和对应向量，再将文档标记为已完成。保存失败后，可使用相同的文档 ID 重试。
+
 #### 8c. 取消单份文档的入库
 
 在另一个任务中调用 `cancel_document`，传入文档 ID 或文件完整路径，可以取消排队中或正在入库的文档。解析前如尚未分配文档 ID，请使用完整路径。

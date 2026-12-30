@@ -17,6 +17,11 @@ for that call. Concurrent calls can use different parsers and the configured
 default is unchanged. For Office files, MinerU applies the selected `parse_method`
 to the PDF produced by LibreOffice.
 
+The method returns `False` if LightRAG reports that this submission failed
+before the call returns. A busy pipeline can queue the document and return
+`True` while indexing is still pending. Check the document status before
+assuming the content is available for retrieval.
+
 ## Embedding dimensions in OpenAI-compatible examples
 
 Set `EMBEDDING_DIM` to the size of each vector. For an endpoint that accepts
@@ -118,6 +123,7 @@ after the model recovers.
 `merge_continued_tables=True` (`MERGE_CONTINUED_TABLES=true`) opts into merging
 adjacent-page table fragments with matching columns and an explicit continuation
 caption/label. Same-page, unlabelled and conflicting numbered tables stay separate.
+A title such as `表 1 手续费` (fees) does not mark a continuation. When joining HTML tables, rows inside HTML comments stay hidden.
 If either fragment contains nested HTML tables, both fragments stay separate to preserve the inner rows and surrounding cells.
 Traditional Chinese continuation labels such as `續表 1` and `財務狀況表（續）` are recognized. A different title before `（續）` keeps the tables separate.
 The result retains `page_idx`, `page_idx_end` and source images in `table_img_paths`.
@@ -183,6 +189,10 @@ optional CPU batch image.
 时，图片、表格、公式及通用内容的描述生成会明确报错，不会把原始元数据当成完成
 的模型分析。旧 `check_mineru_installation()` 接口作为弃用别名保留。
 
+`process_document_complete_lightrag_api` 在返回前确认本次入库失败时会返回
+`False`。流水线繁忙时，文档进入队列后就可能返回 `True`。如需确认能否检索，
+请查看文档的处理状态。
+
 音频默认仍为本地 faster-whisper。`asr_mode="online"` 需要运行时提供端点、模型和
 凭据，端点应支持 `/audio/transcriptions` 的 `verbose_json` 响应。只支持其他响应
 格式的服务请使用自定义适配器。`asr_mode="custom"` 配合 `asr_model_func` 支持同步
@@ -207,6 +217,7 @@ optional CPU batch image.
 
 跨页表格合并默认关闭。启用后只合并相邻页、有明确续表标记且列数匹配的表格，
 保留起止页码及各页图片路径。同页表格、无标记表格和编号冲突的表格不会合并。
+标题中的“手续费”等普通词不会触发续表合并。合并 HTML 表格时会忽略注释中的行。
 任一片段中含有嵌套 HTML 表格时，两个片段会保持独立，以保留内层表格和外层单元格的内容。
 支持繁体中文续表标记，例如 `續表 1` 和 `財務狀況表（續）`。如果 `（續）` 前的表名和上一页不同，两个表会保持独立。
 切换开关会使原解析缓存失效。
