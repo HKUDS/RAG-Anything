@@ -88,6 +88,7 @@ def _fake_shared_storage(monkeypatch):
     fake_kg.shared_storage = fake
     monkeypatch.setitem(sys.modules, "lightrag.kg", fake_kg)
     monkeypatch.setitem(sys.modules, "lightrag.kg.shared_storage", fake)
+    return pipeline_status
 
 
 class FakeDocStatus:
@@ -251,7 +252,40 @@ def test_initialization_failure_record_timestamps_are_never_empty():
     assert failed["created_at"], "created_at must be a real timestamp"
 
 
-def test_mineru_failure_persists_mineru_output_and_hint_in_doc_status():
+@pytest.mark.parametrize(
+    "status, stored_track, returned_track, busy",
+    [
+        (DocStatus.PENDING, "current", "current", True),
+        (DocStatus.PENDING, "current", "current", False),
+        (DocStatus.FAILED, "current", "current", True),
+        (DocStatus.FAILED, "previous", "current", False),
+        (DocStatus.FAILED, None, None, False),
+    ],
+)
+def test_api_does_not_wait_for_a_retry_or_report_an_older_failure(
+    _fake_shared_storage, status, stored_track, returned_track, busy
+):
+    processor = DummyProcessor()
+    processor.parsed_content_list = [{"type": "text", "text": "example"}]
+    _fake_shared_storage["busy"] = busy
+    record = {"status": status, "track_id": stored_track}
+
+    async def insert(**kwargs):
+        await processor.lightrag.doc_status.upsert({kwargs["ids"]: record.copy()})
+        return returned_track
+
+    processor.lightrag.ainsert = insert
+    result = asyncio.run(
+        asyncio.wait_for(processor.process_document_complete_lightrag_api("a.pdf"), 2)
+    )
+
+    assert result is True
+    assert processor.lightrag.doc_status.records["doc-api"] == record
+
+
+def test_mineru_failure_persists_mineru_output_and_hint_in_doc_status(
+    _fake_shared_storage,
+):
     """error_msg holds only stderr lines mentioning "error" (for a CLI error
     box, just its top border); the persisted status must carry MinerU's real
     error text and the remediation hint as well."""
@@ -274,3 +308,5 @@ def test_mineru_failure_persists_mineru_output_and_hint_in_doc_status():
     assert failed["status"] == DocStatus.FAILED
     assert failed["error_msg"].startswith("╭─ Error ───╮\n\n" + output)
     assert "MinerU 4.x is not supported yet" in failed["error_msg"]
+    assert "processing failed" in _fake_shared_storage["latest_message"]
+    assert not _fake_shared_storage["scan_disabled"]

@@ -578,13 +578,31 @@ class ProcessorMixin(
             **kwargs: Additional parameters for parser (e.g., lang, device,
                 start_page, end_page, formula, table, backend, source,
                 include_layout_blocks)
+
+        Returns:
+            False for a known failure, True for a successful or queued submission.
+            This method does not wait for a busy LightRAG pipeline.
         """
         # Use full path or basename based on config
         file_name = self._get_file_reference(file_path)
         doc_pre_id = f"doc-pre-{file_name}"
         pipeline_status = None
         pipeline_status_lock = None
-        current_doc_status = {}  # initialised here so the except block can always unpack it
+        pipeline_message = f"RAGAnything processing failed for {file_name}"
+        current_doc_status = {}
+
+        def is_tracked_document(record: dict[str, Any] | None) -> bool:
+            # An explicit ID can coincide with the bookkeeping key. Once
+            # LightRAG owns it, overwriting FAILED would prevent a retry.
+            return doc_id == doc_pre_id and bool(record and record.get("track_id"))
+
+        async def update_placeholder(status: DocStatus, error_msg: str = "") -> None:
+            if is_tracked_document(current_doc_status):
+                return
+            payload = {**current_doc_status, "status": status, "error_msg": error_msg}
+            payload.pop("content", None)
+            payload.pop("multimodal_content", None)
+            await self.lightrag.doc_status.upsert({doc_pre_id: payload})
 
         async def mark_initialization_failed(error_msg: str) -> None:
             """Persist init failures when LightRAG doc_status is already available."""
@@ -599,6 +617,8 @@ class ProcessorMixin(
 
             try:
                 existing_status = await doc_status.get_by_id(doc_pre_id)
+                if is_tracked_document(existing_status):
+                    return
                 failed_status = {
                     "status": DocStatus.FAILED,
                     "error_msg": error_msg,
@@ -708,18 +728,7 @@ class ProcessorMixin(
                 pipeline_status.update({"scan_disabled": True})
                 pipeline_status["history_messages"].append("Now is not allowed to scan")
 
-            handling_status = {
-                **current_doc_status,
-                "status": DocStatus.HANDLING,
-                "error_msg": "",
-            }
-            handling_status.pop("content", None)
-            handling_status.pop("multimodal_content", None)
-            await self.lightrag.doc_status.upsert(
-                {
-                    doc_pre_id: handling_status,
-                }
-            )
+            await update_placeholder(DocStatus.HANDLING)
 
             content_list = []
             content_based_doc_id = ""
@@ -748,35 +757,13 @@ class ProcessorMixin(
                     error_message = f"{error_message}\n\n{e.output}"
                 if getattr(e, "hint", None):
                     error_message = f"{error_message}\n\n{e.hint}"
-                failed_status = {
-                    **current_doc_status,
-                    "status": DocStatus.FAILED,
-                    "error_msg": error_message,
-                }
-                failed_status.pop("content", None)
-                failed_status.pop("multimodal_content", None)
-                await self.lightrag.doc_status.upsert(
-                    {
-                        doc_pre_id: failed_status,
-                    }
-                )
+                await update_placeholder(DocStatus.FAILED, error_message)
                 self.logger.info(
                     f"Error processing document {file_path}: MineruExecutionError"
                 )
                 return False
             except Exception as e:
-                failed_status = {
-                    **current_doc_status,
-                    "status": DocStatus.FAILED,
-                    "error_msg": str(e),
-                }
-                failed_status.pop("content", None)
-                failed_status.pop("multimodal_content", None)
-                await self.lightrag.doc_status.upsert(
-                    {
-                        doc_pre_id: failed_status,
-                    }
-                )
+                await update_placeholder(DocStatus.FAILED, str(e))
                 self.logger.info(f"Error processing document {file_path}: {e!s}")
                 return False
 
@@ -831,52 +818,43 @@ class ProcessorMixin(
                     ids=doc_id,
                     scheme_name=scheme_name,
                 )
-                await self._annotate_text_chunk_pages(
-                    doc_id,
-                    track_id,
-                    text_content,
-                    page_intervals,
-                    split_by_character,
-                    split_by_character_only,
-                )
+                # ainsert returns a track ID even when extraction failed. A busy
+                # pipeline can still retry the document, and a duplicate keeps
+                # the original track ID, so neither is a failure of this call.
+                try:
+                    record = await self.lightrag.doc_status.get_by_id(doc_id)
+                except Exception as exc:
+                    self.logger.warning(f"Could not check {doc_id} status: {exc}")
+                    record = None
+                if track_id and record and record.get("track_id") == track_id:
+                    failed = record.get("status") == DocStatus.FAILED
+                    if failed and not pipeline_status.get("busy"):
+                        if doc_id == doc_pre_id:
+                            current_doc_status = record
+                        raise RuntimeError(
+                            record.get("error_msg") or "LightRAG text insertion failed"
+                        )
+                    await self._annotate_text_chunk_pages(
+                        doc_id,
+                        track_id,
+                        text_content,
+                        page_intervals,
+                        split_by_character,
+                        split_by_character_only,
+                        record=record,
+                    )
 
+            pipeline_message = f"RAGAnything processing completed for {file_name}"
             self.logger.info(f"Document {file_path} processing completed successfully")
             return True
 
         except Exception as e:
+            pipeline_message = f"RAGAnything processing failed for {file_name}: {e!s}"
             self.logger.error(f"Error processing document {file_path}: {e!s}")
             self.logger.debug("Exception details:", exc_info=True)
 
-            # Update doc status to Failed
-            await self.lightrag.doc_status.upsert(
-                {
-                    doc_pre_id: {
-                        **current_doc_status,
-                        "status": DocStatus.FAILED,
-                        "error_msg": str(e),
-                    }
-                }
-            )
+            await update_placeholder(DocStatus.FAILED, str(e))
             await self.lightrag.doc_status.index_done_callback()
-
-            # Update pipeline status
-            if pipeline_status_lock and pipeline_status:
-                try:
-                    async with pipeline_status_lock:
-                        pipeline_status.update({"scan_disabled": False})
-                        error_msg = (
-                            f"RAGAnything processing failed for {file_name}: {e!s}"
-                        )
-                        pipeline_status["latest_message"] = error_msg
-                        pipeline_status["history_messages"].append(error_msg)
-                        pipeline_status["history_messages"].append(
-                            "Now is allowed to scan"
-                        )
-                except Exception as pipeline_update_error:
-                    self.logger.error(
-                        f"Failed to update pipeline status: {pipeline_update_error}"
-                    )
-
             return False
 
         finally:
@@ -884,12 +862,8 @@ class ProcessorMixin(
                 try:
                     async with pipeline_status_lock:
                         pipeline_status.update({"scan_disabled": False})
-                        pipeline_status["latest_message"] = (
-                            f"RAGAnything processing completed for {file_name}"
-                        )
-                        pipeline_status["history_messages"].append(
-                            f"RAGAnything processing completed for {file_name}"
-                        )
+                        pipeline_status["latest_message"] = pipeline_message
+                        pipeline_status["history_messages"].append(pipeline_message)
                         pipeline_status["history_messages"].append(
                             "Now is allowed to scan"
                         )

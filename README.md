@@ -1117,6 +1117,8 @@ delete that document and ingest it again. This option requires LightRAG 1.4.x
 with the `_process_extract_entities` hook and a store that preserves document
 status metadata.
 
+For vector-only documents, RAG-Anything saves multimodal chunks and their vectors before marking the document complete. If a save fails, retry with the same document ID.
+
 #### 8c. Per-document cancellation
 
 To stop a queued or running ingestion, call `cancel_document` from another

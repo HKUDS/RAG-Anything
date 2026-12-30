@@ -16,6 +16,7 @@ from lightrag.utils import logger
 
 from raganything.image_signature import SIGNATURE_BYTES, looks_like_image
 from raganything.mineru_content import list_item_texts
+from raganything.token_budget import strip_html_comments
 
 
 MODAL_CONTENT_TYPES = frozenset(
@@ -211,7 +212,6 @@ _CONTINUATION_MARKER_RE = re.compile(
     r"|續表(?:\s*\d+(?:[.-]\d+)*[a-z]?)?"
     r"|.*[(（]續[)）]"
     r"|.*[(（]续[)）].*"
-    r"|表\s*\d+.*续.*"
     r")$"
 )
 
@@ -243,12 +243,39 @@ _HTML_DATA_CELL_RE = re.compile(r"<td\b[^>]*>(.*?)</td>", re.IGNORECASE | re.DOT
 _HTML_TAG_STRIP_RE = re.compile(r"<[^>]+>")
 
 
-def _is_continuation_caption(text: str) -> bool:
+def _is_continuation_caption(text: str, previous: Optional[List[str]] = None) -> bool:
     """Return True if a short caption/text line marks a continued table."""
     cleaned = str(text or "").strip()
     if not cleaned or len(cleaned) > 100:
         return False
-    return bool(_CONTINUATION_MARKER_RE.match(cleaned))
+    if _CONTINUATION_MARKER_RE.match(cleaned):
+        return True
+
+    # Look for whole markers after the table number. This admits 表1续
+    # without treating the 续 in 手续费 (fees) or 续约 (renewal) as a marker.
+    number = re.match(r"表\s*\d+(?:[.-]\d+)*[a-z]?", cleaned, re.IGNORECASE)
+    if not number:
+        return False
+    # OCR can join a repeated title and its marker without a space.
+    # Only split off a complete suffix from a title on the preceding page.
+    if previous:
+        title, _, suffix = cleaned.rpartition("续")
+        if (
+            title in previous
+            and suffix.startswith(("表", "页"))
+            and (len(suffix) == 1 or suffix[1:].isnumeric())
+        ):
+            return True
+
+    caption = cleaned[number.end() :]
+    if re.search(r"\b(?:续|接续|续[上前]?[表页])\b", caption):
+        return True
+
+    # Numbered continuations include 续1, 续二, 续表三 and 续第 4 页.
+    return any(
+        part.removesuffix("页").isnumeric()
+        for part in re.findall(r"\b续[表页]?(?:第\s*)?(\w+)", caption)
+    )
 
 
 def _is_ignorable_intervening_block(item: Dict[str, Any]) -> bool:
@@ -287,8 +314,13 @@ def _is_md_separator_row(cells: List[str]) -> bool:
 
 def _try_merge_markdown_tables(prev_body: str, curr_body: str) -> Optional[str]:
     """Merge two Markdown pipe tables if their column counts match."""
-    prev_lines = [ln.strip() for ln in prev_body.strip().splitlines() if ln.strip()]
-    curr_lines = [ln.strip() for ln in curr_body.strip().splitlines() if ln.strip()]
+
+    def rows(body: str) -> List[str]:
+        # Only CR and LF end Markdown rows. Unicode separators can be cell text.
+        return [ln.strip() for ln in re.split(r"\r\n?|\n", body) if ln.strip()]
+
+    prev_lines = rows(prev_body)
+    curr_lines = rows(curr_body)
     if not prev_lines or not curr_lines:
         return None
 
@@ -382,6 +414,31 @@ def _html_header_row_count(body: str, rows: List[str]) -> int:
     return len(rows)
 
 
+def _is_outer_html_table(body: str) -> bool:
+    """A pipe outside the table can put the entire HTML example in one cell."""
+    opening = _HTML_TABLE_OPEN_RE.search(body)
+    if not opening:
+        return False
+    closing = re.search(r"</table\s*>", body, re.IGNORECASE)
+    before = body[: opening.start()]
+    after = body[closing.end() :] if closing else ""
+    if "|" not in before and "|" not in after:
+        return True
+
+    # A wrapper may contain a pipe in its own attributes or figure caption.
+    wrapper = re.match(r"\s*<([a-z][\w:-]*)(?=[\s>])", before, re.IGNORECASE)
+    if not wrapper:
+        return False
+    depth = 0
+    for tag in re.finditer(rf"<(/?){wrapper[1]}(?=[\s>])[^>]*>", body, re.IGNORECASE):
+        if tag[0].endswith("/>"):
+            continue
+        depth += -1 if tag[1] else 1
+        if depth == 0:
+            return not body[tag.end() :].strip()
+    return False
+
+
 def _try_merge_html_tables(prev_body: str, curr_body: str) -> Optional[str]:
     """Merge two HTML <table> blocks if their column counts match."""
     if "<table" not in prev_body.lower() or "<table" not in curr_body.lower():
@@ -454,13 +511,11 @@ def _can_merge_table_captions(
         match = re.fullmatch(r"(.+?)[(（]續[)）]", caption.strip())
         if match and match[1].strip() not in prev_captions:
             return False
-    if all(_is_continuation_caption(c) for c in curr_captions):
-        return True
     prev_norm = {c.strip().lower() for c in prev_captions if c.strip()}
     curr_norm = {
         c.strip().lower()
         for c in curr_captions
-        if c.strip() and not _is_continuation_caption(c)
+        if c.strip() and not _is_continuation_caption(c, prev_captions)
     }
     if not curr_norm:
         return True
@@ -543,7 +598,7 @@ def merge_continued_tables(content_list: List[Dict[str, Any]]) -> List[Dict[str,
         markers = curr_captions + [
             extract_block_text(block) for block in result[i + 1 : j]
         ]
-        if not any(_is_continuation_caption(text) for text in markers):
+        if not any(_is_continuation_caption(text, prev_captions) for text in markers):
             i += 1
             continue
         numbers = _table_numbers(prev_captions + markers)
@@ -556,18 +611,25 @@ def merge_continued_tables(content_list: List[Dict[str, Any]]) -> List[Dict[str,
         prev_body_str = format_table_body(get_table_body(item))
         curr_body_str = format_table_body(get_table_body(next_item))
 
+        # Strip archived HTML only when both outer tables are HTML. Markdown
+        # cells may contain entire HTML examples, including comments.
+        bodies = (prev_body_str, curr_body_str)
+        html_bodies = tuple(strip_html_comments(body) for body in bodies)
+        outer_html = [_is_outer_html_table(body) for body in html_bodies]
+        if all(outer_html):
+            bodies = html_bodies
+
         # A nested row ends the flat row match too early. Keep both blocks
         # intact, even when a cell contains pipes that look like Markdown.
-        if any(
-            len(_HTML_TABLE_OPEN_RE.findall(body)) > 1
-            for body in (prev_body_str, curr_body_str)
-        ):
+        if any(len(_HTML_TABLE_OPEN_RE.findall(body)) > 1 for body in bodies):
             i += 1
             continue
 
-        merged_body = _try_merge_html_tables(prev_body_str, curr_body_str)
-        if merged_body is None:
-            merged_body = _try_merge_markdown_tables(prev_body_str, curr_body_str)
+        merged_body = None
+        if all(outer_html):
+            merged_body = _try_merge_html_tables(*bodies)
+        elif not any(outer_html):
+            merged_body = _try_merge_markdown_tables(*bodies)
 
         if merged_body is None:
             i += 1
@@ -584,7 +646,9 @@ def merge_continued_tables(content_list: List[Dict[str, Any]]) -> List[Dict[str,
 
         combined_captions = list(prev_captions)
         for cap in curr_captions:
-            if cap not in combined_captions and not _is_continuation_caption(cap):
+            if cap not in combined_captions and not _is_continuation_caption(
+                cap, prev_captions
+            ):
                 combined_captions.append(cap)
         if combined_captions or "table_caption" in item or "table_caption" in next_item:
             item["table_caption"] = combined_captions

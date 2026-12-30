@@ -64,6 +64,152 @@ class TestMergeContinuedTables:
         assert body.count("Month") == 1
         assert body.index("January") < body.index("February") < body.index("March")
 
+    @pytest.mark.parametrize(
+        "hidden",
+        [
+            "<!-- old row\n<tr><td>obsolete</td></tr> -->",
+            "<!-- <table><tr><td>obsolete</td></tr></table> -->",
+        ],
+    )
+    def test_html_continuation_ignores_commented_rows_and_closing_tags(self, hidden):
+        header = "<tr><th>Month</th></tr>"
+        first = "<tr><td>January</td></tr>"
+        second = '<tr><td title="HTML begins with <!--">February</td></tr>'
+        third = "<tr><td>March</td></tr>"
+        tables = [
+            {
+                "type": "table",
+                "page_idx": 0,
+                "table_body": (
+                    f"<table><tbody>{header}{first}</tbody><!-- </tbody> --></table>"
+                ),
+            },
+            {
+                "type": "table",
+                "page_idx": 1,
+                "table_caption": ["Continued"],
+                "table_body": f"<table><tbody>{header}{hidden}{second}{third}</tbody></table>",
+            },
+        ]
+
+        (merged,) = merge_continued_tables(tables)
+        body = merged["table_body"]
+        assert "obsolete" not in body
+        assert body.count("Month") == 1
+        assert second in body
+        assert body.index("January") < body.index("February") < body.index("March")
+        assert body.index("March") < body.index("</tbody>")
+
+    def test_commented_table_does_not_promote_a_cell_example_to_a_table(self):
+        example = "<table><tr><td>sample</td></tr></table>"
+        tables = [
+            {
+                "type": "table",
+                "page_idx": page,
+                "table_caption": ["Continued"] if page else [],
+                "table_data": [
+                    ["Month", "Example"],
+                    [month, example + ("<!-- <table>old</table> -->" if page else "")],
+                ],
+            }
+            for page, month in enumerate(("January", "February"))
+        ]
+
+        assert merge_continued_tables(tables) == tables
+
+    @pytest.mark.parametrize("form", ["grid", "markdown", "first_cell", "last_cell"])
+    def test_html_examples_stay_in_their_markdown_cells(self, form):
+        tables = []
+        expected = []
+        for page, month in enumerate(("January", "February")):
+            hidden = "<!-- <tr><td>obsolete</td></tr> -->" if page else ""
+            example = f"<table>{hidden}<tr><td>USD</td><td>{10 * (page + 1)}</td></tr></table>"
+            item = {
+                "type": "table",
+                "page_idx": page,
+                "table_caption": ["Continued"] if page else [],
+            }
+            if form == "grid":
+                item["table_data"] = [[month, example]]
+                expected.append(f"| {month} | {example} |")
+            else:
+                row = (
+                    f"{example} | {month}"
+                    if form == "first_cell"
+                    else f"{month} | {example}"
+                )
+                header = "Month | Example\n--- | ---\n" if form == "markdown" else ""
+                item["table_body"] = header + row
+                expected.append(row)
+            tables.append(item)
+
+        (merged,) = merge_continued_tables(tables)
+        lines = merged["table_body"].splitlines()
+        assert [line for line in lines if "<table>" in line] == expected
+
+    @pytest.mark.parametrize(
+        "wrapper",
+        [
+            '<div title="2025 > 2024 | USD">{}</div>',
+            "<figure><figcaption>Sales | USD</figcaption>{}</figure>",
+            "<div><div>Sales | USD</div>{}</div>",
+            "<figure><figcaption>Sales | USD</figcaption>{}</figure >",
+        ],
+    )
+    def test_wrapped_html_with_pipes_only_merges_matching_columns(self, wrapper):
+        tables = []
+        for page, month in enumerate(("January", "February")):
+            tables.append(
+                {
+                    "type": "table",
+                    "page_idx": page,
+                    "table_caption": ["Continued"] if page else [],
+                    "table_body": wrapper.format(
+                        f"<table><tr><td>{month} | 30</td></tr></table>"
+                    ),
+                }
+            )
+
+        (merged,) = merge_continued_tables(tables)
+        assert merged["table_body"].count("<table>") == 1
+        assert "February | 30" in merged["table_body"]
+
+        tables[1]["table_body"] = wrapper.format(
+            "<table><tr><td>February | 30</td><td>total</td></tr></table>"
+        )
+        assert merge_continued_tables(tables) == tables
+
+    def test_incompatible_html_tables_with_commented_pipes_stay_separate(self):
+        hidden = "<!-- <table><tr><td>A | B</td></tr></table> -->"
+        tables = [
+            {
+                "type": "table",
+                "page_idx": page,
+                "table_caption": ["Continued"] if page else [],
+                "table_body": f"<table>{hidden}<tr><td>{page}</td>{extra}</tr></table>",
+            }
+            for page, extra in enumerate(("<td>total</td>", ""))
+        ]
+
+        assert merge_continued_tables(tables) == tables
+
+    def test_markdown_page_break_preserves_unicode_inside_cells(self):
+        header = "| City | Note |\r\n| --- | --- |"
+        first = "| Oslo | Paid\u2028in full |"
+        second = "| Lima | Due\u0085tomorrow |"
+        pages = [
+            {
+                "type": "table",
+                "table_body": header + "\r" + row,
+                "table_caption": ["Sales (continued)" if index else "Sales"],
+                "page_idx": index,
+            }
+            for index, row in enumerate((first, second))
+        ]
+
+        (table,) = merge_continued_tables(pages)
+        assert table["table_body"].split("\n") == [*header.split("\r\n"), first, second]
+
     def test_merge_two_page_markdown_table_with_repeated_header(self):
         content_list = [
             {
@@ -333,6 +479,8 @@ def test_same_page_or_unlabelled_tables_remain_separate():
         ("表 1", "續表 2"),
         ("簡明綜合財務狀況表", "簡明綜合現金流量表（續）"),
         ("表 1", "表 1 持續經營"),
+        ("表 1", "表 1 续约成本"),
+        ("表 1", "表 1 业务存续"),
         ("_Table 1_", "Table 2 (continued)"),
         ("Table 1", "_Table 2 (continued)_"),
         ("附Table 1", "附Table 2 (continued)"),
@@ -446,6 +594,59 @@ def test_standalone_continuation_label(field, label):
     (merged,) = merge_continued_tables([first, marker, second])
     assert merged["page_idx_end"] == 1
     assert "| 2 |" in merged["table_body"]
+
+
+@pytest.mark.parametrize(
+    ("first_marker", "next_marker"),
+    [
+        ("表 1 续", "表 1续"),
+        ("表 1（续）", "表 1（续表）"),
+        ("表 1 续上页", "表 1（续上表）"),
+        ("表 1（续1）", "表 1（续2）"),
+        ("表 1（续一）", "表 1（续二）"),
+        ("表 1（续页1）", "表 1（续页2）"),
+        ("表 1 手续费及佣金续表", "表 1 手续费及佣金续表二"),
+        ("表 1 手续费及佣金续页1", "表 1 手续费及佣金续页2"),
+        ("表 1（续表一）", "表 1（续第 2 页）"),
+    ],
+)
+def test_word_in_caption_keeps_its_own_continuations(first_marker, next_marker):
+    def table(page, caption, row):
+        return {
+            "type": "table",
+            "page_idx": page,
+            "table_caption": [caption],
+            "table_body": f"| Item | USD |\n|---|---|\n{row}",
+        }
+
+    balance = table(0, "合并资产负债表", "| Cash | 90 |")
+    fees = table(1, "表 1 手续费及佣金", "| Fees | 15 |")
+    more = table(2, first_marker, "| Commission | 25 |")
+    total = table(3, next_marker, "| Total | 40 |")
+
+    first, second = merge_continued_tables([balance, fees, more, total])
+
+    assert first == balance
+    assert (second["page_idx"], second["page_idx_end"]) == (1, 3)
+    assert second["table_caption"] == fees["table_caption"]
+    assert second["table_body"] == (
+        fees["table_body"] + "\n| Commission | 25 |\n| Total | 40 |"
+    )
+
+
+@pytest.mark.parametrize("caption", ["表1长期支出明细续表", "表1支出明细续页数量"])
+def test_attached_continuation_requires_the_same_title_and_a_complete_marker(caption):
+    pages = [
+        {
+            "type": "table",
+            "page_idx": i,
+            "table_caption": [title],
+            "table_body": f"| Item | USD |\n|---|---|\n| Cost | {i} |",
+        }
+        for i, title in enumerate(["表1支出明细", caption])
+    ]
+
+    assert merge_continued_tables(pages) == pages
 
 
 def test_consumed_label_constrains_only_its_own_table():
