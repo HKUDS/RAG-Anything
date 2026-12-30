@@ -65,6 +65,13 @@ def _restore_latex_escapes(value: Any) -> Any:
     return value
 
 
+# Reasoning blocks before the answer. Only leading ones: the same tags inside
+# the answer can be literal text of the described content.
+_LEADING_REASONING_RE = re.compile(
+    r"(?:\s*<(think|thinking)>.*?</\1>)+", re.IGNORECASE | re.DOTALL
+)
+
+
 def _unescape_quotes(value: str) -> str:
     # For text matched by the string patterns in _extract_fields_with_regex,
     # where every " is part of a \" pair. Only \" is decoded: other backslashes,
@@ -849,6 +856,12 @@ class BaseModalProcessor:
     def _extract_fields_with_regex(self, response: str) -> dict:
         """Extract required fields using regex as last resort"""
         logger.warning("Using regex fallback for JSON parsing")
+
+        # A model can draft the same fields while reasoning, and re.search below
+        # takes the first match
+        reasoning = _LEADING_REASONING_RE.match(response)
+        if reasoning:
+            response = response[reasoning.end() :]
 
         # Extract detailed_description
         desc_match = re.search(
