@@ -212,6 +212,49 @@ async def test_process_document_complete_marks_failed_text_failed(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("doc_id", [None, "doc-pre-a.pdf"])
+async def test_lightrag_api_reports_a_failed_insert_and_preserves_retry(
+    make_rag, monkeypatch, doc_id
+):
+    """LightRAG returns a track id even when extraction has already failed."""
+    llm, state = _gated_llm()
+    state.gate.set()
+    state.fail = True
+    rag = make_rag(llm)
+
+    async def parse_document(file_path, *args, **kwargs):
+        return _content("Alpha"), "doc-a"
+
+    monkeypatch.setattr(rag, "parse_document", parse_document)
+    stored_id = doc_id or "doc-a"
+    try:
+        result = await rag.process_document_complete_lightrag_api(
+            "/in/a.pdf", doc_id=doc_id
+        )
+        record = await rag.lightrag.doc_status.get_by_id(stored_id)
+        pipeline = await rag._lightrag_pipeline_status()
+        assert not pipeline["busy"]
+        assert record["status"] == DocStatus.FAILED
+        assert record["track_id"]
+        assert "LLM unavailable" in record["error_msg"]
+        assert result is False
+        assert "LLM unavailable" in pipeline["latest_message"]
+        history = pipeline["history_messages"]
+        assert "RAGAnything processing completed for a.pdf" not in history
+        assert history.count("Now is allowed to scan") == 1
+
+        state.fail = False
+        assert await rag.process_document_complete_lightrag_api(
+            "/in/a.pdf", doc_id=doc_id
+        )
+    finally:
+        await _close(rag, state)
+
+    assert _kv(rag, "doc_status")[stored_id]["status"] == DocStatus.PROCESSED
+    assert _chunks_of(rag, stored_id)
+
+
+@pytest.mark.asyncio
 async def test_text_failing_while_the_run_is_busy_is_retried_by_it(make_rag):
     """A document whose text fails while its pipeline run is still busy with
     another one is retried by that run (it was asked to come back), so the
