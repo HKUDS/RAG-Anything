@@ -139,12 +139,13 @@ def test_invalid_escape_does_not_hide_other_citation_fields():
 
 
 @pytest.mark.parametrize("encoded", [False, True])
-def test_citation_paths_keep_punctuation_and_json_escapes(encoded):
+@pytest.mark.parametrize("separator", ["\n", "\t", "\f", "\x1f"])
+def test_citation_paths_keep_punctuation_and_json_escapes(encoded, separator):
     import json
     from raganything.query import QueryMixin
 
     path = '/tmp/quarterly report, draft#2 "final".png'
-    content = f"Image Path: {path}\nDescription: a chart"
+    content = f"Image Path: {path}{separator}Description: a chart"
     context = json.dumps({"content": content}) if encoded else content
     assert QueryMixin().extract_multimodal_citations(context) == [
         {"type": "image", "path": path}
