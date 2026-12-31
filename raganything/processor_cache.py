@@ -19,7 +19,7 @@ from lightrag.utils import compute_mdhash_id
 from raganything.asset_urls import MEDIA_PATH_FIELDS, attach_public_media_urls
 from raganything.parse_options import relevant_parser_kwargs
 from raganything.parser import Parser
-from raganything.utils import resolve_document_images
+from raganything.utils import get_equation_text_and_format, resolve_document_images
 
 AUDIO_FILE_EXTENSIONS = frozenset(
     {".mp3", ".wav", ".flac", ".m4a", ".ogg", ".wma", ".aac", ".opus"}
@@ -27,6 +27,14 @@ AUDIO_FILE_EXTENSIONS = frozenset(
 VIDEO_FILE_EXTENSIONS = frozenset(
     {".mp4", ".mov", ".webm", ".avi", ".mkv", ".flv", ".wmv", ".m4v"}
 )
+
+
+def _separate_equation_formula(item: dict[str, Any]) -> str:
+    """Return the formula only when the old text-based ID would omit it."""
+    if item.get("type") != "equation" or not item.get("text") or not item.get("latex"):
+        return ""
+    formula, _ = get_equation_text_and_format(item)
+    return formula if formula != str(item["text"]).strip() else ""
 
 
 def _refresh_mineru_urls(item: dict[str, Any]) -> dict[str, Any]:
@@ -130,6 +138,10 @@ class ProcessorCacheMixin:
                     content_hash_data.append(f"image:{item['img_path']}")
                 elif item.get("type") == "table" and item.get("table_body"):
                     content_hash_data.append(f"table:{item['table_body']}")
+                elif formula := _separate_equation_formula(item):
+                    content_hash_data.append(
+                        "equation-latex:" + json.dumps([formula, str(item["text"])])
+                    )
                 elif item.get("type") == "equation" and item.get("text"):
                     content_hash_data.append(f"equation:{item['text']}")
                 else:
@@ -189,9 +201,13 @@ class ProcessorCacheMixin:
                 # Reparse legacy relative paths once so the cached ID and asset agree.
                 if resolve_document_images(content_list, file_path) != content_list:
                     return None
+                legacy_ids = cached_data.get("cache_version", "1.0") == "1.0"
                 for item in content_list:
                     if not isinstance(item, dict):
                         continue
+                    # Older parse results keyed these equations by description alone.
+                    if legacy_ids and _separate_equation_formula(item):
+                        return None
                     media_paths = [
                         item.get(field)
                         for field in (*MEDIA_PATH_FIELDS, "audio_path", "video_path")
@@ -393,7 +409,7 @@ class ProcessorCacheMixin:
                     "mtime": file_mtime,
                     "parse_config": parse_config,
                     "cached_at": time.time(),
-                    "cache_version": "1.0",
+                    "cache_version": "1.1",
                     "file_path": str(Path(file_path).resolve()),
                     "output_dir": str(output_base) if output_base is not None else "",
                     "parsed_output_dirs": [str(d) for d in parsed_dirs],

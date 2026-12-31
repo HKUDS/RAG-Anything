@@ -4,9 +4,11 @@ import json
 import os
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
+from raganything import processor_cache
 from raganything.processor import ProcessorMixin
 from raganything.parser import DoclingParser, MineruParser, PaddleOCRParser
 
@@ -78,6 +80,46 @@ async def test_parse_cache_reuses_unchanged_file(tmp_path):
 
     assert processor.doc_parser.calls == 1
     assert second_result == first_result
+
+
+@pytest.mark.asyncio
+async def test_parse_cache_refreshes_legacy_description_only_equation_id(tmp_path):
+    processor = _make_processor(tmp_path)
+    document = tmp_path / "price.txt"
+    document.write_text("fee=0.03x", encoding="utf-8")
+    item = {"type": "equation", "latex": "fee=0.03x", "text": "Service fee"}
+    parse = Mock(return_value=[item])
+    processor.doc_parser.parse_document = parse
+    _, current_id = await processor.parse_document(str(document))
+
+    (entry,) = processor.parse_cache.entries.values()
+    legacy_id = processor_cache.compute_mdhash_id("equation:Service fee", prefix="doc-")
+    entry.update(doc_id=legacy_id, cache_version="1.0")
+
+    _, refreshed_id = await processor.parse_document(str(document))
+    assert refreshed_id != legacy_id
+    assert refreshed_id == current_id
+    assert await processor.parse_document(str(document)) == ([item], current_id)
+    assert parse.call_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("formula_fields", [{}, {"latex": "x+y"}, {"latex": " "}])
+async def test_parse_cache_keeps_legacy_equation_text_ids(tmp_path, formula_fields):
+    processor = _make_processor(tmp_path)
+    document = tmp_path / "sum.txt"
+    document.write_text("x+y", encoding="utf-8")
+    item = {"type": "equation", "text": " x+y ", **formula_fields}
+    parse = Mock(return_value=[item])
+    processor.doc_parser.parse_document = parse
+    result = await processor.parse_document(str(document))
+    expected_id = processor_cache.compute_mdhash_id("equation: x+y ", prefix="doc-")
+    assert result == ([item], expected_id)
+
+    (entry,) = processor.parse_cache.entries.values()
+    entry["cache_version"] = "1.0"
+    assert await processor.parse_document(str(document)) == result
+    parse.assert_called_once()
 
 
 @pytest.mark.asyncio
