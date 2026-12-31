@@ -508,16 +508,17 @@ def _try_merge_html_tables(prev_body: str, curr_body: str) -> Optional[str]:
     return None
 
 
+_TABLE_NUMBER_RE = re.compile(
+    r"(?:table|表)\s*(\d+(?:[.-]\d+)*(?:[a-z](?![a-z]))?)", re.I
+)
+
+
 def _table_numbers(labels: List[str]) -> set[str]:
     """Read explicit identifiers from captions or standalone continuation labels."""
     return {
         match.group(1).lower()
         for label in labels
-        if (
-            match := re.search(
-                r"(?:table|表)\s*(\d+(?:[.-]\d+)*(?:[a-z](?![a-z]))?)", label, re.I
-            )
-        )
+        if (match := _TABLE_NUMBER_RE.search(label))
     }
 
 
@@ -527,10 +528,16 @@ def _can_merge_table_captions(
     """Return False if curr_captions introduces a different explicit table title."""
     if not curr_captions:
         return True
-    # A trailing 續 marks continuation, but the preceding title still matters.
     for caption in curr_captions:
-        match = re.fullmatch(r"(.+?)[(（]續[)）]", caption.strip())
-        if match and match[1].strip() not in prev_captions:
+        match = re.fullmatch(r"(.+?)[(（]([续續])[)）]", caption.strip())
+        if not match:
+            continue
+        title = match[1].strip()
+        # 表 1（续） can refer to 表 1 followed by a longer title. The caller
+        # already checks the numbers, including those on intervening labels.
+        if match[2] == "续" and _TABLE_NUMBER_RE.fullmatch(title):
+            continue
+        if title not in prev_captions:
             return False
     prev_norm = {c.strip().lower() for c in prev_captions if c.strip()}
     curr_norm = {
