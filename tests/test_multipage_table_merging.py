@@ -476,6 +476,9 @@ def test_same_page_or_unlabelled_tables_remain_separate():
     ("first", "second"),
     [
         ("Table 1", "Table 2 (continued)"),
+        ("Students who left school", "Students who continued their studies"),
+        ("Table 1", "Table 1: Continued education by campus"),
+        ("Students", "Continued-education enrollment"),
         ("表 1", "續表 2"),
         ("簡明綜合財務狀況表", "簡明綜合現金流量表（續）"),
         ("表 1", "表 1 持續經營"),
@@ -717,6 +720,13 @@ def test_consumed_label_constrains_only_its_own_table():
     [
         ("Table 1", "Table 1 (cont.)"),
         ("Table 1", "Table 1 cont."),
+        ("Table 1", "Table 1 (continued): Details by campus"),
+        ("Table 1", "Table 1 Continued from previous page"),
+        ("Table 1", "Continued on next page"),
+        ("Table 1", "Continued from p. 2"),
+        ("Table 1", "Continued from preceding page"),
+        ("Table 1", "Table 1. Continued (page 2 of 3)"),
+        ("Table 1", "Table 1 (continued, page 2 of 3)"),
         ("Revenue by segment", "Revenue by segment (Cont.)"),
         ("合并资产负债表", "合并资产负债表（续）"),
         ("簡明綜合財務狀況表", "簡明綜合財務狀況表（續）"),
