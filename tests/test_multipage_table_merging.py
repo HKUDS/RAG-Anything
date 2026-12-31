@@ -529,6 +529,42 @@ def test_conflicting_continuation_text_preserves_both_tables(
     assert merge_continued_tables(blocks) == blocks
 
 
+@pytest.mark.parametrize("window", [0, 1])
+def test_page_context_covers_the_whole_merged_table(window):
+    from raganything.modalprocessors import ContextConfig, ContextExtractor
+
+    first = {"type": "table", "page_idx": 1, "table_body": "| A |\n|---|\n| 1 |"}
+    last = {**first, "page_idx": 2, "table_caption": ["Continued"]}
+    (table,) = merge_continued_tables([first, last])
+    blocks = [
+        {"type": "text", "page_idx": 0, "text": "Before"},
+        {"type": "text", "page_idx": 1, "text": "Revenue"},
+        table,
+        {"type": "text", "page_idx": 2, "text": "Amounts in millions"},
+        {"type": "text", "page_idx": 3, "text": "After"},
+        {"type": "text", "page_idx": 4, "text": "Unrelated"},
+    ]
+    extractor = ContextExtractor(ContextConfig(context_window=window))
+    context = extractor.extract_context(blocks, table, content_format="minerU")
+    expected = ["Revenue", "[Page 3] Amounts in millions"]
+    if window:
+        expected = ["[Page 1] Before", *expected, "[Page 4] After"]
+    assert context.splitlines() == expected
+
+
+@pytest.mark.parametrize("end_page", [None, 0, "2"])
+def test_missing_or_invalid_end_page_keeps_single_page_context(end_page):
+    from raganything.modalprocessors import ContextConfig, ContextExtractor
+
+    extractor = ContextExtractor(ContextConfig(context_window=0))
+    blocks = [
+        {"type": "text", "page_idx": 1, "text": "Here"},
+        {"type": "text", "page_idx": 2, "text": "Next"},
+    ]
+    item = {"page_idx": 1, "page_idx_end": end_page}
+    assert extractor.extract_context(blocks, item, content_format="minerU") == "Here"
+
+
 def test_content_between_tables_survives_page_mapping():
     from raganything.utils import separate_content_with_page_map
 

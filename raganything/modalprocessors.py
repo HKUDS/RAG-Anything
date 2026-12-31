@@ -196,8 +196,13 @@ class ContextExtractor:
         current_page = current_item_info.get("page_idx", 0)
         window_size = self.config.context_window
 
+        # Merged tables span an inclusive page range. Keep the context window
+        # on both sides of the table, including the last continuation page.
+        last_page = current_item_info.get("page_idx_end")
+        if type(last_page) is not int or last_page < current_page:
+            last_page = current_page
         start_page = max(0, current_page - window_size)
-        end_page = current_page + window_size + 1
+        end_page = last_page + window_size + 1
 
         context_texts = []
 
