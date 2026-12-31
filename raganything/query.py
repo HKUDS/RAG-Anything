@@ -22,6 +22,7 @@ from raganything.prompt import PROMPTS
 from raganything.utils import (
     encode_image_to_base64,
     format_table_body,
+    get_equation_description,
     get_equation_text_and_format,
     get_processor_for_type,
     get_table_body,
@@ -207,6 +208,11 @@ class QueryMixin:
                     if item.get("type") == "table" and item.get("table_footnote"):
                         # Older descriptions of these tables omitted their units and notes.
                         cache_data["version"] = 3
+                    if item.get("type") == "equation" and get_equation_description(
+                        item
+                    ):
+                        # Older prompts omitted the text accompanying a LaTeX formula.
+                        cache_data["equation_description"] = True
                     normalized_item = {}
                     for key, value in item.items():
                         # File contents affect the answer, so use their digest instead
@@ -824,15 +830,14 @@ class QueryMixin:
         self, processor, content: Dict[str, Any]
     ) -> str:
         """Generate equation description for query"""
-        latex = str(content.get("latex") or "").strip()
-        if not latex:
-            latex, _ = get_equation_text_and_format(content)
-        equation_caption = ", ".join(
-            normalize_caption_list(content.get("equation_caption"))
-        )
+        latex, _ = get_equation_text_and_format(content)
+        captions = normalize_caption_list(content.get("equation_caption"))
+        text = get_equation_description(content)
+        if text and text not in captions:
+            captions.append(text)
 
         prompt = self._prompt_templates["QUERY_EQUATION_ANALYSIS"].format(
-            latex=latex, equation_caption=equation_caption
+            latex=latex, equation_caption=", ".join(captions)
         )
 
         description = await processor.modal_caption_func(
