@@ -87,3 +87,52 @@ def test_non_json_latex_commands_are_not_python_string_escapes():
         result["detailed_description"]
         == r'Plot "A" uses \alpha, \theta, \varphi and \pi'
     )
+
+
+DRAFT = (
+    '{"detailed_description": "draft: maybe a map", "entity_info": {"entity_name":'
+    ' "Draft", "entity_type": "draft", "summary": "draft summary"}}'
+)
+# No JSON strategy can read this reply, see the LaTeX test above
+FINAL = (
+    r'{"detailed_description": "The \"Euler\" identity e^{i\pi} + 1 = 0",'
+    r' "entity_info": {"entity_name": "Euler identity", "entity_type": "equation",'
+    r' "summary": "A famous equation, with \pi"}}'
+)
+
+
+@pytest.mark.parametrize(
+    "reasoning",
+    [
+        f"<think>{DRAFT}</think>",
+        f"\n<THINKING>\nFirst try:\n{DRAFT}\n</THINKING>\n\n",
+        f"<think>short</think>\n<think>{DRAFT}</think>\n",
+    ],
+    ids=["think", "thinking", "two-blocks"],
+)
+def test_regex_fallback_ignores_drafts_in_leading_reasoning(reasoning):
+    equation = processor(EquationModalProcessor)
+    description, entity = equation._parse_equation_response(reasoning + FINAL)
+    assert description == r'The "Euler" identity e^{i\pi} + 1 = 0'
+    assert entity == {
+        "entity_name": "Euler identity (equation)",
+        "entity_type": "equation",
+        "summary": r"A famous equation, with \pi",
+    }
+
+
+def test_regex_fallback_does_not_fill_a_truncated_reply_from_the_reasoning():
+    reply = '{"detailed_description": "A photo of a bri'
+    description, entity = processor(ImageModalProcessor)._parse_response(
+        f"<think>{DRAFT}</think>{reply}"
+    )
+    assert description == reply
+    assert entity["summary"] == reply
+
+
+def test_regex_fallback_keeps_literal_think_tags_in_the_answer():
+    text = "A prompt with <think>plan</think> before the answer"
+    result = processor(BaseModalProcessor)._robust_json_parse(
+        f'<think>{DRAFT}</think>{{"detailed_description": "{text}", "entity_info": {{"en'
+    )
+    assert result["detailed_description"] == text
