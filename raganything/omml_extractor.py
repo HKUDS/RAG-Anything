@@ -455,11 +455,14 @@ def _h_omath_para(element: ET.Element) -> str:
 
 
 def _h_run(element: ET.Element) -> str:
-    # m:r is a math "run" containing m:t text nodes.
-    parts = []
-    for t in _children_by_tag(element, "t"):
-        parts.append(_text_for(t))
-    return "".join(parts)
+    vanish = element.find("w:rPr/w:vanish", NS)
+    if vanish is not None:
+        val = (vanish.get(_W + "val") or "on").strip().lower()
+        if val not in ("0", "off", "false"):
+            return ""
+    # m:r can mix m:t and w:t, and field results can use w:r. Read only
+    # direct text nodes in order, skipping w:instrText and w:delText.
+    return "".join(_text_for(c) for c in element if c.tag in (_M + "t", _W + "t"))
 
 
 def _h_text(element: ET.Element) -> str:
