@@ -17,6 +17,7 @@ import logging
 import math
 import threading
 import time
+from collections import deque
 from typing import Any, Callable, Optional, Sequence, Type, TypeVar
 
 logger = logging.getLogger(__name__)
@@ -238,7 +239,7 @@ def async_retry(
 class CircuitBreaker:
     """Simple circuit breaker to prevent cascading failures.
 
-    When the failure count exceeds ``failure_threshold`` within the
+    When the failure count reaches ``failure_threshold`` within the rolling
     ``reset_timeout`` window, the breaker *opens* and subsequent calls
     raise ``CircuitBreakerOpen`` immediately without executing the
     protected function.  After ``reset_timeout`` seconds the breaker
@@ -272,6 +273,7 @@ class CircuitBreaker:
         )
 
         self._failure_count = 0
+        self._failure_times: deque[float] = deque()
         self._last_failure_time: float = 0.0
         self._state: str = "closed"  # closed | open | half-open
         # Concurrency control for half-open single-flight behaviour
@@ -294,6 +296,7 @@ class CircuitBreaker:
         with self._lock:
             if self._state != "closed":
                 self._generation += 1
+            self._failure_times.clear()
             self._failure_count = 0
             self._state = "closed"
             self._trial_in_flight = None
@@ -302,21 +305,21 @@ class CircuitBreaker:
         """Record a failed call, potentially opening the breaker."""
         with self._lock:
             now = time.monotonic()
-            if self._state == "half-open":
-                # A failed half-open probe should reopen the breaker immediately.
-                self._failure_count = self.failure_threshold
-            else:
-                # Only failures within the configured window contribute towards
-                # opening the breaker. A stale failure should not count against
-                # the next request burst.
-                if (
-                    self._last_failure_time
-                    and now - self._last_failure_time >= self.reset_timeout
+            if self._state == "closed":
+                # A short gap between failures does not keep older ones in the window.
+                while (
+                    self._failure_times
+                    and now - self._failure_times[0] >= self.reset_timeout
                 ):
-                    self._failure_count = 0
-                self._failure_count += 1
+                    self._failure_times.popleft()
+                self._failure_times.append(now)
+                self._failure_count = len(self._failure_times)
+            else:
+                # A failed probe or an explicit failure during cooldown restarts it.
+                self._failure_count = self.failure_threshold
             self._last_failure_time = now
             if self._failure_count >= self.failure_threshold:
+                self._failure_times.clear()
                 self._generation += 1
                 self._state = "open"
                 self._trial_in_flight = None

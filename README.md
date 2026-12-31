@@ -661,6 +661,8 @@ sync_text_result = rag.query("Your question", mode="hybrid")
 
 To reorder retrieved chunks before generating the answer, see [Reranking retrieved chunks](docs/configuration_extensions.md#reranking-retrieved-chunks).
 
+To request a Chinese answer or configure the language for entity extraction, see [Answer language for text queries](docs/configuration_extensions.md#answer-language-for-text-queries).
+
 **VLM Enhanced Queries** - Automatically analyze images in retrieved context using VLM:
 ```python
 # VLM enhanced query (automatically enabled when vision_model_func is provided)

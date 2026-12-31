@@ -643,6 +643,8 @@ sync_text_result = rag.query("你的问题", mode="hybrid")
 
 如需在生成回答前对检索到的文本块重新排序，请参阅[配置重排序器](docs/configuration_extensions.md#reranking-retrieved-chunks)。
 
+要分别设置实体抽取和回答的语言，请参阅[中文问答示例](docs/configuration_extensions.md#answer-language-for-text-queries)。
+
 **VLM增强查询** - 使用VLM自动分析检索上下文中的图像：
 ```python
 # VLM增强查询（当提供vision_model_func时自动启用）

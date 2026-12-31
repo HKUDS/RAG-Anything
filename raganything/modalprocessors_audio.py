@@ -33,6 +33,7 @@ import uuid
 from lightrag.utils import compute_mdhash_id
 
 from .modalprocessors import BaseModalProcessor, ModalCaptionError
+from .utils import caption_lines
 
 logger = logging.getLogger(__name__)
 
@@ -541,13 +542,22 @@ class AudioModalProcessor(BaseModalProcessor):
         if not Path(audio_path).is_file():
             raise FileNotFoundError(f"Audio file not found: {audio_path}")
         kwargs = self._custom_asr_kwargs()
-        if inspect.iscoroutinefunction(self.asr_func):
+
+        def invoke():
             result = self.asr_func(audio_path, **kwargs)
+            if inspect.isawaitable(result):
+                return result
+            # A synchronous callback can defer transcription until iteration.
+            # Consume its segments on the same worker that created them.
+            return self._normalize_segments(result)
+
+        if inspect.iscoroutinefunction(self.asr_func):
+            result = invoke()
         else:
-            result = await asyncio.to_thread(self.asr_func, audio_path, **kwargs)
+            result = await asyncio.to_thread(invoke)
         if inspect.isawaitable(result):
-            result = await result
-        return self._normalize_segments(result)
+            return self._normalize_segments(await result)
+        return result
 
     async def _transcribe_for_ingest(self, audio_path: str) -> List[Dict[str, Any]]:
         """Transcribe for ingestion, marking ASR failures as ``ModalCaptionError``.
@@ -805,7 +815,9 @@ class AudioModalProcessor(BaseModalProcessor):
             ]
 
     @staticmethod
-    def _build_audio_chunk(audio_path: str, section: Dict[str, Any]) -> str:
+    def _build_audio_chunk(
+        audio_path: str, section: Dict[str, Any], captions: str = ""
+    ) -> str:
         """Format a single audio section into chunk text."""
         meta = section.get("window_meta")
         header = "[Audio Content]"
@@ -814,6 +826,7 @@ class AudioModalProcessor(BaseModalProcessor):
         return (
             f"{header}\n"
             f"Source: {audio_path}\n"
+            f"{captions}"
             f"Entity: {section['entity_info']['entity_name']}\n"
             f"Transcription:\n{section['description']}"
         )
@@ -842,6 +855,7 @@ class AudioModalProcessor(BaseModalProcessor):
                 modal_content, content_type, item_info, entity_name
             )
             audio_path = self._resolve_audio_path(modal_content)
+            captions = caption_lines(modal_content, "audio")
 
             all_chunk_results: List[Any] = []
             section_chunk_ids: List[str] = []
@@ -849,7 +863,7 @@ class AudioModalProcessor(BaseModalProcessor):
             primary_entity = None
 
             for offset, section in enumerate(sections):
-                modal_chunk = self._build_audio_chunk(audio_path, section)
+                modal_chunk = self._build_audio_chunk(audio_path, section, captions)
                 (
                     summary,
                     entity_ret,

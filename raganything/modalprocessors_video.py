@@ -30,6 +30,7 @@ import json
 import logging
 import os
 import tempfile
+from concurrent.futures import Future
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -37,6 +38,7 @@ from lightrag.utils import compute_mdhash_id
 
 from .modalprocessors import BaseModalProcessor, ModalCaptionError
 from .modalprocessors_audio import AudioModalProcessor, _resolve_asr_mode
+from .utils import caption_lines
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +57,32 @@ def _load_cv2():
             "or: pip install opencv-python"
         ) from e
     return cv2
+
+
+async def _extract_temp_file(
+    extract: Callable[..., Optional[str]], *args: Any
+) -> Optional[str]:
+    """Transfer the extracted file to the caller or discard it on cancellation."""
+    # Cancelling to_thread leaves a running extractor alive. A thread-safe
+    # future runs the cleanup even if the event loop has already closed.
+    output: Future[Optional[str]] = Future()
+
+    def run() -> Optional[str]:
+        path = extract(*args)
+        output.set_result(path)
+        return path
+
+    def discard(done: Future[Optional[str]]) -> None:
+        if path := done.result():
+            Path(path).unlink(missing_ok=True)
+
+    try:
+        return await asyncio.to_thread(run)
+    except asyncio.CancelledError:
+        # Also handles cancellation after the worker finishes but before
+        # the awaiting task receives the path.
+        output.add_done_callback(discard)
+        raise
 
 
 def is_video_file(file_path: str) -> bool:
@@ -395,7 +423,7 @@ class VideoModalProcessor(BaseModalProcessor):
         async def describe_one(start: float, end: float) -> Dict[str, Any]:
             async with semaphore:
                 mid_time = (start + end) / 2
-                frame_path = await asyncio.to_thread(
+                frame_path = await _extract_temp_file(
                     self._extract_frame_at, video_path, mid_time
                 )
 
@@ -455,7 +483,7 @@ class VideoModalProcessor(BaseModalProcessor):
 
     async def _transcribe_audio_track(self, video_path: str) -> List[Dict[str, Any]]:
         """Extract and transcribe the audio track once (off the event loop)."""
-        audio_path = await asyncio.to_thread(self._extract_audio_track, video_path)
+        audio_path = await _extract_temp_file(self._extract_audio_track, video_path)
         if not audio_path:
             return []
         try:
@@ -496,7 +524,7 @@ class VideoModalProcessor(BaseModalProcessor):
                 and visual_segments[scene_index]["start"] < segment["end"]
             ):
                 continue
-            if audio_only and segment["start"] <= audio_only[-1]["end"]:
+            if audio_only and segment["start"] < audio_only[-1]["end"]:
                 row = audio_only[-1]
                 row["end"] = max(row["end"], segment["end"])
                 row["audio"] += " " + segment["text"]
@@ -801,7 +829,9 @@ class VideoModalProcessor(BaseModalProcessor):
             ]
 
     @staticmethod
-    def _build_video_chunk(video_path: str, section: Dict[str, Any]) -> str:
+    def _build_video_chunk(
+        video_path: str, section: Dict[str, Any], captions: str = ""
+    ) -> str:
         """Format a single video section into chunk text."""
         meta = section.get("window_meta")
         header = "[Video Content]"
@@ -810,6 +840,7 @@ class VideoModalProcessor(BaseModalProcessor):
         return (
             f"{header}\n"
             f"Source: {video_path}\n"
+            f"{captions}"
             f"Entity: {section['entity_info']['entity_name']}\n"
             f"Analysis:\n{section['description']}"
         )
@@ -838,6 +869,7 @@ class VideoModalProcessor(BaseModalProcessor):
                 modal_content, content_type, item_info, entity_name
             )
             video_path = self._resolve_video_path(modal_content)
+            captions = caption_lines(modal_content, "video")
 
             all_chunk_results: List[Any] = []
             section_chunk_ids: List[str] = []
@@ -845,7 +877,7 @@ class VideoModalProcessor(BaseModalProcessor):
             primary_entity = None
 
             for offset, section in enumerate(sections):
-                modal_chunk = self._build_video_chunk(video_path, section)
+                modal_chunk = self._build_video_chunk(video_path, section, captions)
                 (
                     summary,
                     entity_ret,

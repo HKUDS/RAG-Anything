@@ -28,6 +28,7 @@ from raganything.modal_ownership import (
 )
 from raganything.prompt import PROMPTS
 from raganything.utils import (
+    caption_lines,
     format_table_body,
     get_equation_text_and_format,
     get_processor_for_type,
@@ -359,6 +360,8 @@ class MultimodalIngestMixin:
             equation_text, equation_format = get_equation_text_and_format(original_item)
             if equation_text:
                 extra_bits.append(f"Equation ({equation_format}): {equation_text}")
+        else:
+            extra_bits.append(caption_lines(original_item, content_type).strip())
 
         parts = [" ".join(header_bits)]
         parts.extend(extra_bits)
@@ -430,28 +433,32 @@ class MultimodalIngestMixin:
             None,
         )
 
-        packs: list[list[str]] = []
-        current: list[str] = []
-        current_tokens = 0
+        texts = [
+            text
+            for data in multimodal_data_list
+            if (text := self._modal_description_only_text(data))
+        ]
+        # Estimate each boundary without re-tokenizing a growing pack on every item.
+        sizes = [self._count_tokens_for_extraction(text) for text in texts]
+        packs: list[tuple[str, int]] = []
+        start = 0
+        while start < len(texts):
+            end = start + 1
+            estimate = sizes[start]
+            while end < len(texts) and estimate + sizes[end] <= budget:
+                estimate += sizes[end]
+                end += 1
 
-        for data in multimodal_data_list:
-            text = self._modal_description_only_text(data)
-            if not text:
-                continue
-            tokens = self._count_tokens_for_extraction(text)
-            if current and current_tokens + tokens > budget:
-                packs.append(current)
-                current = []
-                current_tokens = 0
-            current.append(text)
-            current_tokens += tokens
-            if current_tokens >= budget and len(current) == 1:
-                packs.append(current)
-                current = []
-                current_tokens = 0
-
-        if current:
-            packs.append(current)
+            # Separators and token boundaries change the count. Carry whole
+            # captions forward until the pack fits, keeping single items intact.
+            while True:
+                content = "\n\n".join(texts[start:end])
+                tokens = self._count_tokens_for_extraction(content)
+                if tokens <= budget or end == start + 1:
+                    break
+                end -= 1
+            packs.append((content, tokens))
+            start = end
 
         extraction_chunks = {}
         try:
@@ -462,15 +469,14 @@ class MultimodalIngestMixin:
         except ValueError:
             base_order = 0
 
-        for pack_index, parts in enumerate(packs):
-            packed_content = "\n\n".join(parts)
+        for pack_index, (packed_content, tokens) in enumerate(packs):
             chunk_id = compute_mdhash_id(
                 f"modal-pack:{doc_id}:{pack_index}:{packed_content}",
                 prefix="chunk-",
             )
             extraction_chunks[chunk_id] = {
                 "content": packed_content,
-                "tokens": self._count_tokens_for_extraction(packed_content),
+                "tokens": tokens,
                 "full_doc_id": doc_id,
                 "chunk_order_index": base_order + pack_index,
                 "file_path": file_ref,
@@ -605,6 +611,7 @@ class MultimodalIngestMixin:
                 formatted = (
                     f"[Audio Content]{part}\n"
                     f"Source: {audio_path}\n"
+                    f"{caption_lines(original_item, content_type)}"
                     f"Transcription:\n{description}"
                 )
 
@@ -617,11 +624,16 @@ class MultimodalIngestMixin:
                 formatted = (
                     f"[Video Content]{part}\n"
                     f"Source: {video_path}\n"
+                    f"{caption_lines(original_item, content_type)}"
                     f"Analysis:\n{description}"
                 )
 
             else:
                 content = str(original_item.get("content", original_item))
+                captions = caption_lines(original_item, content_type).strip()
+                # Without "content" the whole item is stored, captions included
+                if captions and "content" in original_item:
+                    content = f"{content}\n{captions}"
 
                 formatted = templates["generic_chunk"].format(
                     content_type=content_type.title(),

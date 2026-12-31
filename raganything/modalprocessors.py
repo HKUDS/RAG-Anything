@@ -65,6 +65,13 @@ def _restore_latex_escapes(value: Any) -> Any:
     return value
 
 
+# Reasoning blocks before the answer. Only leading ones: the same tags inside
+# the answer can be literal text of the described content.
+_LEADING_REASONING_RE = re.compile(
+    r"(?:\s*<(think|thinking)>.*?</\1>)+", re.IGNORECASE | re.DOTALL
+)
+
+
 def _unescape_quotes(value: str) -> str:
     # For text matched by the string patterns in _extract_fields_with_regex,
     # where every " is part of a \" pair. Only \" is decoded: other backslashes,
@@ -196,8 +203,13 @@ class ContextExtractor:
         current_page = current_item_info.get("page_idx", 0)
         window_size = self.config.context_window
 
+        # Merged tables span an inclusive page range. Keep the context window
+        # on both sides of the table, including the last continuation page.
+        last_page = current_item_info.get("page_idx_end")
+        if type(last_page) is not int or last_page < current_page:
+            last_page = current_page
         start_page = max(0, current_page - window_size)
-        end_page = current_page + window_size + 1
+        end_page = last_page + window_size + 1
 
         context_texts = []
 
@@ -849,6 +861,12 @@ class BaseModalProcessor:
     def _extract_fields_with_regex(self, response: str) -> dict:
         """Extract required fields using regex as last resort"""
         logger.warning("Using regex fallback for JSON parsing")
+
+        # A model can draft the same fields while reasoning, and re.search below
+        # takes the first match
+        reasoning = _LEADING_REASONING_RE.match(response)
+        if reasoning:
+            response = response[reasoning.end() :]
 
         # Extract detailed_description
         desc_match = re.search(

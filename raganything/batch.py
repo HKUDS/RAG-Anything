@@ -127,22 +127,14 @@ class BatchMixin:
                 return str(file_path.relative_to(folder_path_obj))
             return self._get_file_reference(str(file_path))
 
-        # Register queued files so ``cancel_document`` reaches them; a failed
-        # initialization is reported per file by the workers below, as before.
-        try:
-            init_result = await self._ensure_lightrag_initialized()
-        except Exception:
-            init_result = {"success": False}
-        lightrag = getattr(self, "lightrag", None)
-        queued = []
-        if lightrag is not None and (
-            not isinstance(init_result, dict) or init_result.get("success", True)
-        ):
+        # Initialization succeeded above. Register waiting files for cancel_document.
+        queued = {}
+        if getattr(self, "lightrag", None) is not None:
             for file_path in files_to_process:
                 slot = self._ingestion(queued=True)
                 slot.add(file_key(file_path))
                 slot.add_path(file_path)
-                queued.append(slot)
+                queued[file_path] = slot
 
         async def process_single_file(file_path: Path):
             async with semaphore:
@@ -177,6 +169,10 @@ class BatchMixin:
                 except Exception as e:
                     self.logger.error(f"Failed to process {file_path}: {str(e)}")
                     return False, str(file_path), str(e)
+                finally:
+                    # A new submission must not inherit this file's cancellation.
+                    if slot := queued.pop(file_path, None):
+                        slot.close()
 
         try:
             # Create tasks for all files
@@ -187,7 +183,7 @@ class BatchMixin:
             # Wait for all tasks to complete
             results = await asyncio.gather(*tasks, return_exceptions=True)
         finally:
-            for slot in queued:
+            for slot in queued.values():
                 slot.close()
 
         # Process results
@@ -468,12 +464,12 @@ class BatchMixin:
             # Queued files can be cancelled with ``cancel_document`` before their
             # turn comes up.
             lightrag = getattr(self, "lightrag", None)
-            queued = []
+            queued = {}
             for file_path in rag_files if lightrag is not None else []:
                 slot = self._ingestion(queued=True)
                 slot.add(self._get_file_reference(file_path))
                 slot.add_path(file_path)
-                queued.append(slot)
+                queued[file_path] = slot
 
             try:
                 # Process files with RAG (this could be parallelized in the future)
@@ -563,8 +559,11 @@ class BatchMixin:
                             "error": str(e),
                             "processed": False,
                         }
+                    finally:
+                        if slot := queued.pop(file_path, None):
+                            slot.close()
             finally:
-                for slot in queued:
+                for slot in queued.values():
                     slot.close()
 
         processing_time = time.time() - start_time
