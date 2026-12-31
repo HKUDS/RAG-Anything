@@ -202,6 +202,91 @@ async def test_failed_completion_write_is_not_reported_or_replayed_as_success(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["batch", "individual", "packed", "forced", "mixed"])
+async def test_failed_chunk_registration_keeps_stored_chunks_deletable(ingestion, path):
+    rag, available = ingestion
+    available.update(value=True, fail_next=path == "individual")
+    doc_id = "doc-links"
+    if path == "packed":
+        rag.config.multimodal_kg_extraction_mode = "packed"
+
+    async def insert(body, force=False):
+        content = [{"type": "table", "table_body": body}]
+        if path == "mixed":
+            content.insert(0, {"type": "text", "text": "Annual report"})
+        await rag.insert_content_list(
+            content,
+            doc_id=doc_id,
+            force_multimodal_reprocess=force,
+        )
+
+    try:
+        assert (await rag._ensure_lightrag_initialized())["success"]
+        if path == "forced":
+            await insert("Old table")
+        status = rag.lightrag.doc_status
+        upsert = status.upsert
+        save = status.index_done_callback
+        expected = 2 if path in ("packed", "forced", "mixed") else 1
+        rejected = []
+
+        async def fail_save():
+            status.index_done_callback = save
+            return False
+
+        async def fail_first_link_write(data):
+            record = data.get(doc_id, {})
+            ids = record.get("chunks_list", [])
+            if (
+                not rejected
+                and len(ids) == expected
+                and record["status"] == DocStatus.HANDLING
+            ):
+                rejected.extend(ids)
+                if path == "forced":
+                    # The write reached the store, but its flush failed.
+                    await upsert(data)
+                    status.index_done_callback = fail_save
+                    return
+                raise OSError("chunk link write failed")
+            await upsert(data)
+
+        status.upsert = fail_first_link_write
+        fallback = AsyncMock(wraps=rag._process_multimodal_content_individual)
+        rag._process_multimodal_content_individual = fallback
+        with pytest.raises(RuntimeError, match="Failed to register multimodal chunks"):
+            await insert("New table", force=path == "forced")
+
+        assert fallback.await_count == (1 if path == "individual" else 0)
+        failed = await rag.get_document_processing_status(doc_id)
+        assert failed["status"] == DocStatus.FAILED
+        assert not failed["multimodal_processed"]
+        assert failed["chunks_list"] == rejected
+        assert len(rejected) == expected
+
+        if path == "mixed":
+            # Retrying text replaces the index, and the same table can get a new caption.
+            rag.modal_processors["table"].modal_caption_func = AsyncMock(
+                return_value=(await llm("detailed_description")).replace(
+                    "Recovered", "New"
+                )
+            )
+        await insert("New table")
+        assert await rag.is_document_fully_processed(doc_id)
+        current = await status.get_by_id(doc_id)
+        ids = current["chunks_list"]
+        assert set(rejected) <= set(ids)
+        assert (
+            current["chunks_count"] == len(ids) == (3 if path == "mixed" else expected)
+        )
+        assert all(await rag.lightrag.text_chunks.get_by_ids(ids))
+        assert (await rag.adelete_by_doc_id(doc_id))["status"] == "success"
+        assert not any(await rag.lightrag.text_chunks.get_by_ids(ids))
+    finally:
+        await close(rag)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("disabled_image", [False, True])
 async def test_successful_individual_fallback_still_completes(
     ingestion, disabled_image
