@@ -267,6 +267,27 @@ class TestOmmlToLatex:
         assert omml_to_latex(elem) == "[x]"
 
     @pytest.mark.parametrize(
+        "delimiter_pr,expected",
+        [
+            # ECMA-376: without m:sepChr the separator is a vertical bar.
+            ("", "P(A|B)"),
+            ("<m:dPr><m:ctrlPr/></m:dPr>", "P(A|B)"),
+            ('<m:dPr><m:sepChr m:val="|"/></m:dPr>', "P(A|B)"),
+            ('<m:dPr><m:sepChr m:val=","/></m:dPr>', "P(A,B)"),
+            ('<m:dPr><m:sepChr m:val=""/></m:dPr>', "P(AB)"),
+        ],
+    )
+    def test_delimiter_separator(self, delimiter_pr, expected):
+        elem = _wrap_in_omath(
+            "<m:r><m:t>P</m:t></m:r>"
+            f"<m:d>{delimiter_pr}"
+            "<m:e><m:r><m:t>A</m:t></m:r></m:e>"
+            "<m:e><m:r><m:t>B</m:t></m:r></m:e>"
+            "</m:d>"
+        )
+        assert omml_to_latex(elem) == expected
+
+    @pytest.mark.parametrize(
         "beg,end,expected",
         [
             ("\u27e8", "\u27e9", r"\langle x\rangle"),
@@ -288,7 +309,8 @@ class TestOmmlToLatex:
     def test_closing_command_delimiter_is_separated_from_the_next_run(self):
         elem = _wrap_in_omath(
             "<m:d>"
-            '<m:dPr><m:begChr m:val="\u27e8"/><m:endChr m:val="\u27e9"/></m:dPr>'
+            '<m:dPr><m:begChr m:val="\u27e8"/><m:sepChr m:val=","/>'
+            '<m:endChr m:val="\u27e9"/></m:dPr>'
             "<m:e><m:r><m:t>a</m:t></m:r></m:e>"
             "<m:e><m:r><m:t>b</m:t></m:r></m:e>"
             "</m:d>"
