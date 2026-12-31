@@ -1,5 +1,8 @@
 """Tests for the processing callbacks and events system."""
 
+import json
+from unittest.mock import Mock
+
 import pytest
 from raganything.callbacks import (
     ProcessingCallback,
@@ -122,6 +125,20 @@ class TestCallbackManager:
         assert len(mgr.event_log) == 1
         assert mgr.event_log[0].event_type == "on_parse_start"
         assert mgr.event_log[0].file_path == "test.pdf"
+
+    def test_event_log_stores_error_text_but_callback_gets_exception(self):
+        mgr = CallbackManager()
+        cb = Mock(spec=ProcessingCallback)
+        mgr.register(cb)
+        mgr.enable_event_log()
+        error = ValueError("missing text layer")
+
+        mgr.dispatch("on_parse_error", file_path="test.pdf", error=error)
+
+        assert cb.on_parse_error.call_args.kwargs["error"] is error
+        record = json.loads(json.dumps(mgr.event_log[0].to_dict()))
+        assert record["error"] == "missing text layer"
+        assert record["details"] == {"file_path": "test.pdf", "error": record["error"]}
 
     def test_clear_event_log(self):
         mgr = CallbackManager()
