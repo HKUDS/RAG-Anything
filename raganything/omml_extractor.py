@@ -522,16 +522,18 @@ def _h_pre_sub_superscript(element: ET.Element) -> str:
     )
 
 
+def _is_hidden(properties: Optional[ET.Element], tag: str) -> bool:
+    # Hidden degrees and limits can retain text. A flag without m:val means on.
+    flag = _first_child(properties, tag) if properties is not None else None
+    return flag is not None and flag.get(_M + "val", "1").lower() in {"1", "true", "on"}
+
+
 def _h_radical(element: ET.Element) -> str:
     deg = _first_child(element, "deg")
     rad_pr = _first_child(element, "radPr")
-    # OMML can retain degree text even when degHide suppresses its display.
-    deg_hide = _first_child(rad_pr, "degHide") if rad_pr is not None else None
-    hide_val = deg_hide.get(_M + "val", "1").lower() if deg_hide is not None else "0"
-    degree_hidden = hide_val in {"1", "true", "on"}
     base = _first_child(element, "e")
     base_latex = _convert_children(base)
-    if deg is not None and list(deg) and not degree_hidden:
+    if deg is not None and list(deg) and not _is_hidden(rad_pr, "degHide"):
         return r"\sqrt[" + _convert_children(deg) + "]{" + base_latex + "}"
     return r"\sqrt{" + base_latex + "}"
 
@@ -557,9 +559,9 @@ def _h_nary(element: ET.Element) -> str:
     sup = _first_child(element, "sup")
     base = _first_child(element, "e")
     out = op
-    if sub is not None and list(sub):
+    if sub is not None and list(sub) and not _is_hidden(pr, "subHide"):
         out += "_{" + _convert_children(sub) + "}"
-    if sup is not None and list(sup):
+    if sup is not None and list(sup) and not _is_hidden(pr, "supHide"):
         out += "^{" + _convert_children(sup) + "}"
     if base is not None:
         body = _convert_children(base)

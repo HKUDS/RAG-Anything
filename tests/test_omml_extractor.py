@@ -175,11 +175,21 @@ class TestOmmlToLatex:
 
         assert omml_to_latex(elem) == expected
 
-    def test_summation_with_bounds(self):
-        # ∑ from i=1 to n of x_i^2
+    @pytest.mark.parametrize(
+        ("properties", "operator"),
+        [
+            ("", r"\sum_{i=1}^{n}"),
+            ('<m:subHide m:val="on"/>', r"\sum^{n}"),
+            ('<m:supHide m:val="1"/>', r"\sum_{i=1}"),
+            ('<m:subHide m:val="true"/><m:supHide/>', r"\sum"),
+            ('<m:subHide m:val="0"/><m:supHide m:val="off"/>', r"\sum_{i=1}^{n}"),
+        ],
+    )
+    def test_summation_with_bounds(self, properties, operator):
+        # Hidden limits can still contain text. The scripts on x remain visible.
         elem = _wrap_in_omath(
             "<m:nary>"
-            '<m:naryPr><m:chr m:val="\u2211"/></m:naryPr>'
+            f'<m:naryPr><m:chr m:val="\u2211"/>{properties}</m:naryPr>'
             "<m:sub><m:r><m:t>i=1</m:t></m:r></m:sub>"
             "<m:sup><m:r><m:t>n</m:t></m:r></m:sup>"
             "<m:e>"
@@ -191,7 +201,7 @@ class TestOmmlToLatex:
             "</m:e>"
             "</m:nary>"
         )
-        assert omml_to_latex(elem) == r"\sum_{i=1}^{n} {x}_{i}^{2}"
+        assert omml_to_latex(elem) == operator + r" {x}_{i}^{2}"
 
     def test_integral_default_operator(self):
         # No m:chr → defaults to integral sign.
