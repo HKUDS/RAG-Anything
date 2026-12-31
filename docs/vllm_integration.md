@@ -20,7 +20,7 @@
 ## Prerequisites
 
 1. **NVIDIA GPU(s)** with CUDA support (compute capability ≥ 7.0)
-2. **Python 3.9+**
+2. **Python 3.10+**
 3. **vLLM installed:**
    ```bash
    pip install vllm
