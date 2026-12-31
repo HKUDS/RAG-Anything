@@ -80,6 +80,9 @@ rag = RAGAnything(
 
 Custom callbacks can be sync or async. Async callbacks execute on the caller's
 event loop. Direct processor users should await `atranscribe()` in async code.
+If a synchronous callback returns a generator, the worker thread that called
+it also reads the segments. For video spans without a scene description,
+adjacent speech segments retain their separate time ranges.
 Audio and video share these ASR settings. Environment equivalents are
 `ASR_MODE`, `ASR_MODEL`, `ASR_LANGUAGE`, `ASR_BASE_URL`, and `ASR_API_KEY`.
 
@@ -118,6 +121,13 @@ batch retries that description once. A persistent failure marks the document
 failed before the batch writes any multimodal chunks. Submit the document again
 after the model recovers.
 
+## Word equations
+
+For searchable LaTeX, call `extract_omml_equations(path)` from
+`raganything.omml_extractor` on the original DOCX file. It reads Strict and
+Transitional OOXML, including visible field results and mathematical accents.
+It skips deleted text, hidden runs and hidden limits on sums and integrals.
+
 ## Cross-page tables
 
 `merge_continued_tables=True` (`MERGE_CONTINUED_TABLES=true`) opts into merging
@@ -127,6 +137,8 @@ A title such as `表 1 手续费` (fees) does not mark a continuation. When join
 If either fragment contains nested HTML tables, both fragments stay separate to preserve the inner rows and surrounding cells.
 Traditional Chinese continuation labels such as `續表 1` and `財務狀況表（續）` are recognized. A different title before `（續）` keeps the tables separate.
 The result retains `page_idx`, `page_idx_end` and source images in `table_img_paths`.
+Page-based context includes the last page of the merged table. The context
+window extends before the first page and after the last page.
 Changing this setting invalidates the parse cache. The default is `False`.
 
 ## Private prompt templates
@@ -229,6 +241,8 @@ optional CPU batch image.
 和异步转写函数；异步函数在调用方事件循环中执行。直接使用处理器时，在异步代码
 中调用 `await processor.atranscribe(...)`。音视频共用这些设置；视频在线转写仍需
 安装场景识别、媒体处理依赖。配置字段和对应环境变量见上文。
+同步回调返回生成器时，系统会在调用该回调的工作线程中读取各段。视频中没有
+场景描述的部分，首尾相接的语音片段会保留各自的时间范围。
 
 远程 MinerU 可配置 `mineru_backend`、`mineru_vlm_url`、`mineru_source`，单次解析参数
 优先于配置，缓存会区分这些选项。仍只支持 MinerU 3.x。已有 MinerU 结果可通过
@@ -245,8 +259,13 @@ optional CPU batch image.
 如果仍然失败，文档会标记为失败，此批次的多模态 chunk 尚未写入。模型恢复后
 可重新提交文档。
 
+如需可检索的 LaTeX，可对原始 DOCX 调用 `raganything.omml_extractor` 中的
+`extract_omml_equations(path)`。该函数支持 Strict 和 Transitional 两种 OOXML
+格式，保留可见域结果和数学重音符号，跳过已删除或隐藏的文字及隐藏的求和、积分上下限。
+
 跨页表格合并默认关闭。启用后只合并相邻页、有明确续表标记且列数匹配的表格，
 保留起止页码及各页图片路径。同页表格、无标记表格和编号冲突的表格不会合并。
+按页提取上下文时，范围包含续表的最后一页，并从表格首页和末页向两侧扩展。
 标题中的“手续费”等普通词不会触发续表合并。合并 HTML 表格时会忽略注释中的行。
 任一片段中含有嵌套 HTML 表格时，两个片段会保持独立，以保留内层表格和外层单元格的内容。
 支持繁体中文续表标记，例如 `續表 1` 和 `財務狀況表（續）`。如果 `（續）` 前的表名和上一页不同，两个表会保持独立。

@@ -385,6 +385,8 @@ each document through retries and forced multimodal reprocessing until deletion.
 While a batch is running, call `rag.cancel_document(full_path)` from another
 task. Prefer a full path when different folders contain files with the same
 name. A request accepted for one file leaves the others running.
+Once a file finishes, it leaves the cancellation queue. You can resubmit it
+while other files in that batch are still running.
 
 - `process_folder_complete` includes the cancelled file in its failure log when
   statistics are enabled.
@@ -397,7 +399,13 @@ same document waits for pending cleanup. Finalizing the stores stops outstanding
 cleanup tasks. A cancelled record retained because it shared text with another
 document can be deleted explicitly or cleared by resubmitting the file.
 
+单个文件处理结束后就会退出取消队列，同批次的其他文件仍在处理时也可以重新提交该文件。
+若不同目录下有同名文件，建议使用完整路径取消。
+
 #### Reducing multimodal LLM call count
+
+代码、音频和视频片段会保留解析器提供的标题和脚注。使用 `packed` 模式时，
+描述之间的空行也计入 token 预算。单条超出预算的描述会单独成组，内容保持完整。
 
 Concurrency settings change wall clock, not how many LLM calls a page issues.
 The default `multimodal_kg_extraction_mode=legacy` extracts each full retrieval
@@ -411,6 +419,7 @@ chunk and retains `belongs_to` enrichment. Packing is opt-in with
   rather than roughly linearly with image count. The budget includes the blank lines
   between descriptions. A single description that exceeds the budget stays
   intact in its own pack.
+- Code, audio and video chunks keep captions and footnotes supplied by the parser.
 - Packed extraction chunks are stored and tracked for source resolution and deletion.
   They add retrieval candidates and omit `belongs_to` enrichment, so evaluate
   retrieval quality before enabling packing.
