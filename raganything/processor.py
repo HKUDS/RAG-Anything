@@ -628,7 +628,7 @@ class ProcessorMixin(
                     # created_at as a date reject an empty string, and the
                     # rejected upsert is silently dropped (#328).
                     "created_at": self._current_doc_status_timestamp(),
-                    "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S+00:00"),
+                    "updated_at": self._current_doc_status_timestamp(),
                     "file_path": file_name,
                     "metadata": (
                         {"scheme_name": scheme_name} if scheme_name is not None else {}
@@ -639,7 +639,7 @@ class ProcessorMixin(
                         **existing_status,
                         "status": DocStatus.FAILED,
                         "error_msg": error_msg,
-                        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S+00:00"),
+                        "updated_at": self._current_doc_status_timestamp(),
                     }
                     failed_status.pop("content", None)
                     failed_status.pop("multimodal_content", None)

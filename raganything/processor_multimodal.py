@@ -889,7 +889,7 @@ class MultimodalIngestMixin:
                     **current_doc_status,
                     "chunks_list": updated_chunks_list,
                     "chunks_count": updated_chunks_count,
-                    "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S+00:00"),
+                    "updated_at": self._current_doc_status_timestamp(),
                 }
             )
             await self.lightrag.doc_status.upsert({doc_id: sanitized_status})

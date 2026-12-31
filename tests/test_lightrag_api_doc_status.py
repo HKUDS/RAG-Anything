@@ -9,10 +9,12 @@ Uses the same fake-LightRAG harness as tests/test_insert_content_list.py,
 extended with the pipeline_status shared storage this method touches.
 """
 
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from pathlib import Path
 import asyncio
 import sys
+import time
 import types
 
 import pytest
@@ -89,6 +91,17 @@ def _fake_shared_storage(monkeypatch):
     monkeypatch.setitem(sys.modules, "lightrag.kg", fake_kg)
     monkeypatch.setitem(sys.modules, "lightrag.kg.shared_storage", fake)
     return pipeline_status
+
+
+@pytest.fixture
+def _non_utc_timezone(monkeypatch):
+    if not hasattr(time, "tzset"):
+        pytest.skip("time.tzset is not available on this platform")
+    with monkeypatch.context() as patch:
+        patch.setenv("TZ", "NPT-5:45")
+        time.tzset()
+        yield
+    time.tzset()
 
 
 class FakeDocStatus:
@@ -250,6 +263,32 @@ def test_initialization_failure_record_timestamps_are_never_empty():
     failed = processor.lightrag.doc_status.records["doc-pre-source.pdf"]
     assert failed["status"] == DocStatus.FAILED
     assert failed["created_at"], "created_at must be a real timestamp"
+
+
+@pytest.mark.parametrize(
+    "existing",
+    [
+        None,
+        {"status": DocStatus.READY, "updated_at": "2020-01-01T00:00:00+00:00"},
+    ],
+    ids=["new-record", "existing-record"],
+)
+def test_initialization_failure_updated_at_is_utc(_non_utc_timezone, existing):
+    processor = DummyProcessor()
+    if existing:
+        processor.lightrag.doc_status.records["doc-pre-source.pdf"] = existing
+
+    async def failing_init():
+        return {"success": False, "error": "boom"}
+
+    processor._ensure_lightrag_initialized = failing_init
+
+    asyncio.run(processor.process_document_complete_lightrag_api("/tmp/source.pdf"))
+
+    record = processor.lightrag.doc_status.records["doc-pre-source.pdf"]
+    assert record["status"] == DocStatus.FAILED
+    updated_at = datetime.fromisoformat(record["updated_at"])
+    assert abs(datetime.now(timezone.utc) - updated_at) < timedelta(minutes=1)
 
 
 @pytest.mark.parametrize(
