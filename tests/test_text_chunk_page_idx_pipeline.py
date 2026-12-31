@@ -231,6 +231,47 @@ async def test_real_pipeline_identical_text_takes_the_owning_documents_pages(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["delete", "cancel", "repair_vector"])
+async def test_shared_chunk_keeps_pages_only_for_the_same_text_owner(make_rag, action):
+    from raganything.document_controls import release_shared_chunks
+
+    rag = make_rag(chunk_token_size=1024)
+    shifted = [dict(item, page_idx=item["page_idx"] + 5) for item in _content_list()]
+    try:
+        await rag.insert_content_list(
+            _content_list(), file_path="a.pdf", doc_id="doc-a"
+        )
+        await rag.insert_content_list(shifted, file_path="b.pdf", doc_id="doc-b")
+        db = rag.lightrag
+        (chunk_id,) = (await db.doc_status.get_by_id("doc-b"))["chunks_list"]
+        before = await db.text_chunks.get_by_id(chunk_id)
+        assert before["full_doc_id"] == "doc-b"
+        assert (before["page_idx"], before["page_idx_end"]) == (5, 8)
+
+        if action == "repair_vector":
+            # Only the vector row belongs to the departing document.
+            vector = dict(before, full_doc_id="doc-a", file_path="a.pdf")
+            await db.chunks_vdb.upsert({chunk_id: vector})
+            await db.chunks_vdb.index_done_callback()
+            assert await release_shared_chunks(db, "doc-a") == {chunk_id}
+        elif action == "cancel":
+            assert await release_shared_chunks(db, "doc-b") == {chunk_id}
+        else:
+            assert (await rag.adelete_by_doc_id("doc-b"))["status"] == "success"
+        owner = "doc-b" if action == "repair_vector" else "doc-a"
+        assert (await db.chunks_vdb.get_by_id(chunk_id))["full_doc_id"] == owner
+    finally:
+        await _close(rag)
+
+    (row,) = _all_chunks(rag)
+    assert row["content"] == before["content"]
+    assert row["full_doc_id"] == owner
+    assert row["file_path"] == ("b.pdf" if owner == "doc-b" else "a.pdf")
+    expected = (5, 8) if owner == "doc-b" else (None, None)
+    assert (row.get("page_idx"), row.get("page_idx_end")) == expected
+
+
+@pytest.mark.asyncio
 async def test_real_pipeline_lightrag_retry_of_same_text_gets_no_foreign_pages(
     make_rag,
 ):

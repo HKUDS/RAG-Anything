@@ -294,6 +294,12 @@ async def _release(
                 "full_doc_id": heirs[chunk_id][1],
                 "file_path": heirs[chunk_id][2],
             }
+            if row.get("full_doc_id") != heirs[chunk_id][1]:
+                # Identical text can appear on different pages. Clear the old
+                # range explicitly for stores that merge fields on upsert.
+                for key in ("page_idx", "page_idx_end"):
+                    if key in row:
+                        updates[chunk_id][key] = None
     if updates:
         # The vector store first: if it fails, the text row still says who has
         # to be replaced on the next attempt.
