@@ -734,6 +734,39 @@ async def test_custom_async_asr_keeps_the_callers_event_loop(tmp_path, wrapped):
     assert segments[0]["text"] == "Revenue is 42."
 
 
+@pytest.mark.parametrize(
+    "name,sent",
+    [
+        ('Interview "final".mp3', "Interview %22final%22.mp3"),
+        ("two\r\nlines.mp3", "two%0D%0Alines.mp3"),
+        ("100% done\\take.mp3", "100% done\\take.mp3"),
+        ("Встреча.mp3", "Встреча.mp3"),
+    ],
+)
+def test_online_asr_escapes_filename_in_multipart_header(name, sent):
+    processor = AudioModalProcessor(
+        lightrag=MagicMock(),
+        modal_caption_func=None,
+        asr_mode="online",
+        asr_api_key="test-only-placeholder",
+    )
+    body, _ = processor._build_multipart_form_data(
+        fields={"model": "whisper-1"},
+        file_field="file",
+        filename=name,
+        file_bytes=b'raw "audio"\r\n',
+        content_type="audio/mpeg",
+    )
+
+    _, _, file_part = body.partition(b'name="model"\r\n\r\nwhisper-1\r\n')
+    boundary, headers, *_ = file_part.split(b"\r\n")
+    assert headers.decode() == (
+        f'Content-Disposition: form-data; name="file"; filename="{sent}"'
+    )
+    # Only the header is escaped; the audio bytes are sent as they are.
+    assert file_part.endswith(b'\r\n\r\nraw "audio"\r\n\r\n' + boundary + b"--\r\n")
+
+
 def test_online_asr_uses_real_http_and_rejects_html(tmp_path):
     import json
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
