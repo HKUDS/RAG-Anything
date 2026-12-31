@@ -9,6 +9,7 @@ from __future__ import annotations
 import bisect
 import base64
 import inspect
+import json
 import re
 from typing import Dict, List, Any, Optional, Tuple
 from pathlib import Path
@@ -116,6 +117,26 @@ def normalize_caption_list(value: Any) -> List[str]:
     if isinstance(value, str) and value.strip():
         return [value.strip()]
     return []
+
+
+def caption_lines(item: Any, content_type: str) -> str:
+    """Caption and footnote lines for chunk templates without a slot for them.
+
+    ``item`` may also be JSON text or a plain path, which has no captions.
+    """
+    if isinstance(item, str):
+        try:
+            item = json.loads(item)
+        except json.JSONDecodeError:
+            return ""
+    if not isinstance(item, dict):
+        return ""
+    lines = ""
+    for label, key in (("Captions", "caption"), ("Footnotes", "footnote")):
+        values = normalize_caption_list(item.get(f"{content_type}_{key}"))
+        if values:
+            lines += f"{label}: {', '.join(values)}\n"
+    return lines
 
 
 def normalize_chart_item(item: Dict[str, Any]) -> Dict[str, Any]:

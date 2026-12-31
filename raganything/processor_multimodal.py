@@ -28,6 +28,7 @@ from raganything.modal_ownership import (
 )
 from raganything.prompt import PROMPTS
 from raganything.utils import (
+    caption_lines,
     format_table_body,
     get_equation_text_and_format,
     get_processor_for_type,
@@ -359,6 +360,8 @@ class MultimodalIngestMixin:
             equation_text, equation_format = get_equation_text_and_format(original_item)
             if equation_text:
                 extra_bits.append(f"Equation ({equation_format}): {equation_text}")
+        else:
+            extra_bits.append(caption_lines(original_item, content_type).strip())
 
         parts = [" ".join(header_bits)]
         parts.extend(extra_bits)
@@ -608,6 +611,7 @@ class MultimodalIngestMixin:
                 formatted = (
                     f"[Audio Content]{part}\n"
                     f"Source: {audio_path}\n"
+                    f"{caption_lines(original_item, content_type)}"
                     f"Transcription:\n{description}"
                 )
 
@@ -620,11 +624,16 @@ class MultimodalIngestMixin:
                 formatted = (
                     f"[Video Content]{part}\n"
                     f"Source: {video_path}\n"
+                    f"{caption_lines(original_item, content_type)}"
                     f"Analysis:\n{description}"
                 )
 
             else:
                 content = str(original_item.get("content", original_item))
+                captions = caption_lines(original_item, content_type).strip()
+                # Without "content" the whole item is stored, captions included
+                if captions and "content" in original_item:
+                    content = f"{content}\n{captions}"
 
                 formatted = templates["generic_chunk"].format(
                     content_type=content_type.title(),

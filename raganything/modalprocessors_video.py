@@ -38,6 +38,7 @@ from lightrag.utils import compute_mdhash_id
 
 from .modalprocessors import BaseModalProcessor, ModalCaptionError
 from .modalprocessors_audio import AudioModalProcessor, _resolve_asr_mode
+from .utils import caption_lines
 
 logger = logging.getLogger(__name__)
 
@@ -828,7 +829,9 @@ class VideoModalProcessor(BaseModalProcessor):
             ]
 
     @staticmethod
-    def _build_video_chunk(video_path: str, section: Dict[str, Any]) -> str:
+    def _build_video_chunk(
+        video_path: str, section: Dict[str, Any], captions: str = ""
+    ) -> str:
         """Format a single video section into chunk text."""
         meta = section.get("window_meta")
         header = "[Video Content]"
@@ -837,6 +840,7 @@ class VideoModalProcessor(BaseModalProcessor):
         return (
             f"{header}\n"
             f"Source: {video_path}\n"
+            f"{captions}"
             f"Entity: {section['entity_info']['entity_name']}\n"
             f"Analysis:\n{section['description']}"
         )
@@ -865,6 +869,7 @@ class VideoModalProcessor(BaseModalProcessor):
                 modal_content, content_type, item_info, entity_name
             )
             video_path = self._resolve_video_path(modal_content)
+            captions = caption_lines(modal_content, "video")
 
             all_chunk_results: List[Any] = []
             section_chunk_ids: List[str] = []
@@ -872,7 +877,7 @@ class VideoModalProcessor(BaseModalProcessor):
             primary_entity = None
 
             for offset, section in enumerate(sections):
-                modal_chunk = self._build_video_chunk(video_path, section)
+                modal_chunk = self._build_video_chunk(video_path, section, captions)
                 (
                     summary,
                     entity_ret,
