@@ -114,6 +114,29 @@ def test_packed_mode_collapses_many_short_captions_into_few_chunks():
         assert "Short visual description" in chunk["content"]
 
 
+@pytest.mark.parametrize(("over_by", "split_at"), [(0, 3), (1, 2)])
+def test_packed_mode_counts_the_joined_caption_text(over_by, split_at):
+    mixin = ProcessorMixin.__new__(ProcessorMixin)
+    tokenizer = _FakeTokenizer()
+    items = [_image_data(i, "Sales increased", "") for i in range(4)]
+    texts = [mixin._modal_description_only_text(item) for item in items]
+    # The tokenizer rounds per call, so adding a fixed separator cost is not exact.
+    budget = len(tokenizer.encode("\n\n".join(texts[:3]))) - over_by
+    mixin.lightrag = SimpleNamespace(tokenizer=tokenizer, chunk_token_size=budget)
+
+    mixin.logger = Mock()
+    stored = mixin._convert_to_lightrag_chunks_type_aware(items, "report.pdf", "doc-1")
+
+    chunks = mixin._build_multimodal_extraction_chunks(items, stored, mode="packed")
+
+    assert [chunk["content"] for chunk in chunks.values()] == [
+        "\n\n".join(texts[:split_at]),
+        "\n\n".join(texts[split_at:]),
+    ]
+    for chunk in chunks.values():
+        assert chunk["tokens"] == len(tokenizer.encode(chunk["content"])) <= budget
+
+
 def test_config_defaults_to_legacy_mode():
     cfg = RAGAnythingConfig()
     assert cfg.multimodal_kg_extraction_mode == "legacy"
