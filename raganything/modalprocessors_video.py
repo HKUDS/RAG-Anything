@@ -30,6 +30,7 @@ import json
 import logging
 import os
 import tempfile
+from concurrent.futures import Future
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -55,6 +56,32 @@ def _load_cv2():
             "or: pip install opencv-python"
         ) from e
     return cv2
+
+
+async def _extract_temp_file(
+    extract: Callable[..., Optional[str]], *args: Any
+) -> Optional[str]:
+    """Transfer the extracted file to the caller or discard it on cancellation."""
+    # Cancelling to_thread leaves a running extractor alive. A thread-safe
+    # future runs the cleanup even if the event loop has already closed.
+    output: Future[Optional[str]] = Future()
+
+    def run() -> Optional[str]:
+        path = extract(*args)
+        output.set_result(path)
+        return path
+
+    def discard(done: Future[Optional[str]]) -> None:
+        if path := done.result():
+            Path(path).unlink(missing_ok=True)
+
+    try:
+        return await asyncio.to_thread(run)
+    except asyncio.CancelledError:
+        # Also handles cancellation after the worker finishes but before
+        # the awaiting task receives the path.
+        output.add_done_callback(discard)
+        raise
 
 
 def is_video_file(file_path: str) -> bool:
@@ -395,7 +422,7 @@ class VideoModalProcessor(BaseModalProcessor):
         async def describe_one(start: float, end: float) -> Dict[str, Any]:
             async with semaphore:
                 mid_time = (start + end) / 2
-                frame_path = await asyncio.to_thread(
+                frame_path = await _extract_temp_file(
                     self._extract_frame_at, video_path, mid_time
                 )
 
@@ -455,7 +482,7 @@ class VideoModalProcessor(BaseModalProcessor):
 
     async def _transcribe_audio_track(self, video_path: str) -> List[Dict[str, Any]]:
         """Extract and transcribe the audio track once (off the event loop)."""
-        audio_path = await asyncio.to_thread(self._extract_audio_track, video_path)
+        audio_path = await _extract_temp_file(self._extract_audio_track, video_path)
         if not audio_path:
             return []
         try:
