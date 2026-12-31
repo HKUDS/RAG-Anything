@@ -79,6 +79,48 @@ def _unescape_quotes(value: str) -> str:
     return value.replace('\\"', '"')
 
 
+def _caption_text(value: Any, separator: str) -> str:
+    """Flatten a caption field that the model did not return as a string."""
+    if value is None:
+        return ""
+    if isinstance(value, dict):
+        value = [
+            f"{key}: {text}"
+            for key, item in value.items()
+            if (text := _caption_text(item, separator))
+        ]
+    if isinstance(value, list):
+        parts = (_caption_text(item, separator) for item in value)
+        return separator.join(part for part in parts if part)
+    return str(value)
+
+
+def _caption_fields_to_text(
+    response_data: Dict[str, Any], response: str
+) -> Dict[str, Any]:
+    """Make the caption fields strings before they reach the graph.
+
+    Models also reply with null, lists or objects. LightRAG cannot merge a list,
+    and one null node attribute stops NetworkX from saving the whole graph.
+    A blank name or type gets the default from _extract_fields_with_regex, and a
+    blank summary uses the description.
+    """
+    description = _caption_text(response_data.get("detailed_description") or "", "\n")
+    response_data["detailed_description"] = description
+    entity_data = response_data.get("entity_info")
+    if isinstance(entity_data, dict):
+        defaults = {
+            "entity_name": f"entity_{compute_mdhash_id(response)}",
+            "entity_type": "unknown",
+            "summary": description,
+        }
+        for key, default in defaults.items():
+            if key in entity_data:
+                text = _caption_text(entity_data[key] or "", ", ")
+                entity_data[key] = text if text.strip() else default
+    return response_data
+
+
 class ModalCaptionError(RuntimeError):
     """The caption model failed to describe a multimodal item.
 
@@ -1217,7 +1259,9 @@ class ImageModalProcessor(BaseModalProcessor):
     ) -> Tuple[str, Dict[str, Any]]:
         """Parse model response"""
         try:
-            response_data = self._robust_json_parse(response)
+            response_data = _caption_fields_to_text(
+                self._robust_json_parse(response), response
+            )
 
             description = response_data.get("detailed_description", "")
             entity_data = response_data.get("entity_info", {})
@@ -1450,7 +1494,9 @@ class TableModalProcessor(BaseModalProcessor):
     ) -> Tuple[str, Dict[str, Any]]:
         """Parse table analysis response"""
         try:
-            response_data = self._robust_json_parse(response)
+            response_data = _caption_fields_to_text(
+                self._robust_json_parse(response), response
+            )
 
             description = response_data.get("detailed_description", "")
             entity_data = response_data.get("entity_info", {})
@@ -1677,7 +1723,9 @@ class EquationModalProcessor(BaseModalProcessor):
     ) -> Tuple[str, Dict[str, Any]]:
         """Parse equation analysis response with robust JSON handling"""
         try:
-            response_data = self._robust_json_parse(response)
+            response_data = _caption_fields_to_text(
+                self._robust_json_parse(response), response
+            )
 
             description = response_data.get("detailed_description", "")
             entity_data = response_data.get("entity_info", {})
@@ -1856,7 +1904,9 @@ class GenericModalProcessor(BaseModalProcessor):
     ) -> Tuple[str, Dict[str, Any]]:
         """Parse generic analysis response"""
         try:
-            response_data = self._robust_json_parse(response)
+            response_data = _caption_fields_to_text(
+                self._robust_json_parse(response), response
+            )
 
             description = response_data.get("detailed_description", "")
             entity_data = response_data.get("entity_info", {})
