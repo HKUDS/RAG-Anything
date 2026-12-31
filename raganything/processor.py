@@ -522,7 +522,7 @@ class ProcessorMixin(
                 )
             self._raise_if_cancelled(doc_id, file_name)
 
-        except Exception as exc:
+        except (Exception, asyncio.CancelledError) as exc:
             original_exc = exc
             exc = await ingestion.failed(exc, doc_id, file_name)
             if callback_manager is not None:
