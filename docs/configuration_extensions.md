@@ -149,6 +149,36 @@ processing may select a separate `*_with_context` template.
 
 Use `prompt_language="zh-tw"` for Traditional Chinese templates. `zh-Hant` and `zh-HK` also work. To configure graph extraction categories, pass a list such as `entity_types=["machine", "defect"]` to `RAGAnythingConfig`. This updates the underlying LightRAG instance and preserves its other extraction settings. Wrappers sharing a LightRAG instance share those categories.
 
+## Answer language for text queries
+
+To request a Chinese answer from an existing index, pass `user_prompt` to
+`aquery` as in the last line below. This leaves stored descriptions unchanged.
+
+When building a new index, `prompt_language="zh"` selects RAG-Anything's
+Chinese templates. LightRAG uses a separate language setting for entity extraction
+and query keywords. With your existing `llm` and `embeddings` functions, you
+can set both on the same instance.
+
+```python
+from raganything import RAGAnything, RAGAnythingConfig
+
+rag = RAGAnything(
+    config=RAGAnythingConfig(prompt_language="zh"),
+    llm_model_func=llm,
+    embedding_func=embeddings,
+    lightrag_kwargs={"addon_params": {"language": "Chinese"}},
+)
+await rag.insert_content_list(
+    [{"type": "text", "text": "图书馆每周一闭馆。", "page_idx": 0}],
+    file_path="hours.txt",
+)
+answer = await rag.aquery("图书馆哪天闭馆？", user_prompt="请用简体中文回答。")
+```
+
+If you pass an existing `LightRAG` instance, set the language in its
+`addon_params` when creating it. LightRAG reads `SUMMARY_LANGUAGE` (default
+`English`) when it builds the default `addon_params`.
+
 ## Retrieved multimodal references
 
 ```python
@@ -228,6 +258,12 @@ optional CPU batch image.
 时还可能使用单独的 `*_with_context` 模板。
 
 使用 `prompt_language="zh-tw"` 可切换到繁体中文模板，也支持 `zh-Hant` 和 `zh-HK`。如需自定义图谱实体类型，可向 `RAGAnythingConfig` 传入 `entity_types=["machine", "defect"]`。该选项更新底层 LightRAG 实例的抽取类型，并保留其余设置。共用该实例的封装也共用这些实体类型。
+
+已有索引时，可在 `aquery` 中传入 `user_prompt="请用简体中文回答。"`，指定
+本次回答的语言。已存储的描述不会随之改变。新建索引时，`prompt_language="zh"`
+选择 RAG-Anything 的中文模板。实体抽取和查询关键词的语言由 LightRAG 单独控制。
+可在创建实例前设置环境变量 `SUMMARY_LANGUAGE=Chinese`，或按[中文问答示例](#answer-language-for-text-queries)
+在 `addon_params` 中指定语言。
 
 查询默认返回类型不变。显式设置 `return_multimodal_context=True` 后返回字典，
 流式答案位于 `result["response"]`；素材引用来自检索上下文，不依赖模型在答案中
