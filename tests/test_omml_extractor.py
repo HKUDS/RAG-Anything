@@ -31,7 +31,7 @@ def _wrap_in_omath(inner: str) -> ET.Element:
     return ET.fromstring(xml)
 
 
-def _make_docx(equations_xml: str) -> bytes:
+def _make_docx(equations_xml: str, *, ns_decl: str = NS_DECL) -> bytes:
     """Build a minimal in-memory DOCX archive containing the given equations.
 
     `equations_xml` should be a sequence of <m:oMath> elements (already
@@ -40,7 +40,7 @@ def _make_docx(equations_xml: str) -> bytes:
     """
     document_xml = (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-        f"<w:document {NS_DECL}>"
+        f"<w:document {ns_decl}>"
         "<w:body>"
         "<w:p>"
         f"{equations_xml}"
@@ -652,6 +652,42 @@ class TestExtractFromDocx:
         assert result[0]["text"] == r"\frac{1}{2}"
         assert result[0]["text_format"] == "latex"
         assert result[0]["index"] == 0
+
+    def test_strict_docx_keeps_math_properties_and_omits_deleted_equations(
+        self, tmp_path
+    ):
+        math_ns = "http://purl.oclc.org/ooxml/officeDocument/math"
+        declarations = (
+            f'xmlns:m="{math_ns}" '
+            'xmlns:w="http://purl.oclc.org/ooxml/wordprocessingml/main"'
+        )
+        docx = _make_docx(
+            "<w:del><m:oMath><m:r><m:t>deleted</m:t></m:r></m:oMath></w:del>"
+            "<m:oMath><m:f>"
+            '<m:fPr><m:type m:val="noBar"/></m:fPr>'
+            "<m:num><m:r><m:t>n</m:t></m:r></m:num>"
+            "<m:den><m:r><m:t>k</m:t></m:r></m:den>"
+            "</m:f></m:oMath>",
+            ns_decl=declarations,
+        )
+        path = tmp_path / "strict.docx"
+        path.write_bytes(docx)
+
+        equations = extract_omml_equations(path)
+        assert [eq["text"] for eq in equations] == [r"\genfrac{}{}{0pt}{}{n}{k}"]
+        assert ET.fromstring(equations[0]["raw_omml"]).tag == f"{{{math_ns}}}oMath"
+
+    def test_strict_word_runs_and_visible_radical_degree(self):
+        equation = ET.fromstring(
+            '<m:oMath xmlns:m="http://purl.oclc.org/ooxml/officeDocument/math" '
+            'xmlns:w="http://purl.oclc.org/ooxml/wordprocessingml/main">'
+            "<w:r><w:rPr><w:vanish/></w:rPr><w:t>draft</w:t></w:r>"
+            '<w:r><w:rPr><w:vanish w:val="off"/></w:rPr><w:t>x=</w:t></w:r>'
+            '<m:rad><m:radPr><m:degHide m:val="0"/></m:radPr>'
+            "<m:deg><m:r><m:t>3</m:t></m:r></m:deg>"
+            "<m:e><m:r><m:t>y</m:t></m:r></m:e></m:rad></m:oMath>"
+        )
+        assert omml_to_latex(equation) == r"x=\sqrt[3]{y}"
 
     def test_extracts_multiple_equations_in_order(self, tmp_path):
         eq1 = f"<m:oMath {NS_DECL}><m:r><m:t>a+b</m:t></m:r></m:oMath>"

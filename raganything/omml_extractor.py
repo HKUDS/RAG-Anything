@@ -59,10 +59,14 @@ NS = {
 
 _M = "{" + NS["m"] + "}"
 _W = "{" + NS["w"] + "}"
+_STRICT_M = "{http://purl.oclc.org/ooxml/officeDocument/math}"
+_STRICT_W = "{http://purl.oclc.org/ooxml/wordprocessingml/main}"
 
 # Tracked-change wrappers whose content the document no longer shows: text
 # deleted with track changes on, and the old position of moved text.
-_REMOVED_REVISIONS = frozenset({_W + "del", _W + "moveFrom"})
+_REMOVED_REVISIONS = frozenset(
+    ns + tag for ns in (_W, _STRICT_W) for tag in ("del", "moveFrom")
+)
 
 # OMML "n-ary" operator characters and their LaTeX equivalents. Word stores
 # the operator as a Unicode codepoint inside m:naryPr/m:chr; if the chr
@@ -211,7 +215,7 @@ def _top_level_equations(root: ET.Element) -> Iterator[ET.Element]:
         element = stack.pop()
         if element.tag in _REMOVED_REVISIONS:
             continue
-        if element.tag == _M + "oMath":
+        if element.tag in (_M + "oMath", _STRICT_M + "oMath"):
             yield element
             continue
         stack.extend(reversed(element))
@@ -414,8 +418,14 @@ def _escape_text(text: str) -> str:
 
 
 def _children_by_tag(element: ET.Element, tag: str) -> List[ET.Element]:
-    full = _M + tag
-    return [c for c in element if c.tag == full]
+    names = (_M + tag, _STRICT_M + tag)
+    return [c for c in element if c.tag in names]
+
+
+def _math_val(element: ET.Element, default: str = "") -> str:
+    """Read m:val in the math element's own OOXML namespace."""
+    ns = _STRICT_M if element.tag.startswith(_STRICT_M) else _M
+    return element.get(ns + "val", default)
 
 
 def _first_child(element: ET.Element, tag: str) -> Optional[ET.Element]:
@@ -455,14 +465,19 @@ def _h_omath_para(element: ET.Element) -> str:
 
 
 def _h_run(element: ET.Element) -> str:
-    vanish = element.find("w:rPr/w:vanish", NS)
+    word_ns = _STRICT_W if element.tag.startswith((_STRICT_M, _STRICT_W)) else _W
+    vanish = element.find(f"{word_ns}rPr/{word_ns}vanish")
     if vanish is not None:
-        val = (vanish.get(_W + "val") or "on").strip().lower()
+        val = (vanish.get(word_ns + "val") or "on").strip().lower()
         if val not in ("0", "off", "false"):
             return ""
     # m:r can mix m:t and w:t, and field results can use w:r. Read only
     # direct text nodes in order, skipping w:instrText and w:delText.
-    return "".join(_text_for(c) for c in element if c.tag in (_M + "t", _W + "t"))
+    return "".join(
+        _text_for(c)
+        for c in element
+        if c.tag in (_M + "t", _W + "t", _STRICT_M + "t", _STRICT_W + "t")
+    )
 
 
 def _h_text(element: ET.Element) -> str:
@@ -477,7 +492,7 @@ def _h_fraction(element: ET.Element) -> str:
     cmd = r"\frac"
     pr = _first_child(element, "fPr")
     type_elem = _first_child(pr, "type") if pr is not None else None
-    if type_elem is not None and type_elem.get(_M + "val") == "noBar":
+    if type_elem is not None and _math_val(type_elem) == "noBar":
         cmd = r"\genfrac{}{}{0pt}{}"
     return cmd + "{" + _convert_children(num) + "}{" + _convert_children(den) + "}"
 
@@ -528,7 +543,7 @@ def _h_pre_sub_superscript(element: ET.Element) -> str:
 def _is_hidden(properties: Optional[ET.Element], tag: str) -> bool:
     # Hidden degrees and limits can retain text. A flag without m:val means on.
     flag = _first_child(properties, tag) if properties is not None else None
-    return flag is not None and flag.get(_M + "val", "1").lower() in {"1", "true", "on"}
+    return flag is not None and _math_val(flag, "1").lower() in {"1", "true", "on"}
 
 
 def _h_radical(element: ET.Element) -> str:
@@ -555,7 +570,7 @@ def _h_nary(element: ET.Element) -> str:
     if pr is not None:
         chr_elem = _first_child(pr, "chr")
         if chr_elem is not None:
-            val = chr_elem.get(_M + "val")
+            val = _math_val(chr_elem)
             if val:
                 op = _NARY_OPERATORS.get(val, val)
     sub = _first_child(element, "sub")
@@ -595,7 +610,7 @@ def _h_function(element: ET.Element) -> str:
         return f"\\{name}{{{arg_latex}}}"
     # Word puts the brackets of f(x) in the argument, as a delimiter object;
     # adding another pair around it read f((x)).
-    if arg is not None and len(arg) == 1 and arg[0].tag == _M + "d":
+    if arg is not None and len(arg) == 1 and arg[0].tag in (_M + "d", _STRICT_M + "d"):
         return f"{name}{arg_latex}"
     return f"{name}({arg_latex})"
 
@@ -652,11 +667,11 @@ def _h_delimiter(element: ET.Element) -> str:
         end_elem = _first_child(pr, "endChr")
         sep_elem = _first_child(pr, "sepChr")
         if beg_elem is not None:
-            beg = beg_elem.get(_M + "val", beg)
+            beg = _math_val(beg_elem, beg)
         if end_elem is not None:
-            end = end_elem.get(_M + "val", end)
+            end = _math_val(end_elem, end)
         if sep_elem is not None:
-            sep = sep_elem.get(_M + "val", sep)
+            sep = _math_val(sep_elem, sep)
     inner = sep.join(_convert_children(e) for e in _children_by_tag(element, "e"))
     opening = _delim_to_latex(beg)
     closing = _delim_to_latex(end)
@@ -726,7 +741,7 @@ def _h_bar(element: ET.Element) -> str:
     if pr is not None:
         pos_elem = _first_child(pr, "pos")
         if pos_elem is not None:
-            pos = pos_elem.get(_M + "val", pos)
+            pos = _math_val(pos_elem, pos)
     base = _first_child(element, "e")
     inner = _convert_children(base)
     return (r"\overline{" if pos == "top" else r"\underline{") + inner + "}"
@@ -739,7 +754,7 @@ def _h_acc(element: ET.Element) -> str:
     if pr is not None:
         chr_elem = _first_child(pr, "chr")
         if chr_elem is not None:
-            chr_val = chr_elem.get(_M + "val", chr_val)
+            chr_val = _math_val(chr_elem, chr_val)
     inner = _convert_children(_first_child(element, "e"))
     if not chr_val:
         return inner
@@ -781,9 +796,9 @@ def _h_group_chr(element: ET.Element) -> str:
         chr_elem = _first_child(pr, "chr")
         pos_elem = _first_child(pr, "pos")
         if chr_elem is not None:
-            chr_val = chr_elem.get(_M + "val", chr_val)
+            chr_val = _math_val(chr_elem, chr_val)
         if pos_elem is not None:
-            pos = pos_elem.get(_M + "val", pos)
+            pos = _math_val(pos_elem, pos)
     base = _first_child(element, "e")
     inner = _convert_children(base)
     if chr_val == "\u23de":  # TOP CURLY BRACKET
@@ -822,7 +837,7 @@ def _h_border_box(element: ET.Element) -> str:
         child = _first_child(pr, prop) if pr is not None else None
         if child is None:
             return False
-        val = (child.get(_M + "val") or "on").strip().lower()
+        val = (_math_val(child) or "on").strip().lower()
         return val not in ("0", "off", "false")
 
     hidden = all(on(side) for side in ("hideTop", "hideBot", "hideLeft", "hideRight"))
@@ -845,7 +860,7 @@ def _h_phantom(element: ET.Element) -> str:
     pr = _first_child(element, "phantPr")
     show = _first_child(pr, "show") if pr is not None else None
     if show is not None:
-        val = (show.get(_M + "val") or "on").strip().lower()
+        val = (_math_val(show) or "on").strip().lower()
         if val in ("0", "off", "false"):
             return r"\phantom{" + body + "}"
     return body
