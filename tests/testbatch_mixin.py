@@ -103,6 +103,24 @@ def test_process_folder_excludes_nested_configured_output(tmp_path, folder_harne
     assert processed == {str(tmp_path / "document.txt"), str(nested_source)}
 
 
+def test_folder_registers_queue_after_one_successful_init(folder_harness, tmp_path):
+    folder_harness.lightrag = object()
+    folder_harness._ingestion = Mock()
+    folder_harness._get_file_reference = lambda path: Path(path).name
+    folder_harness._ensure_lightrag_initialized.side_effect = [
+        {"success": True},
+        {"success": False},
+    ]
+
+    asyncio.run(folder_harness.process_folder_complete(str(tmp_path)))
+
+    folder_harness._ingestion.assert_called_once_with(queued=True)
+    slot = folder_harness._ingestion.return_value
+    slot.add.assert_called_once_with("document.txt")
+    slot.close.assert_called_once_with()
+    folder_harness._ensure_lightrag_initialized.assert_awaited_once()
+
+
 def test_process_folder_reports_cancelled_worker(folder_harness, tmp_path):
     cancelled = tmp_path / "cancelled.txt"
     cancelled.write_text("Cancelled")
