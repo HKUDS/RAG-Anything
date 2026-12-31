@@ -78,6 +78,9 @@ def test_empty_alt_gives_empty_caption(md_dir):
         ("''", ""),
         ("()", ""),
         ("'Title with \"quotes\"'", 'Title with "quotes"'),
+        (r'"Press \"Save\""', 'Press "Save"'),
+        (r"'Author\'s sketch'", "Author's sketch"),
+        (r'"C:\notes\\"', "C:\\notes\\"),
     ],
 )
 def test_title_joins_captions(md_dir, title, expected):
