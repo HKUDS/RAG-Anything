@@ -47,6 +47,23 @@ def test_standalone_image_becomes_mineru_shaped_block(md_dir):
     assert texts == ["Intro.", "Outro."]
 
 
+@pytest.mark.parametrize(
+    "alt,caption",
+    [
+        ("Latency [ms]", "Latency [ms]"),
+        ("A [1] vs B [2]", "A [1] vs B [2]"),
+        (r"Latency \[ms\]", "Latency [ms]"),
+    ],
+)
+def test_brackets_in_alt_text(md_dir, alt, caption):
+    blocks = parse(md_dir, f"See ![{alt}](images/arch.png) and ![B](root.png).")
+    assert blocks[0]["text"] == f"See {caption} and B."
+    assert [b["img_caption"] for b in blocks_of(blocks, "image")] == [
+        [caption],
+        ["B"],
+    ]
+
+
 def test_empty_alt_gives_empty_caption(md_dir):
     blocks = parse(md_dir, "![](images/arch.png)\n")
     assert blocks_of(blocks, "image")[0]["img_caption"] == []
