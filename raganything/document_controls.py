@@ -490,7 +490,7 @@ def clear_cancelled(lightrag: Any, doc_id: str) -> None:
         controls.kept.discard(doc_id)
 
 
-async def _retain_media_links(lightrag, doc_id, previous, record):
+async def _retain_retry_links(lightrag, doc_id, previous, record):
     """LightRAG retries only the text when another document arrives."""
     if not previous or previous.get("status") not in (
         DocStatus.PENDING,
@@ -514,19 +514,22 @@ async def _retain_media_links(lightrag, doc_id, previous, record):
     if not missing:
         return record
     rows = await lightrag.text_chunks.get_by_ids(missing)
-    media = [
-        cid
-        for cid, row in zip(missing, rows)
-        if row
-        and row.get("full_doc_id") == doc_id
-        and (row.get("is_multimodal") or row.get("modal_entity_name"))
-    ]
-    if not media:
+    retained = []
+    for cid, row in zip(missing, rows):
+        if not row:
+            # A persistent vector store can outlive an unflushed text row.
+            # Keep its existing link only if the vector belongs to this document.
+            row = await lightrag.chunks_vdb.get_by_id(cid)
+        elif not (row.get("is_multimodal") or row.get("modal_entity_name")):
+            continue
+        if row and row.get("full_doc_id") == doc_id:
+            retained.append(cid)
+    if not retained:
         return record
     return {
         **record,
-        "chunks_list": listed + media,
-        "chunks_count": len(listed) + len(media),
+        "chunks_list": listed + retained,
+        "chunks_count": len(listed) + len(retained),
     }
 
 
@@ -550,7 +553,7 @@ def _install_extraction_hook(lightrag: Any, controls: DocumentControls) -> bool:
                 sealed = is_sealed(previous)
                 if doc_id == restoring and not sealed:
                     continue
-                record = await _retain_media_links(lightrag, doc_id, previous, record)
+                record = await _retain_retry_links(lightrag, doc_id, previous, record)
                 records[doc_id] = record
                 flags = {}
                 if await is_vector_only(lightrag, doc_id):

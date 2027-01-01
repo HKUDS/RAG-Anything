@@ -203,18 +203,21 @@ async def test_failed_completion_write_is_not_reported_or_replayed_as_success(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "path", ["batch", "individual", "packed", "forced", "mixed", "automatic"]
+    "path",
+    ["batch", "individual", "packed", "forced", "mixed", "automatic", "vector_saved"],
 )
 async def test_failed_chunk_registration_keeps_stored_chunks_deletable(ingestion, path):
     rag, available = ingestion
     available.update(value=True, fail_next=path == "individual")
     doc_id = "doc-links"
+    automatic = path in ("automatic", "vector_saved")
+    with_text = path == "mixed" or automatic
     if path == "packed":
         rag.config.multimodal_kg_extraction_mode = "packed"
 
     async def insert(body, force=False):
         content = [{"type": "table", "table_body": body}]
-        if path in ("mixed", "automatic"):
+        if with_text:
             content.insert(0, {"type": "text", "text": "Annual report"})
         await rag.insert_content_list(
             content,
@@ -229,7 +232,7 @@ async def test_failed_chunk_registration_keeps_stored_chunks_deletable(ingestion
         status = rag.lightrag.doc_status
         upsert = status.upsert
         save = status.index_done_callback
-        expected = 2 if path in ("packed", "forced", "mixed", "automatic") else 1
+        expected = 2 if with_text or path in ("packed", "forced") else 1
         rejected = []
 
         async def fail_save():
@@ -266,7 +269,12 @@ async def test_failed_chunk_registration_keeps_stored_chunks_deletable(ingestion
         assert failed["chunks_list"] == rejected
         assert len(rejected) == expected
 
-        if path == "automatic":
+        if automatic:
+            if path == "vector_saved":
+                # After a restart only the vector backend may have saved the table.
+                table_id = rejected[-1]
+                await rag.lightrag.text_chunks.delete([table_id])
+                assert await rag.lightrag.chunks_vdb.get_by_id(table_id)
             # Inserting an unrelated document retries the text but skips the table.
             await rag.insert_content_list(
                 [{"type": "text", "text": "Another report"}], doc_id="doc-other"
@@ -298,6 +306,37 @@ async def test_failed_chunk_registration_keeps_stored_chunks_deletable(ingestion
         assert all(await rag.lightrag.text_chunks.get_by_ids(ids))
         assert (await rag.adelete_by_doc_id(doc_id))["status"] == "success"
         assert not any(await rag.lightrag.text_chunks.get_by_ids(ids))
+    finally:
+        await close(rag)
+
+
+@pytest.mark.asyncio
+async def test_text_retry_does_not_reclaim_another_documents_vector(ingestion):
+    rag, available = ingestion
+    available["value"] = True
+    try:
+        await rag._ensure_lightrag_initialized()
+        db = rag.lightrag
+        await db.chunks_vdb.upsert(
+            {"chunk-moved": {"content": "Moved table", "full_doc_id": "doc-a"}}
+        )
+        await rag._upsert_doc_status(
+            "doc-b",
+            "b.pdf",
+            status=DocStatus.FAILED,
+            chunks_list=["chunk-moved"],
+            chunks_count=1,
+        )
+        await rag._upsert_doc_status(
+            "doc-b",
+            "b.pdf",
+            status=DocStatus.PROCESSING,
+            chunks_list=["chunk-text"],
+            chunks_count=1,
+        )
+        current = await db.doc_status.get_by_id("doc-b")
+        assert current["chunks_list"] == ["chunk-text"]
+        assert current["chunks_count"] == 1
     finally:
         await close(rag)
 
