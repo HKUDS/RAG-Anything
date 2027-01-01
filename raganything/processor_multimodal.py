@@ -39,6 +39,25 @@ from raganything.utils import (
 )
 
 
+class _ChunkLinkError(RuntimeError):
+    """Chunks were stored, but their document index could not be saved."""
+
+    def __init__(self, doc_id, chunk_ids, error):
+        super().__init__(f"Failed to register multimodal chunks for {doc_id}: {error}")
+        self.chunk_ids = chunk_ids
+
+
+def _merge_chunk_links(
+    record: dict[str, Any], chunk_ids: list[str]
+) -> tuple[list[str], int] | None:
+    existing = record.get("chunks_list") or []
+    listed = set(existing)
+    added = [cid for cid in dict.fromkeys(chunk_ids) if cid not in listed]
+    if not added:
+        return None
+    return existing + added, (record.get("chunks_count") or 0) + len(added)
+
+
 class MultimodalIngestMixin:
     """Mixin responsible for multimodal batch processing, chunk templates, and KG integration."""
 
@@ -121,7 +140,7 @@ class MultimodalIngestMixin:
             )
         except DocumentCancelledError:
             raise
-        except ModalCaptionError as error:
+        except (ModalCaptionError, _ChunkLinkError) as error:
             await self._mark_multimodal_failed(doc_id, file_path, error)
             raise
         except Exception as e:
@@ -187,6 +206,12 @@ class MultimodalIngestMixin:
             "status": DocStatus.FAILED,
             "error_msg": str(error),
         }
+        if isinstance(error, _ChunkLinkError):
+            # Keep the stored IDs available for deletion even if a retry
+            # generates a different caption and therefore a different ID.
+            merged = _merge_chunk_links(current or {}, error.chunk_ids)
+            if merged:
+                updates["chunks_list"], updates["chunks_count"] = merged
         if current and "multimodal_processed" in current:
             updates["multimodal_processed"] = False
         await self._upsert_doc_status(doc_id, file_path, **updates)
@@ -864,26 +889,15 @@ class MultimodalIngestMixin:
                 )
                 return
 
-            existing_chunks_list = current_doc_status.get("chunks_list", [])
-            existing_chunks_count = current_doc_status.get("chunks_count", 0)
-
-            already_listed = set(existing_chunks_list)
-            new_chunk_ids = []
-            for cid in chunk_ids:
-                if cid not in already_listed:
-                    already_listed.add(cid)
-                    new_chunk_ids.append(cid)
-
-            if not new_chunk_ids:
+            merged = _merge_chunk_links(current_doc_status, chunk_ids)
+            if not merged:
                 self.logger.debug(
                     f"All {len(chunk_ids)} multimodal chunks already listed "
                     f"in doc_status for {doc_id}"
                 )
                 return
 
-            updated_chunks_list = existing_chunks_list + new_chunk_ids
-            updated_chunks_count = existing_chunks_count + len(new_chunk_ids)
-
+            updated_chunks_list, updated_chunks_count = merged
             sanitized_status = self._sanitize_doc_status_record(
                 {
                     **current_doc_status,
@@ -893,14 +907,15 @@ class MultimodalIngestMixin:
                 }
             )
             await self.lightrag.doc_status.upsert({doc_id: sanitized_status})
-            await self.lightrag.doc_status.index_done_callback()
+            if await self.lightrag.doc_status.index_done_callback() is False:
+                raise RuntimeError("doc_status save failed")
 
             self.logger.info(
-                f"Updated doc_status: added {len(new_chunk_ids)} multimodal chunks to standard chunks_list "
+                f"Updated multimodal chunk links for {doc_id} "
                 f"(total chunks: {updated_chunks_count})"
             )
 
+        except DocumentCancelledError:
+            raise
         except Exception as e:
-            self.logger.warning(
-                f"Error updating doc_status with multimodal chunks: {e}"
-            )
+            raise _ChunkLinkError(doc_id, chunk_ids, e) from e

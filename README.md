@@ -639,6 +639,8 @@ class CustomModalProcessor(GenericModalProcessor):
 
 When a table uses a footnote to specify units, pass `table_footnote` as a string or list of strings to `aquery_with_multimodal`. For example, pair a revenue value of `42` with `"USD in thousands"`. The table description prompt asks the model to keep the original figures and units.
 
+When you supply both `latex` and a separate `text` description for an equation, the query includes both. The first such query after upgrading may call the model again because earlier cached answers omitted the description.
+
 Image queries accept `image_path` as an alias for `img_path`. A nonempty `img_path` takes precedence. Multimodal queries now include the active `QUERY_*` templates in the cache key. Repeating a query after upgrading or editing these templates may call the model again.
 
 If a media description fails or comes back blank, `aquery_with_multimodal` can still answer from available context. It leaves the partial answer out of the query cache so repeating the query retries the description.
@@ -1137,6 +1139,8 @@ task can still be cancelled. A file name that matches multiple paths raises
 `raganything.DocumentCancelledError`. Other files in a batch keep running.
 See [cancelling a batch item](docs/batch_processing.md#cancelling-a-batch-item).
 
+If the caller times out after an accepted cancellation, the ingestion finishes cleanup before propagating `asyncio.CancelledError`. A timeout alone does not request document deletion.
+
 Cancellation stops waiting for the parser or model. A parser thread or an
 entity extraction request already sent by LightRAG may finish in the background.
 Its result is discarded. Other stages stop at their next checkpoint.
@@ -1170,6 +1174,8 @@ print(result["status"], result["media_files_deleted"])
 ```
 
 If two documents contain identical text, `RAGAnything.adelete_by_doc_id` keeps shared text chunks and their vectors for the remaining document. It also updates the source files on graph entities and relationships. If only vector-only documents remain, they keep the text and vectors without inheriting the deleted document’s graph entries. If a source update fails, retry deletion with the same document ID.
+
+When a shared chunk moves to another source file, its previous page range is cleared. If writing a document’s media links fails, ingestion reports the failure. Once the failure record is saved, a later automatic text retry preserves the links so deletion can still remove the media chunks.
 
 Use `RAGAnything.adelete_by_doc_id` when documents share a caption entity. It retains the entity, its vector and references from the surviving documents. The last owner's deletion removes the entity. New multimodal chunks are scoped to their document ID, including identical figures or tables indexed under different document IDs.
 

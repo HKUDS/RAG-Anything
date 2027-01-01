@@ -294,6 +294,12 @@ async def _release(
                 "full_doc_id": heirs[chunk_id][1],
                 "file_path": heirs[chunk_id][2],
             }
+            if row.get("full_doc_id") != heirs[chunk_id][1]:
+                # Identical text can appear on different pages. Clear the old
+                # range explicitly for stores that merge fields on upsert.
+                for key in ("page_idx", "page_idx_end"):
+                    if key in row:
+                        updates[chunk_id][key] = None
     if updates:
         # The vector store first: if it fails, the text row still says who has
         # to be replaced on the next attempt.
@@ -378,16 +384,24 @@ def raise_if_cancelled(lightrag: Any, *keys: str | None) -> None:
         raise DocumentCancelledError(CANCELLED_MESSAGE)
 
 
+async def _finish_cleanup(work: asyncio.Future[T]) -> T:
+    """Defer caller cancellation until cleanup finishes, even on repeated timeouts."""
+    interrupted = None
+    while not work.done():
+        try:
+            await asyncio.shield(work)
+        except asyncio.CancelledError as exc:
+            interrupted = exc
+    result = work.result()
+    if interrupted is not None:
+        raise interrupted
+    return result
+
+
 async def _cancel_and_drain(work: asyncio.Future) -> None:
     """Cancel a stage once and retrieve its outcome before closing the ingestion."""
     work.cancel()
-    drain = asyncio.gather(work, return_exceptions=True)
-    try:
-        await asyncio.shield(drain)
-    except asyncio.CancelledError:
-        # A caller timeout during cancel_document must not cancel cleanup too.
-        await drain
-        raise
+    await _finish_cleanup(asyncio.gather(work, return_exceptions=True))
 
 
 async def cancellable(
@@ -476,6 +490,49 @@ def clear_cancelled(lightrag: Any, doc_id: str) -> None:
         controls.kept.discard(doc_id)
 
 
+async def _retain_retry_links(lightrag, doc_id, previous, record):
+    """LightRAG retries only the text when another document arrives."""
+    if not previous or previous.get("status") not in (
+        DocStatus.PENDING,
+        DocStatus.PROCESSING,
+        DocStatus.FAILED,
+    ):
+        return record
+    if record.get("status") not in (
+        DocStatus.PROCESSING,
+        DocStatus.PROCESSED,
+        DocStatus.FAILED,
+    ):
+        return record
+
+    listed = record.get("chunks_list") or []
+    old = previous.get("chunks_list") or []
+    if not old or old == listed:
+        return record
+    known = set(listed)
+    missing = [cid for cid in old if cid not in known]
+    if not missing:
+        return record
+    rows = await lightrag.text_chunks.get_by_ids(missing)
+    retained = []
+    for cid, row in zip(missing, rows):
+        if not row:
+            # A persistent vector store can outlive an unflushed text row.
+            # Keep its existing link only if the vector belongs to this document.
+            row = await lightrag.chunks_vdb.get_by_id(cid)
+        elif not (row.get("is_multimodal") or row.get("modal_entity_name")):
+            continue
+        if row and row.get("full_doc_id") == doc_id:
+            retained.append(cid)
+    if not retained:
+        return record
+    return {
+        **record,
+        "chunks_list": listed + retained,
+        "chunks_count": len(listed) + len(retained),
+    }
+
+
 def _install_extraction_hook(lightrag: Any, controls: DocumentControls) -> bool:
     original = getattr(lightrag, "_process_extract_entities", None)
     if original is None:  # not a LightRAG this hook knows how to guard
@@ -492,9 +549,12 @@ def _install_extraction_hook(lightrag: Any, controls: DocumentControls) -> bool:
             records = data.copy()
             restoring = _restoring_doc.get()
             for doc_id, record in data.items():
-                sealed = is_sealed(await status.get_by_id(doc_id))
+                previous = await status.get_by_id(doc_id)
+                sealed = is_sealed(previous)
                 if doc_id == restoring and not sealed:
                     continue
+                record = await _retain_retry_links(lightrag, doc_id, previous, record)
+                records[doc_id] = record
                 flags = {}
                 if await is_vector_only(lightrag, doc_id):
                     flags[_VECTOR_ONLY] = True
@@ -654,20 +714,41 @@ class Ingestion:
         self.claimed = True
 
     async def failed(
-        self, exc: Exception, doc_id: str | None, file_name: str
+        self,
+        exc: Exception | asyncio.CancelledError,
+        doc_id: str | None,
+        file_name: str,
     ) -> Exception:
         """Record a failed ingestion; a cancelled one is also cleaned up.
 
         Returns ``exc``, or a ``DocumentCancelledError`` if the document was
         cancelled (whatever error the cancel surfaced as).
         """
-        owner = self.owner
-        cancelled = self.requested or isinstance(exc, DocumentCancelledError)
+        if isinstance(exc, asyncio.CancelledError):
+            # A caller timeout alone cannot authorize deletion. Before claim()
+            # completes we also cannot tell whether the document predated us.
+            if not self.requested or not self.claimed:
+                raise exc
+        elif not self.requested and not isinstance(exc, DocumentCancelledError):
+            return await self._record_failure(exc, doc_id, file_name)
+
         error = (
             exc
-            if not cancelled or isinstance(exc, DocumentCancelledError)
+            if isinstance(exc, DocumentCancelledError)
             else DocumentCancelledError(CANCELLED_MESSAGE)
         )
+        await _finish_cleanup(
+            asyncio.create_task(self._record_failure(error, doc_id, file_name))
+        )
+        if isinstance(exc, asyncio.CancelledError):
+            raise exc
+        return error
+
+    async def _record_failure(
+        self, error: Exception, doc_id: str | None, file_name: str
+    ) -> Exception:
+        owner = self.owner
+        cancelled = isinstance(error, DocumentCancelledError)
         self.cancelled = cancelled
         self.doc_id = doc_id or self.doc_id
         if await self.wanted_elsewhere():
@@ -829,7 +910,7 @@ class DocumentControlMixin:
             await ingestion.claim(doc_id)  # before the first checkpoint can abort
             self._raise_if_cancelled(doc_id, file_name)
             yield
-        except Exception as exc:
+        except (Exception, asyncio.CancelledError) as exc:
             error = await ingestion.failed(exc, doc_id, file_name)
             if on_error is not None:
                 on_error(error)

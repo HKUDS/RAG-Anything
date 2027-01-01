@@ -515,7 +515,10 @@ async def test_cancelled_resubmission_keeps_the_indexed_document(rag, llm):
 
 
 @pytest.mark.asyncio
-async def test_cancelled_run_of_an_indexed_document_restores_its_status(rag, llm):
+@pytest.mark.parametrize("caller_timeout", [False, True])
+async def test_cancelled_run_of_an_indexed_document_restores_its_status(
+    rag, llm, caller_timeout
+):
     try:
         await rag.insert_content_list(text("alpha") + [TABLE], "a.pdf", doc_id="doc-a")
         before = await rag.lightrag.doc_status.get_by_id("doc-a")
@@ -530,7 +533,11 @@ async def test_cancelled_run_of_an_indexed_document_restores_its_status(rag, llm
         )
         await asyncio.wait_for(started.wait(), 30)  # re-captioning the table
         assert rag.cancel_document("doc-a") is True
-        with pytest.raises(DocumentCancelledError):
+        if caller_timeout:
+            task.cancel()
+        with pytest.raises(
+            asyncio.CancelledError if caller_timeout else DocumentCancelledError
+        ):
             await asyncio.wait_for(task, 10)
         release.set()
         after = await rag.lightrag.doc_status.get_by_id("doc-a")
@@ -771,11 +778,16 @@ async def test_cancel_interrupts_multimodal_captioning_in_flight(rag, llm):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cancel_document_first", [False, True])
+@pytest.mark.parametrize("via_file", [False, True])
 async def test_caller_cancellation_drains_caption_cleanup(
-    rag, monkeypatch, cancel_document_first
+    rag, monkeypatch, cancel_document_first, via_file
 ):
     started, cleaning = asyncio.Event(), asyncio.Event()
     release, closed = asyncio.Event(), asyncio.Event()
+    content = text("alpha") + [TABLE]
+
+    async def parse(*args, **kwargs):
+        return content, "doc-a"
 
     async def caption(**kwargs):
         started.set()
@@ -788,13 +800,17 @@ async def test_caller_cancellation_drains_caption_cleanup(
 
     try:
         await rag._ensure_lightrag_initialized()
+        monkeypatch.setattr(rag, "parse_document", parse)
         monkeypatch.setattr(
             rag.modal_processors["table"], "generate_chunk_sections", caption
         )
         task = asyncio.create_task(
-            rag.insert_content_list([TABLE], "a.pdf", doc_id="doc-a")
+            rag.process_document_complete("a.pdf")
+            if via_file
+            else rag.insert_content_list(content, "a.pdf", doc_id="doc-a")
         )
         await asyncio.wait_for(started.wait(), 30)
+        assert await has_node(rag, "ALPHA")
         if cancel_document_first:
             assert rag.cancel_document("doc-a")
         else:
@@ -807,6 +823,50 @@ async def test_caller_cancellation_drains_caption_cleanup(
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(task, 10)
         assert closed.is_set()
+        if cancel_document_first:
+            assert not await has_node(rag, "ALPHA")
+            await rag.insert_content_list(text("beta"), "a.pdf", doc_id="doc-a")
+            assert await has_node(rag, "BETA")
+            result = await rag.lightrag.aquery_data(
+                "beta", QueryParam(mode="naive", enable_rerank=False)
+            )
+            assert [c["content"] for c in result["data"]["chunks"]] == [
+                text("beta")[0]["text"]
+            ]
+        else:
+            assert await has_node(rag, "ALPHA")
+    finally:
+        release.set()
+        await close(rag)
+
+
+@pytest.mark.asyncio
+async def test_caller_cancellation_during_document_discard(rag, llm, monkeypatch):
+    started, _ = llm.state.gate("caption")
+    cleaning, release = asyncio.Event(), asyncio.Event()
+    discard = rag._discard_cancelled_document
+
+    async def slow_discard(doc_id):
+        cleaning.set()
+        await release.wait()
+        return await discard(doc_id)
+
+    monkeypatch.setattr(rag, "_discard_cancelled_document", slow_discard)
+    try:
+        task = asyncio.create_task(
+            rag.insert_content_list(text("alpha") + [TABLE], "a.pdf", doc_id="doc-a")
+        )
+        await asyncio.wait_for(started.wait(), 30)
+        assert rag.cancel_document("doc-a")
+        await asyncio.wait_for(cleaning.wait(), 10)
+        for _ in range(2):
+            task.cancel()
+            await asyncio.sleep(0)
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 10)
+        assert not await has_node(rag, "ALPHA")
+        assert await chunk_count(rag, "doc-a") == 0
     finally:
         release.set()
         await close(rag)

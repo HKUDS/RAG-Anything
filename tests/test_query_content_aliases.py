@@ -110,14 +110,25 @@ async def test_equation_aliases_reach_the_analysis_prompt(query, field):
 
 
 @pytest.mark.asyncio
-async def test_explicit_latex_is_not_replaced_by_its_text_description(query):
+@pytest.mark.parametrize(
+    "captions", [["Physics"], ["Physics", "Mass-energy equivalence"]]
+)
+async def test_explicit_latex_keeps_its_text_description(query, captions):
     processor = SimpleNamespace(
         modal_caption_func=AsyncMock(return_value="description")
     )
     await query._describe_equation_for_query(
-        processor, {"latex": "E = mc^2", "text": "Mass-energy equivalence"}
+        processor,
+        {
+            "latex": "E = mc^2",
+            "text": "Mass-energy equivalence",
+            "equation_caption": captions,
+        },
     )
-    assert "LaTeX formula: E = mc^2" in processor.modal_caption_func.call_args.args[0]
+    prompt = processor.modal_caption_func.call_args.args[0]
+    assert "LaTeX formula: E = mc^2" in prompt
+    assert "Physics" in prompt
+    assert prompt.count("Mass-energy equivalence") == 1
 
 
 @pytest.mark.asyncio
