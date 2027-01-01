@@ -227,8 +227,13 @@ def _table_cell(cell: Any) -> str:
 _CONTINUATION_MARKER_RE = re.compile(
     r"(?i)^(?:"
     r"table\s*\d*.*\(?\bcont(?:inued)?\b\.?\)?"
-    r"|.*\bcont(?:inued\b|\.).*"
-    r"|continued(?:\s+from\s+previous\s+page|\s+on\s+next\s+page)?"
+    r"|.*\bcont\..*"
+    # A word inside a title ("students who continued their studies") is
+    # not a marker. Keep explicit labels, suffixes and page references.
+    r"|.*[(（\[]\s*continued\.?\s*[)）\]].*"
+    r"|.*\bcontinued\b(?:[.。*`]*|\s*[:：–—].*|\s+-\s+.*)"
+    r"|.*\bcontinued(?:\s+(?:from|on)\s+|\s*[,，(（\[]\s*)"
+    r"(?:the\s+)?(?:(?:previous|preceding|next|following)\s+)?(?:page\b|p\.).*"
     r"|续表.*"
     r"|續表(?:\s*\d+(?:[.-]\d+)*[a-z]?)?"
     r"|.*[(（]續[)）]"

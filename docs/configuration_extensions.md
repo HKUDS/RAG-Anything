@@ -133,7 +133,10 @@ It skips deleted text, hidden runs and hidden limits on sums and integrals.
 `merge_continued_tables=True` (`MERGE_CONTINUED_TABLES=true`) opts into merging
 adjacent-page table fragments with matching columns and an explicit continuation
 caption/label. Same-page, unlabelled and conflicting numbered tables stay separate.
-A title such as `表 1 手续费` (fees) does not mark a continuation. When joining HTML tables, rows inside HTML comments stay hidden.
+Titles such as `表 1 手续费` (fees) and `Students who continued their studies` do
+not mark a continuation. Explicit labels such as `Table 1 (continued)` and
+`Continued from previous page` can join matching fragments.
+When joining HTML tables, rows inside HTML comments stay hidden.
 If either fragment contains nested HTML tables, both fragments stay separate to preserve the inner rows and surrounding cells.
 Traditional Chinese continuation labels such as `續表 1` and `財務狀況表（續）` are recognized. A different title before `（續）` keeps the tables separate.
 The result retains `page_idx`, `page_idx_end` and source images in `table_img_paths`.
