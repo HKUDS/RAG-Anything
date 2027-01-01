@@ -13,7 +13,11 @@ from PIL import Image
 from raganything.modalprocessors import ImageModalProcessor
 from raganything.processor import ProcessorMixin
 from raganything.query import QueryMixin
-from raganything.utils import get_processor_for_type, separate_content
+from raganything.utils import (
+    get_processor_for_type,
+    resolve_document_images,
+    separate_content,
+)
 
 
 @pytest.fixture
@@ -146,3 +150,108 @@ async def test_chart_does_not_bypass_image_validation(chart, image_processor, tm
     await processor.generate_description_only(item, item["type"])
 
     assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_chart_with_image_path_alias_reaches_vlm_and_chunk_template(
+    chart, image_processor
+):
+    processor, calls = image_processor
+    chart_alias = {k: v for k, v in chart.items() if k != "img_path"}
+    chart_alias["image_path"] = chart["img_path"]
+    before = copy.deepcopy(chart_alias)
+
+    _, [item] = separate_content([chart_alias])
+    assert item["type"] == "image"
+    assert chart_alias == before
+
+    selected = get_processor_for_type({"image": processor}, item["type"])
+    sections = await selected.generate_chunk_sections(item, item["type"])
+    chunk = ProcessorMixin()._apply_chunk_template(
+        item["type"], item, sections[0]["description"]
+    )
+
+    assert len(calls) == 1
+    prompt, encoded = calls[0]
+    assert base64.b64decode(encoded) == Path(chart_alias["image_path"]).read_bytes()
+    assert chart_alias["image_path"] in prompt
+    assert f"Image Path: {chart_alias['image_path']}" in chunk
+
+
+@pytest.mark.asyncio
+async def test_chart_query_with_image_path_alias_uses_vision_model(
+    chart, image_processor
+):
+    processor, calls = image_processor
+    chart_alias = {k: v for k, v in chart.items() if k != "img_path"}
+    chart_alias["image_path"] = chart["img_path"]
+    query = QueryMixin()
+    query.logger = logging.getLogger(__name__)
+    query.modal_processors = {"image": processor}
+
+    answer, descriptions_complete = await query._process_multimodal_query_content(
+        "How much was Q2 revenue?", [chart_alias]
+    )
+
+    assert len(calls) == 1
+    prompt, image_data = calls[0]
+    assert image_data
+    assert "Quarterly revenue" in prompt
+    assert "35" in answer
+    assert descriptions_complete
+
+
+@pytest.mark.asyncio
+async def test_image_block_with_image_path_alias_preserves_path_in_vlm_and_chunks(
+    tmp_path, image_processor
+):
+    processor, calls = image_processor
+    img = tmp_path / "diagram.png"
+    Image.new("RGB", (4, 4), "green").save(img)
+    item = {
+        "type": "image",
+        "img_path": "",
+        "image_path": str(img),
+        "image_caption": ["System overview"],
+    }
+
+    description, entity_info = await processor.generate_description_only(item, "image")
+    chunk = ProcessorMixin()._apply_chunk_template("image", item, description)
+    citations = QueryMixin().extract_multimodal_citations(chunk)
+
+    assert len(calls) == 1
+    assert base64.b64decode(calls[0][1]) == img.read_bytes()
+    assert entity_info["entity_type"] == "image"
+    assert f"Image Path: {img}" in chunk
+    assert citations == [{"type": "image", "path": str(img)}]
+
+    captured = []
+
+    async def fake_create_entity_and_chunk(modal_chunk, *args, **kwargs):
+        captured.append(modal_chunk)
+        return modal_chunk, entity_info, []
+
+    processor._create_entity_and_chunk = fake_create_entity_and_chunk
+    await processor.process_multimodal_content(item, "image")
+    assert len(captured) == 1
+    assert f"Image Path: {img}" in captured[0]
+
+
+def test_resolve_document_images_resolves_relative_image_path_alias(tmp_path):
+    doc_dir = tmp_path / "report"
+    fig_dir = doc_dir / "figures"
+    fig_dir.mkdir(parents=True)
+    outside = tmp_path / "secret.png"
+    outside.write_bytes(b"outside")
+    fig = fig_dir / "chart.png"
+    Image.new("RGB", (2, 2), "red").save(fig)
+
+    content_list = [
+        {"type": "chart", "image_path": "figures/chart.png"},
+        {"type": "image", "image_path": "../secret.png"},
+    ]
+    resolved = resolve_document_images(content_list, doc_dir / "doc.md")
+
+    assert resolved[0]["image_path"] == str(fig.resolve())
+    assert resolved[1]["image_path"] == "../secret.png"
+    assert content_list[0]["image_path"] == "figures/chart.png"

@@ -139,6 +139,19 @@ def caption_lines(item: Any, content_type: str) -> str:
     return lines
 
 
+def get_image_path(item: Dict[str, Any]) -> str:
+    """Return the image path from ``img_path`` or its ``image_path`` alias."""
+    for key in ("img_path", "image_path"):
+        value = item.get(key)
+        if isinstance(value, Path):
+            text = str(value).strip()
+            if text:
+                return text
+        elif isinstance(value, str) and value.strip():
+            return value
+    return ""
+
+
 def normalize_chart_item(item: Dict[str, Any]) -> Dict[str, Any]:
     """Use the image pipeline for charts with a rendered figure.
 
@@ -146,7 +159,7 @@ def normalize_chart_item(item: Dict[str, Any]) -> Dict[str, Any]:
     original representation. Text-only charts continue through the generic
     processor.
     """
-    if item.get("type") != "chart" or not item.get("img_path"):
+    if item.get("type") != "chart" or not get_image_path(item):
         return item
     return {
         **item,
@@ -865,16 +878,17 @@ def resolve_document_images(content_list, document_path):
     resolved = []
     for item in content_list:
         if isinstance(item, dict) and item.get("type") in ("image", "chart"):
-            raw = item.get("img_path")
-            if (
-                isinstance(raw, (str, Path))
-                and raw
-                and not Path(raw).is_absolute()
-                and "://" not in str(raw)
-            ):
-                candidate = (directory / raw).resolve()
-                if candidate.is_relative_to(directory):
-                    item = {**item, "img_path": str(candidate)}
+            for field in ("img_path", "image_path"):
+                raw = item.get(field)
+                if (
+                    isinstance(raw, (str, Path))
+                    and str(raw).strip()
+                    and not Path(raw).is_absolute()
+                    and "://" not in str(raw)
+                ):
+                    candidate = (directory / raw).resolve()
+                    if candidate.is_relative_to(directory):
+                        item = {**item, field: str(candidate)}
         resolved.append(item)
     return resolved
 

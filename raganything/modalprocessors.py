@@ -46,6 +46,7 @@ from raganything.utils import (
     table_image_paths,
     get_equation_description,
     get_equation_text_and_format,
+    get_image_path,
     get_table_body,
     _prepend_page_grounding,
     normalize_caption_list,
@@ -1098,7 +1099,7 @@ class ImageModalProcessor(BaseModalProcessor):
             else:
                 content_data = modal_content
 
-            image_path = content_data.get("img_path")
+            image_path = get_image_path(content_data)
             captions = normalize_caption_list(
                 content_data.get("image_caption", content_data.get("img_caption"))
             )
@@ -1208,7 +1209,7 @@ class ImageModalProcessor(BaseModalProcessor):
             else:
                 content_data = modal_content
 
-            image_path = content_data.get("img_path", "")
+            image_path = get_image_path(content_data)
             captions = normalize_caption_list(
                 content_data.get("image_caption", content_data.get("img_caption"))
             )
