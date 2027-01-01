@@ -889,27 +889,6 @@ class MultimodalIngestMixin:
                 )
                 return
 
-            # A text retry can replace the failed document's list with text
-            # IDs alone. Recover only surviving media owned by this document.
-            ingestion = self._current_ingestion(doc_id)
-            previous = ingestion and ingestion.preexisting
-            if previous and previous.get("status") == DocStatus.FAILED:
-                known = set(current_doc_status.get("chunks_list") or []) | set(
-                    chunk_ids
-                )
-                missing = [
-                    cid for cid in previous.get("chunks_list") or [] if cid not in known
-                ]
-                if missing:
-                    chunks = await self.lightrag.text_chunks.get_by_ids(missing)
-                    chunk_ids = [
-                        cid
-                        for cid, row in zip(missing, chunks)
-                        if row
-                        and row.get("full_doc_id") == doc_id
-                        and (row.get("is_multimodal") or row.get("modal_entity_name"))
-                    ] + chunk_ids
-
             merged = _merge_chunk_links(current_doc_status, chunk_ids)
             if not merged:
                 self.logger.debug(

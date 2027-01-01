@@ -490,6 +490,46 @@ def clear_cancelled(lightrag: Any, doc_id: str) -> None:
         controls.kept.discard(doc_id)
 
 
+async def _retain_media_links(lightrag, doc_id, previous, record):
+    """LightRAG retries only the text when another document arrives."""
+    if not previous or previous.get("status") not in (
+        DocStatus.PENDING,
+        DocStatus.PROCESSING,
+        DocStatus.FAILED,
+    ):
+        return record
+    if record.get("status") not in (
+        DocStatus.PROCESSING,
+        DocStatus.PROCESSED,
+        DocStatus.FAILED,
+    ):
+        return record
+
+    listed = record.get("chunks_list") or []
+    old = previous.get("chunks_list") or []
+    if not old or old == listed:
+        return record
+    known = set(listed)
+    missing = [cid for cid in old if cid not in known]
+    if not missing:
+        return record
+    rows = await lightrag.text_chunks.get_by_ids(missing)
+    media = [
+        cid
+        for cid, row in zip(missing, rows)
+        if row
+        and row.get("full_doc_id") == doc_id
+        and (row.get("is_multimodal") or row.get("modal_entity_name"))
+    ]
+    if not media:
+        return record
+    return {
+        **record,
+        "chunks_list": listed + media,
+        "chunks_count": len(listed) + len(media),
+    }
+
+
 def _install_extraction_hook(lightrag: Any, controls: DocumentControls) -> bool:
     original = getattr(lightrag, "_process_extract_entities", None)
     if original is None:  # not a LightRAG this hook knows how to guard
@@ -506,9 +546,12 @@ def _install_extraction_hook(lightrag: Any, controls: DocumentControls) -> bool:
             records = data.copy()
             restoring = _restoring_doc.get()
             for doc_id, record in data.items():
-                sealed = is_sealed(await status.get_by_id(doc_id))
+                previous = await status.get_by_id(doc_id)
+                sealed = is_sealed(previous)
                 if doc_id == restoring and not sealed:
                     continue
+                record = await _retain_media_links(lightrag, doc_id, previous, record)
+                records[doc_id] = record
                 flags = {}
                 if await is_vector_only(lightrag, doc_id):
                     flags[_VECTOR_ONLY] = True

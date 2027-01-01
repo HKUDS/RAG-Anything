@@ -202,7 +202,9 @@ async def test_failed_completion_write_is_not_reported_or_replayed_as_success(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("path", ["batch", "individual", "packed", "forced", "mixed"])
+@pytest.mark.parametrize(
+    "path", ["batch", "individual", "packed", "forced", "mixed", "automatic"]
+)
 async def test_failed_chunk_registration_keeps_stored_chunks_deletable(ingestion, path):
     rag, available = ingestion
     available.update(value=True, fail_next=path == "individual")
@@ -212,7 +214,7 @@ async def test_failed_chunk_registration_keeps_stored_chunks_deletable(ingestion
 
     async def insert(body, force=False):
         content = [{"type": "table", "table_body": body}]
-        if path == "mixed":
+        if path in ("mixed", "automatic"):
             content.insert(0, {"type": "text", "text": "Annual report"})
         await rag.insert_content_list(
             content,
@@ -227,7 +229,7 @@ async def test_failed_chunk_registration_keeps_stored_chunks_deletable(ingestion
         status = rag.lightrag.doc_status
         upsert = status.upsert
         save = status.index_done_callback
-        expected = 2 if path in ("packed", "forced", "mixed") else 1
+        expected = 2 if path in ("packed", "forced", "mixed", "automatic") else 1
         rejected = []
 
         async def fail_save():
@@ -263,6 +265,20 @@ async def test_failed_chunk_registration_keeps_stored_chunks_deletable(ingestion
         assert not failed["multimodal_processed"]
         assert failed["chunks_list"] == rejected
         assert len(rejected) == expected
+
+        if path == "automatic":
+            # Inserting an unrelated document retries the text but skips the table.
+            await rag.insert_content_list(
+                [{"type": "text", "text": "Another report"}], doc_id="doc-other"
+            )
+            current = await status.get_by_id(doc_id)
+            assert set(rejected) <= set(current["chunks_list"])
+            assert (await rag.adelete_by_doc_id(doc_id))["status"] == "success"
+            assert not any(await rag.lightrag.text_chunks.get_by_ids(rejected))
+            for cid in rejected:
+                assert not await rag.lightrag.chunks_vdb.get_by_id(cid)
+            assert await rag.is_document_fully_processed("doc-other")
+            return
 
         if path == "mixed":
             # Retrying text replaces the index, and the same table can get a new caption.
