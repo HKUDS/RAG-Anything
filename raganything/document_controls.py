@@ -384,16 +384,24 @@ def raise_if_cancelled(lightrag: Any, *keys: str | None) -> None:
         raise DocumentCancelledError(CANCELLED_MESSAGE)
 
 
+async def _finish_cleanup(work: asyncio.Future[T]) -> T:
+    """Defer caller cancellation until cleanup finishes, even on repeated timeouts."""
+    interrupted = None
+    while not work.done():
+        try:
+            await asyncio.shield(work)
+        except asyncio.CancelledError as exc:
+            interrupted = exc
+    result = work.result()
+    if interrupted is not None:
+        raise interrupted
+    return result
+
+
 async def _cancel_and_drain(work: asyncio.Future) -> None:
     """Cancel a stage once and retrieve its outcome before closing the ingestion."""
     work.cancel()
-    drain = asyncio.gather(work, return_exceptions=True)
-    try:
-        await asyncio.shield(drain)
-    except asyncio.CancelledError:
-        # A caller timeout during cancel_document must not cancel cleanup too.
-        await drain
-        raise
+    await _finish_cleanup(asyncio.gather(work, return_exceptions=True))
 
 
 async def cancellable(
@@ -660,20 +668,41 @@ class Ingestion:
         self.claimed = True
 
     async def failed(
-        self, exc: Exception, doc_id: str | None, file_name: str
+        self,
+        exc: Exception | asyncio.CancelledError,
+        doc_id: str | None,
+        file_name: str,
     ) -> Exception:
         """Record a failed ingestion; a cancelled one is also cleaned up.
 
         Returns ``exc``, or a ``DocumentCancelledError`` if the document was
         cancelled (whatever error the cancel surfaced as).
         """
-        owner = self.owner
-        cancelled = self.requested or isinstance(exc, DocumentCancelledError)
+        if isinstance(exc, asyncio.CancelledError):
+            # A caller timeout alone cannot authorize deletion. Before claim()
+            # completes we also cannot tell whether the document predated us.
+            if not self.requested or not self.claimed:
+                raise exc
+        elif not self.requested and not isinstance(exc, DocumentCancelledError):
+            return await self._record_failure(exc, doc_id, file_name)
+
         error = (
             exc
-            if not cancelled or isinstance(exc, DocumentCancelledError)
+            if isinstance(exc, DocumentCancelledError)
             else DocumentCancelledError(CANCELLED_MESSAGE)
         )
+        await _finish_cleanup(
+            asyncio.create_task(self._record_failure(error, doc_id, file_name))
+        )
+        if isinstance(exc, asyncio.CancelledError):
+            raise exc
+        return error
+
+    async def _record_failure(
+        self, error: Exception, doc_id: str | None, file_name: str
+    ) -> Exception:
+        owner = self.owner
+        cancelled = isinstance(error, DocumentCancelledError)
         self.cancelled = cancelled
         self.doc_id = doc_id or self.doc_id
         if await self.wanted_elsewhere():
@@ -835,7 +864,7 @@ class DocumentControlMixin:
             await ingestion.claim(doc_id)  # before the first checkpoint can abort
             self._raise_if_cancelled(doc_id, file_name)
             yield
-        except Exception as exc:
+        except (Exception, asyncio.CancelledError) as exc:
             error = await ingestion.failed(exc, doc_id, file_name)
             if on_error is not None:
                 on_error(error)
