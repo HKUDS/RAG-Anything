@@ -253,7 +253,7 @@ _HTML_TR_RE = re.compile(r"<tr\b[^>]*>.*?</tr>", flags=re.IGNORECASE | re.DOTALL
 _HTML_CELL_RE = re.compile(
     r"<t[dh]\b([^>]*)>(.*?)</t[dh]>", flags=re.IGNORECASE | re.DOTALL
 )
-_HTML_COLSPAN_RE = re.compile(r"\bcolspan\s*=\s*['\"]?(\d+)", flags=re.IGNORECASE)
+_HTML_COLSPAN_RE = re.compile(r"\scolspan\s*=\s*['\"]?(\d+)", flags=re.IGNORECASE)
 _HTML_THEAD_RE = re.compile(
     r"<thead\b[^>]*>(.*?)</thead\s*>", re.IGNORECASE | re.DOTALL
 )
@@ -397,21 +397,21 @@ def _try_merge_markdown_tables(prev_body: str, curr_body: str) -> Optional[str]:
     return "\n".join(merged_lines)
 
 
-def _html_row_signature(tr_html: str) -> Tuple[int, List[str]]:
-    """Return (effective_column_count, normalized_cell_texts) for an HTML <tr> block."""
+def _html_row_signature(tr_html: str) -> Tuple[int, List[Tuple[int, str]]]:
+    """Return the row width and the span and normalized text of each cell."""
     cells = _HTML_CELL_RE.findall(tr_html)
     if not cells:
         return 0, []
     col_count = 0
-    norm_texts: List[str] = []
+    signature: List[Tuple[int, str]] = []
     for attrs, inner in cells:
         m = _HTML_COLSPAN_RE.search(attrs or "")
-        span = int(m.group(1)) if m else 1
-        col_count += max(1, span)
+        span = max(1, int(m.group(1))) if m else 1
+        col_count += span
         text = _HTML_TAG_STRIP_RE.sub("", inner or "").strip().lower()
         text = re.sub(r"\s+", " ", text)
-        norm_texts.append(text)
-    return col_count, norm_texts
+        signature.append((span, text))
+    return col_count, signature
 
 
 def _html_header_row_count(body: str, rows: List[str]) -> int:
@@ -484,9 +484,7 @@ def _try_merge_html_tables(prev_body: str, curr_body: str) -> Optional[str]:
         _html_header_row_count(curr_body, curr_trs),
     )
     start_idx = 0
-    while (
-        start_idx < header_count and curr_sigs[start_idx][1] == prev_sigs[start_idx][1]
-    ):
+    while start_idx < header_count and curr_sigs[start_idx] == prev_sigs[start_idx]:
         start_idx += 1
 
     remaining_trs = curr_trs[start_idx:]

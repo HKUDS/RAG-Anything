@@ -378,6 +378,36 @@ class TestMergeContinuedTables:
             assert item in merged[0]["table_body"]
         assert merged[0]["table_body"].count("Item | Price") == 1
 
+    @pytest.mark.parametrize(
+        "header, expected_pages",
+        [
+            # Same labels and width, but East and West cover different columns.
+            ('<th colspan="2">East</th><th>West</th>', 1),
+            # Custom attributes do not increase the actual width of the row.
+            ('<th>East</th><th data-colspan="2">West</th>', 2),
+        ],
+    )
+    def test_html_header_spans_determine_column_grouping(self, header, expected_pages):
+        original = '<th>East</th><th colspan="2">West</th>'
+        pages = [
+            {
+                "type": "table",
+                "page_idx": 0,
+                "table_body": f"<table><tr>{original}</tr></table>",
+            },
+            {
+                "type": "table",
+                "page_idx": 1,
+                "table_caption": ["continued"],
+                "table_body": f"<table><tr>{header}</tr></table>",
+            },
+        ]
+
+        merged = merge_continued_tables(pages)
+        assert len(merged) == expected_pages
+        assert original in merged[0]["table_body"]
+        assert header in merged[-1]["table_body"]
+
     def test_html_table_merging(self):
         table_html_1 = "<table><tbody><tr><th>Name</th><th>Score</th></tr><tr><td>Alice</td><td>90</td></tr></tbody></table>"
         table_html_2 = "<table><tbody><tr><th>Name</th><th>Score</th></tr><tr><td>Bob</td><td>95</td></tr></tbody></table>"
