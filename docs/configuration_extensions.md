@@ -17,6 +17,11 @@ for that call. Concurrent calls can use different parsers and the configured
 default is unchanged. For Office files, MinerU applies the selected `parse_method`
 to the PDF produced by LibreOffice.
 
+The method returns `False` if LightRAG reports that this submission failed
+before the call returns. A busy pipeline can queue the document and return
+`True` while indexing is still pending. Check the document status before
+assuming the content is available for retrieval.
+
 ## Embedding dimensions in OpenAI-compatible examples
 
 Set `EMBEDDING_DIM` to the size of each vector. For an endpoint that accepts
@@ -75,6 +80,9 @@ rag = RAGAnything(
 
 Custom callbacks can be sync or async. Async callbacks execute on the caller's
 event loop. Direct processor users should await `atranscribe()` in async code.
+If a synchronous callback returns a generator, the worker thread that called
+it also reads the segments. For video spans without a scene description,
+adjacent speech segments retain their separate time ranges.
 Audio and video share these ASR settings. Environment equivalents are
 `ASR_MODE`, `ASR_MODEL`, `ASR_LANGUAGE`, `ASR_BASE_URL`, and `ASR_API_KEY`.
 
@@ -113,13 +121,29 @@ batch retries that description once. A persistent failure marks the document
 failed before the batch writes any multimodal chunks. Submit the document again
 after the model recovers.
 
+## Word equations
+
+For searchable LaTeX, call `extract_omml_equations(path)` from
+`raganything.omml_extractor` on the original DOCX file. It reads Strict and
+Transitional OOXML, including visible field results and mathematical accents.
+It skips deleted text, hidden runs and hidden limits on sums and integrals.
+
 ## Cross-page tables
 
 `merge_continued_tables=True` (`MERGE_CONTINUED_TABLES=true`) opts into merging
 adjacent-page table fragments with matching columns and an explicit continuation
 caption/label. Same-page, unlabelled and conflicting numbered tables stay separate.
-Traditional Chinese continuation labels such as `續表 1` and `財務狀況表（續）` are recognized. A different title before `（續）` keeps the tables separate.
+Titles such as `表 1 手续费` (fees) and `Students who continued their studies` do
+not mark a continuation. Explicit labels such as `Table 1 (continued)` and
+`Continued from previous page` can join matching fragments.
+When joining HTML tables, rows inside HTML comments stay hidden.
+If either fragment contains nested HTML tables, both fragments stay separate to preserve the inner rows and surrounding cells.
+Chinese continuation labels include `续表 1`, `續表 1` and `財務狀況表（續）`.
+A different title before `（续）` or `（續）` keeps the tables separate.
+When an HTML header repeats the same labels with different column spans, both header rows are retained.
 The result retains `page_idx`, `page_idx_end` and source images in `table_img_paths`.
+Page-based context includes the last page of the merged table. The context
+window extends before the first page and after the last page.
 Changing this setting invalidates the parse cache. The default is `False`.
 
 ## Private prompt templates
@@ -141,6 +165,36 @@ Templates retain the format fields expected by their original template; context
 processing may select a separate `*_with_context` template.
 
 Use `prompt_language="zh-tw"` for Traditional Chinese templates. `zh-Hant` and `zh-HK` also work. To configure graph extraction categories, pass a list such as `entity_types=["machine", "defect"]` to `RAGAnythingConfig`. This updates the underlying LightRAG instance and preserves its other extraction settings. Wrappers sharing a LightRAG instance share those categories.
+
+## Answer language for text queries
+
+To request a Chinese answer from an existing index, pass `user_prompt` to
+`aquery` as in the last line below. This leaves stored descriptions unchanged.
+
+When building a new index, `prompt_language="zh"` selects RAG-Anything's
+Chinese templates. LightRAG uses a separate language setting for entity extraction
+and query keywords. With your existing `llm` and `embeddings` functions, you
+can set both on the same instance.
+
+```python
+from raganything import RAGAnything, RAGAnythingConfig
+
+rag = RAGAnything(
+    config=RAGAnythingConfig(prompt_language="zh"),
+    llm_model_func=llm,
+    embedding_func=embeddings,
+    lightrag_kwargs={"addon_params": {"language": "Chinese"}},
+)
+await rag.insert_content_list(
+    [{"type": "text", "text": "图书馆每周一闭馆。", "page_idx": 0}],
+    file_path="hours.txt",
+)
+answer = await rag.aquery("图书馆哪天闭馆？", user_prompt="请用简体中文回答。")
+```
+
+If you pass an existing `LightRAG` instance, set the language in its
+`addon_params` when creating it. LightRAG reads `SUMMARY_LANGUAGE` (default
+`English`) when it builds the default `addon_params`.
 
 ## Retrieved multimodal references
 
@@ -182,12 +236,18 @@ optional CPU batch image.
 时，图片、表格、公式及通用内容的描述生成会明确报错，不会把原始元数据当成完成
 的模型分析。旧 `check_mineru_installation()` 接口作为弃用别名保留。
 
+`process_document_complete_lightrag_api` 在返回前确认本次入库失败时会返回
+`False`。流水线繁忙时，文档进入队列后就可能返回 `True`。如需确认能否检索，
+请查看文档的处理状态。
+
 音频默认仍为本地 faster-whisper。`asr_mode="online"` 需要运行时提供端点、模型和
 凭据，端点应支持 `/audio/transcriptions` 的 `verbose_json` 响应。只支持其他响应
 格式的服务请使用自定义适配器。`asr_mode="custom"` 配合 `asr_model_func` 支持同步
 和异步转写函数；异步函数在调用方事件循环中执行。直接使用处理器时，在异步代码
 中调用 `await processor.atranscribe(...)`。音视频共用这些设置；视频在线转写仍需
 安装场景识别、媒体处理依赖。配置字段和对应环境变量见上文。
+同步回调返回生成器时，系统会在调用该回调的工作线程中读取各段。视频中没有
+场景描述的部分，首尾相接的语音片段会保留各自的时间范围。
 
 远程 MinerU 可配置 `mineru_backend`、`mineru_vlm_url`、`mineru_source`，单次解析参数
 优先于配置，缓存会区分这些选项。仍只支持 MinerU 3.x。已有 MinerU 结果可通过
@@ -204,9 +264,18 @@ optional CPU batch image.
 如果仍然失败，文档会标记为失败，此批次的多模态 chunk 尚未写入。模型恢复后
 可重新提交文档。
 
+如需可检索的 LaTeX，可对原始 DOCX 调用 `raganything.omml_extractor` 中的
+`extract_omml_equations(path)`。该函数支持 Strict 和 Transitional 两种 OOXML
+格式，保留可见域结果和数学重音符号，跳过已删除或隐藏的文字及隐藏的求和、积分上下限。
+
 跨页表格合并默认关闭。启用后只合并相邻页、有明确续表标记且列数匹配的表格，
-保留起止页码及各页图片路径。同页表格、无标记表格和编号冲突的表格不会合并；
-支持繁体中文续表标记，例如 `續表 1` 和 `財務狀況表（續）`。如果 `（續）` 前的表名和上一页不同，两个表会保持独立。
+保留起止页码及各页图片路径。同页表格、无标记表格和编号冲突的表格不会合并。
+按页提取上下文时，范围包含续表的最后一页，并从表格首页和末页向两侧扩展。
+标题中的“手续费”或 `Students who continued their studies` 不会触发合并。
+`Table 1 (continued)` 和 `Continued from previous page` 等明确标记可以触发合并。
+合并 HTML 表格时会忽略注释中的行。表头文字相同但跨列分组不同时，会保留两行表头。
+任一片段中含有嵌套 HTML 表格时，两个片段会保持独立，以保留内层表格和外层单元格的内容。
+支持简繁体中文续表标记，例如 `续表 1`、`續表 1` 和 `財務狀況表（續）`。如果 `（续）` 或 `（續）` 前的表名和上一页不同，两个表会保持独立。
 切换开关会使原解析缓存失效。
 
 `prompt_language` 和 `custom_prompts` 对当前实例生效，并用于实际处理器、chunk
@@ -215,6 +284,12 @@ optional CPU batch image.
 时还可能使用单独的 `*_with_context` 模板。
 
 使用 `prompt_language="zh-tw"` 可切换到繁体中文模板，也支持 `zh-Hant` 和 `zh-HK`。如需自定义图谱实体类型，可向 `RAGAnythingConfig` 传入 `entity_types=["machine", "defect"]`。该选项更新底层 LightRAG 实例的抽取类型，并保留其余设置。共用该实例的封装也共用这些实体类型。
+
+已有索引时，可在 `aquery` 中传入 `user_prompt="请用简体中文回答。"`，指定
+本次回答的语言。已存储的描述不会随之改变。新建索引时，`prompt_language="zh"`
+选择 RAG-Anything 的中文模板。实体抽取和查询关键词的语言由 LightRAG 单独控制。
+可在创建实例前设置环境变量 `SUMMARY_LANGUAGE=Chinese`，或按[中文问答示例](#answer-language-for-text-queries)
+在 `addon_params` 中指定语言。
 
 查询默认返回类型不变。显式设置 `return_multimodal_context=True` 后返回字典，
 流式答案位于 `result["response"]`；素材引用来自检索上下文，不依赖模型在答案中

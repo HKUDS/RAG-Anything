@@ -76,6 +76,20 @@ This keeps parser artifacts from being overwritten when different directories
 contain files with the same name, and gives repeated runs for the same input a
 stable output location.
 
+If the directory name would exceed the filesystem component limit, only the
+file stem is shortened. The eight-character hash still uses the full resolved
+input path. Existing macOS directories with long Unicode names remain reusable
+for incremental scans.
+
+When `output_dir` is nested inside a recursively scanned input directory,
+the scan skips that output directory. This also applies to dry runs,
+incremental runs, and `process_folder_complete()`. It still considers files
+passed explicitly to `BatchParser.process_batch()` as inputs.
+
+Before overwriting output, an incremental run removes the old signatures for
+files scheduled for reparsing. If the run stops early, the next scan retries
+those files without treating partial output as complete.
+
 A non-incremental run invalidates any existing incremental manifest entries for
 its input files before parsing, since it can replace their saved artifacts.
 The next incremental run reparses those files; unrelated entries are preserved.
@@ -150,8 +164,8 @@ Pass `dry_run=True` to preview the parse plan without initializing LightRAG or i
 python -m raganything.batch_parser examples/sample_docs/ --output ./output --workers 4
 
 # With specific parser
-python -m raganything.batch_parser examples/sample_docs/ --parser mineru --method auto
-python -m raganything.batch_parser examples/sample_docs/ --parser paddleocr --method ocr
+python -m raganything.batch_parser examples/sample_docs/ --output ./output --parser mineru --method auto
+python -m raganything.batch_parser examples/sample_docs/ --output ./output --parser paddleocr --method ocr
 
 # Without progress bar
 python -m raganything.batch_parser examples/sample_docs/ --output ./output --no-progress
@@ -281,8 +295,25 @@ OUTPUT_DIR=./parsed_output
 - **skip_installation_check**: Skip parser installation check (default: `False`)
 
 The timer excludes time spent waiting in the worker queue. When the limit expires,
-that file is reported as failed, but Python cannot forcibly stop an already-running
-thread; its parser may continue until it returns and delay the overall batch call.
+that file is reported as failed. What happens to its parser depends on the parser:
+
+- **MinerU** is a separate process. RAG-Anything stops it, together with the local
+  server it starts, so the worker can go on with the next file. The stop itself can
+  take up to 30 seconds. In a program that ignores Ctrl-C, such as a Celery worker,
+  only the MinerU command is killed and its server ends after its current work.
+  Raise `timeout_per_file` for long documents, and on the first run if MinerU still
+  has to download its models. A `timeout` passed to
+  `process_batch()` replaces this limit for MinerU: `timeout=None` lets it finish,
+  but the file is still reported as failed after `timeout_per_file` seconds.
+- **Docling, PaddleOCR and custom parsers** run in a thread of the Python process,
+  which cannot be stopped. They continue until they return and can delay the overall
+  batch call.
+
+`process_documents_batch()`, its async version and `process_documents_with_rag_batch()`
+always use the default of 300 seconds; `process_folder_complete()` has no limit.
+LibreOffice converts Office files first, with its own limit,
+`LIBREOFFICE_CONVERT_TIMEOUT` (default: `600` seconds); the MinerU limit starts
+after that.
 
 ### Multimodal ingestion concurrency
 
@@ -354,6 +385,8 @@ each document through retries and forced multimodal reprocessing until deletion.
 While a batch is running, call `rag.cancel_document(full_path)` from another
 task. Prefer a full path when different folders contain files with the same
 name. A request accepted for one file leaves the others running.
+Once a file finishes, it leaves the cancellation queue. You can resubmit it
+while other files in that batch are still running.
 
 - `process_folder_complete` includes the cancelled file in its failure log when
   statistics are enabled.
@@ -366,7 +399,13 @@ same document waits for pending cleanup. Finalizing the stores stops outstanding
 cleanup tasks. A cancelled record retained because it shared text with another
 document can be deleted explicitly or cleared by resubmitting the file.
 
+单个文件处理结束后就会退出取消队列，同批次的其他文件仍在处理时也可以重新提交该文件。
+若不同目录下有同名文件，建议使用完整路径取消。
+
 #### Reducing multimodal LLM call count
+
+代码、音频和视频片段会保留解析器提供的标题和脚注。使用 `packed` 模式时，
+描述之间的空行也计入 token 预算。单条超出预算的描述会单独成组，内容保持完整。
 
 Concurrency settings change wall clock, not how many LLM calls a page issues.
 The default `multimodal_kg_extraction_mode=legacy` extracts each full retrieval
@@ -377,7 +416,10 @@ chunk and retains `belongs_to` enrichment. Packing is opt-in with
 - Full templated chunks (including neighbor text) are stored for retrieval.
 - Entity extraction runs on **description-only** text packed into
   `chunk_token_size` units, so extract/merge calls scale with caption tokens
-  rather than roughly linearly with image count.
+  rather than roughly linearly with image count. The budget includes the blank lines
+  between descriptions. A single description that exceeds the budget stays
+  intact in its own pack.
+- Code, audio and video chunks keep captions and footnotes supplied by the parser.
 - Packed extraction chunks are stored and tracked for source resolution and deletion.
   They add retrieval candidates and omit `belongs_to` enrichment, so evaluate
   retrieval quality before enabling packing.

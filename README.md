@@ -603,6 +603,8 @@ if __name__ == "__main__":
 
 #### 3. Batch Processing
 
+When using MinerU, batch parsing inherits `mineru_backend`, `mineru_vlm_url` and `mineru_source` from the configuration. Explicit call arguments take precedence. Recursive scans skip a nested output directory so generated files stay out of the next batch.
+
 ```python
 # Process multiple documents
 await rag.process_folder_complete(
@@ -613,6 +615,10 @@ await rag.process_folder_complete(
     max_workers=4
 )
 ```
+
+BatchParser writes each file to `<output_dir>/<stem>_<path-hash>/`. For long names, it shortens only the stem to fit the filesystem limit and keeps the full eight-character path hash.
+
+By default, `BatchParser` stops MinerU after 300 seconds per file. For large files or first-time model downloads, raise the limit with `BatchParser(timeout_per_file=900)`. See [batch timeouts](docs/batch_processing.md) for per-call overrides. This limit does not apply to `process_folder_complete()`.
 
 For recursive folder ingestion, text and multimodal chunks use the same relative path, so `2023/report.pdf` and `2024/report.pdf` remain distinguishable in retrieval results. In [incremental batch parsing](docs/batch_processing.md#incremental-folder-scans), a file that produces no content blocks is recorded as failed and retried on the next scan.
 
@@ -631,6 +637,16 @@ class CustomModalProcessor(GenericModalProcessor):
 
 #### 5. Query Options
 
+When a table uses a footnote to specify units, pass `table_footnote` as a string or list of strings to `aquery_with_multimodal`. For example, pair a revenue value of `42` with `"USD in thousands"`. The table description prompt asks the model to keep the original figures and units.
+
+When you supply both `latex` and a separate `text` description for an equation, the query includes both. The first such query after upgrading may call the model again because earlier cached answers omitted the description.
+
+Image queries accept `image_path` as an alias for `img_path`. A nonempty `img_path` takes precedence. Multimodal queries now include the active `QUERY_*` templates in the cache key. Repeating a query after upgrading or editing these templates may call the model again.
+
+If a media description fails or comes back blank, `aquery_with_multimodal` can still answer from available context. It leaves the partial answer out of the query cache so repeating the query retries the description.
+
+For retrieval modes, `aquery_with_multimodal` reads the current index on every `only_need_context=True` or `only_need_prompt=True` request. With caching enabled, it can reuse the media description across requests with the same inputs and options.
+
 RAG-Anything provides three types of query methods:
 
 **Pure Text Queries** - Direct knowledge base search using LightRAG:
@@ -646,6 +662,8 @@ sync_text_result = rag.query("Your question", mode="hybrid")
 ```
 
 To reorder retrieved chunks before generating the answer, see [Reranking retrieved chunks](docs/configuration_extensions.md#reranking-retrieved-chunks).
+
+To request a Chinese answer or configure the language for entity extraction, see [Answer language for text queries](docs/configuration_extensions.md#answer-language-for-text-queries).
 
 **VLM Enhanced Queries** - Automatically analyze images in retrieved context using VLM:
 ```python
@@ -840,7 +858,9 @@ if __name__ == "__main__":
 
 #### 7. Direct Content List Insertion
 
-For scenarios where you already have a pre-parsed content list (e.g., from external parsers or previous processing), you can directly insert it into RAGAnything without document parsing:
+Use `insert_content_list` to index pre-parsed blocks without installing the document parser. You still need the models used by those blocks. Failures during text insertion or multimodal processing trigger `on_document_error`. If the final status write fails, the call raises so you can retry.
+
+For audio, a custom transcription callback can return a single timestamped segment or a list of segments. When a transcript exceeds the chunk budget, each split keeps its source segment's time range. If a transcription dependency is missing, restore it and retry ingestion.
 
 ```python
 import asyncio
@@ -1101,6 +1121,8 @@ delete that document and ingest it again. This option requires LightRAG 1.4.x
 with the `_process_extract_entities` hook and a store that preserves document
 status metadata.
 
+For vector-only documents, RAG-Anything saves multimodal chunks and their vectors before marking the document complete. If a save fails, retry with the same document ID.
+
 #### 8c. Per-document cancellation
 
 To stop a queued or running ingestion, call `cancel_document` from another
@@ -1117,6 +1139,8 @@ task can still be cancelled. A file name that matches multiple paths raises
 `raganything.DocumentCancelledError`. Other files in a batch keep running.
 See [cancelling a batch item](docs/batch_processing.md#cancelling-a-batch-item).
 
+If the caller times out after an accepted cancellation, the ingestion finishes cleanup before propagating `asyncio.CancelledError`. A timeout alone does not request document deletion.
+
 Cancellation stops waiting for the parser or model. A parser thread or an
 entity extraction request already sent by LightRAG may finish in the background.
 Its result is discarded. Other stages stop at their next checkpoint.
@@ -1126,6 +1150,9 @@ cancel a retry after a failed ingestion, shared text chunks point back to the
 other document so search results cite the correct file. A retained cancellation
 record stays failed with `Cancelled by user` across restarts. You can explicitly
 delete it or submit the file again.
+
+If two submissions share a `doc_id` and one fails, that caller receives the
+error. The document stays complete if the other submission succeeds.
 
 #### 9. Deleting Documents
 
@@ -1145,6 +1172,10 @@ result = await rag.adelete_by_doc_id(
 )
 print(result["status"], result["media_files_deleted"])
 ```
+
+If two documents contain identical text, `RAGAnything.adelete_by_doc_id` keeps shared text chunks and their vectors for the remaining document. It also updates the source files on graph entities and relationships. If only vector-only documents remain, they keep the text and vectors without inheriting the deleted document’s graph entries. If a source update fails, retry deletion with the same document ID.
+
+When a shared chunk moves to another source file, its previous page range is cleared. If writing a document’s media links fails, ingestion reports the failure. Once the failure record is saved, a later automatic text retry preserves the links so deletion can still remove the media chunks.
 
 Use `RAGAnything.adelete_by_doc_id` when documents share a caption entity. It retains the entity, its vector and references from the surviving documents. The last owner's deletion removes the entity. New multimodal chunks are scoped to their document ID, including identical figures or tables indexed under different document IDs.
 
@@ -1365,16 +1396,16 @@ MinerU marks v2 as an evolving output schema. RAG-Anything skips unknown future 
 Different content types require specific optional dependencies:
 
 - **Office Documents** (.doc, .docx, .ppt, .pptx, .xls, .xlsx): Install [LibreOffice](https://www.libreoffice.org/download/download/)
-- **Extended Image Formats** (.bmp, .tiff, .gif, .webp): Install with `pip install raganything[image]`
-- **Audio** (.mp3, .wav, .flac, .m4a, .ogg): Install with `pip install raganything[audio]` and set `enable_audio_processing=True` (env `ENABLE_AUDIO_PROCESSING`); local transcription via faster-whisper, model picked by `WHISPER_MODEL` (default `base`; for CJK audio use `WHISPER_MODEL=medium` or larger and set `WHISPER_LANGUAGE`, e.g. `zh` — smaller models garble non-Latin proper nouns)
-- **Video** (.mp4, .mov, .webm, .avi, .mkv): Install with `pip install raganything[video]` (also needs ffmpeg on PATH) and set `enable_video_processing=True` (env `ENABLE_VIDEO_PROCESSING`); dual-channel: SceneDetect + keyframe VLM description + audio-track transcription. Media files can be passed directly to `process_document_complete()` / folder batches, or inserted as content-list items
+- **Extended Image Formats** (.bmp, .tiff, .gif, .webp): Install with `pip install "raganything[image]"`
+- **Audio** (.mp3, .wav, .flac, .m4a, .ogg): Install with `pip install "raganything[audio]"` and set `enable_audio_processing=True` (env `ENABLE_AUDIO_PROCESSING`); local transcription via faster-whisper, model picked by `WHISPER_MODEL` (default `base`; for CJK audio use `WHISPER_MODEL=medium` or larger and set `WHISPER_LANGUAGE`, e.g. `zh` — smaller models garble non-Latin proper nouns)
+- **Video** (.mp4, .mov, .webm, .avi, .mkv): Install with `pip install "raganything[video]"` (also needs ffmpeg on PATH) and set `enable_video_processing=True` (env `ENABLE_VIDEO_PROCESSING`); dual-channel: SceneDetect + keyframe VLM description + audio-track transcription. Media files can be passed directly to `process_document_complete()` / folder batches, or inserted as content-list items
 
 > When constructing `VideoModalProcessor` directly, `max_windows` must be a positive integer or `None`. Window size estimates include explicit audio text alongside visual descriptions. A single oversized segment stays intact; a window-count cap can redistribute segments into larger windows.
-- **Text Files** (.txt, .md): Install with `pip install raganything[text]`. Parsed directly (no PDF/OCR round trip); markdown image references (`![alt](path)`) that point to local image files (an image extension and image file contents) become image blocks and flow through the same multimodal pipeline as images extracted from PDFs — URLs, missing files and other files stay as plain text. Referenced images are sent to the configured vision model wherever they are on disk, so only ingest Markdown whose image references you trust
+- **Text Files** (.txt, .md): Install with `pip install "raganything[text]"`. Parsed directly (no PDF/OCR round trip); markdown image references (`![alt](path)`) that point to local image files (an image extension and image file contents) become image blocks and flow through the same multimodal pipeline as images extracted from PDFs — URLs, missing files and other files stay as plain text. Referenced images are sent to the configured vision model wherever they are on disk, so only ingest Markdown whose image references you trust
   - For a local image such as `![Chart](fig.png?v=2#preview)`, the parser tries the full filename first, then `fig.png`. Use `%23` for a literal hash in the filename.
-- **PaddleOCR Parser** (`parser="paddleocr"`): Install with `pip install raganything[paddleocr]`, then install `paddlepaddle` for your platform
+- **PaddleOCR Parser** (`parser="paddleocr"`): Install with `pip install "raganything[paddleocr]"`, then install `paddlepaddle` for your platform
 
-> **📋 Quick Install**: Use `pip install raganything[all]` to enable all format support (Python dependencies only - LibreOffice still needs separate installation, and HTML needs Docling: `pip install docling`)
+> **📋 Quick Install**: Use `pip install "raganything[all]"` to enable all format support (Python dependencies only - LibreOffice still needs separate installation, and HTML needs Docling: `pip install docling`)
 
 ---
 
@@ -1394,7 +1425,7 @@ The [Ollama example](examples/ollama_integration_example.py) accepts `--multimod
 - **Office Documents** - DOC, DOCX, PPT, PPTX, XLS, XLSX
 - **Images** - JPG, PNG, BMP, TIFF, GIF, WebP
 - **Text Files** - TXT, MD
-- **HTML** - HTML, HTM, XHTML (Docling parser only: install it with `pip install docling` and select it with `RAGAnythingConfig(parser="docling")` or `PARSER=docling`). MinerU and PaddleOCR raise an error for these files instead of converting them to PDF with LibreOffice, because that conversion fetches remote URLs and embeds local files referenced by the page. HTML is recognised by file extension: HTML content saved under an Office extension (for example `.doc` or `.xls`) is still converted by LibreOffice
+- **HTML** - HTML, HTM, XHTML (Docling parser only: install it with `pip install docling` and select it with `RAGAnythingConfig(parser="docling")` or `PARSER=docling`). MinerU and PaddleOCR raise an error for these files instead of converting them to PDF with LibreOffice, because that conversion fetches remote URLs and embeds local files referenced by the page. HTML is recognised by file extension: HTML content saved under an Office extension (for example `.doc` or `.xls`) is still converted by LibreOffice. Docling joins inline text runs on the same page, so a change in formatting within a word no longer splits the paragraph. Equations and page breaks still separate blocks.
 
 ### Multimodal Elements
 

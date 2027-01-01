@@ -115,6 +115,24 @@ def test_convert_v2_flattens_pages_and_preserves_semantic_metadata():
     assert content_list[5]["list_items"] == ["First", "Second"]
 
 
+@pytest.mark.parametrize("block_type", ["list", "index"])
+def test_convert_v2_preserves_inline_equations_in_list_items(block_type):
+    items = [
+        {"type": "equation_inline", "content": "E = mc^2"},
+        {"type": "inline_equation", "text": "a + b"},
+        {"item_content": [{"type": "equation_inline", "content": "x^2"}]},
+        {"type": "equation_inline", "content": "$y$"},
+        {"type": "text", "text": "plain text", "children": [_text_span("child")]},
+    ]
+    payload = [[{"type": block_type, "content": {"list_items": items}}]]
+
+    block = convert_mineru_content_list_v2(payload)[0]
+
+    expected = ["$E = mc^2$", "$a + b$", "$x^2$", "$y$", "plain text"]
+    assert block["list_items"] == expected
+    assert block["text"] == "\n".join(expected)
+
+
 def test_convert_v2_filters_layout_blocks_by_default_and_can_restore_them():
     default_content = convert_mineru_content_list_v2(_v2_payload())
     with_layout = convert_mineru_content_list_v2(
@@ -395,6 +413,24 @@ def test_read_output_files_accepts_generic_v2_filename_and_layout_option(tmp_pat
 
     assert content_list[0]["type"] == "page_header"
     assert content_list[-2]["type"] == "page_number"
+
+
+@pytest.mark.parametrize(
+    ("legacy", "v2"),
+    [({"type": "text", "text": "lost"}, None), (None, None), ("text", "[]"), (42, "{")],
+)
+def test_read_output_files_discards_non_array_legacy_content(tmp_path, legacy, v2):
+    (tmp_path / "paper_content_list.json").write_text(
+        json.dumps(legacy), encoding="utf-8"
+    )
+    (tmp_path / "paper.md").write_text("legacy markdown", encoding="utf-8")
+    if v2 is not None:
+        (tmp_path / "paper_content_list_v2.json").write_text(v2, encoding="utf-8")
+
+    content_list, markdown = MineruParser._read_output_files(tmp_path, "paper")
+
+    assert content_list == []
+    assert markdown == "legacy markdown"
 
 
 @pytest.mark.parametrize("v2_value", [[], {"not": "a page list"}, "invalid"])

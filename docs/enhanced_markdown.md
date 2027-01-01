@@ -338,7 +338,7 @@ function exampleFunction() {
 
 ## Integration with RAG-Anything
 
-The enhanced markdown conversion integrates seamlessly with RAG-Anything:
+RAG-Anything does not use this converter when it ingests Markdown: `.md` and `.txt` files are parsed directly into content blocks, and no PDF is generated (see the note at the top of this page).
 
 ```python
 from raganything import RAGAnything
@@ -346,17 +346,14 @@ from raganything import RAGAnything
 # Initialize RAG-Anything
 rag = RAGAnything()
 
-# Process markdown files - enhanced conversion is used automatically
+# Markdown files are parsed directly; no PDF conversion takes place
 await rag.process_document_complete("document.md")
 
-# Batch processing with enhanced markdown conversion
+# Batch processing parses .md files directly as well
 result = rag.process_documents_batch(
     file_paths=["doc1.md", "doc2.md", "doc3.md"],
     output_dir="./output"
 )
-
-# The .md files will be converted to PDF using enhanced conversion
-# before being processed by the RAG system
 ```
 
 ## Performance Considerations

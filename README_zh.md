@@ -583,6 +583,8 @@ if __name__ == "__main__":
 
 #### 3. 批量处理
 
+使用 MinerU 时，批量解析会沿用配置中的 `mineru_backend`、`mineru_vlm_url` 和 `mineru_source`。调用时显式传入的参数优先。递归扫描会跳过输入目录下的输出目录，避免下次批处理重复读取生成的文件。
+
 ```python
 # 处理多个文档
 await rag.process_folder_complete(
@@ -594,9 +596,11 @@ await rag.process_folder_complete(
 )
 ```
 
+使用 `BatchParser` 时，每个文件默认限时 300 秒，超时会停止 MinerU。大文件或首次下载模型时，可用 `BatchParser(timeout_per_file=900)` 延长时限。单次调用的覆盖方式见[批量处理指南](docs/batch_processing.md)。此限制不适用于 `process_folder_complete()`。
+
 递归处理文件夹时，同一文档的文本块和多模态块都保留相对于输入目录的路径，检索结果中可以区分 `2023/report.pdf` 和 `2024/report.pdf`。使用[增量批量解析](docs/batch_processing.md#incremental-folder-scans)时，没有解析出内容块的文件会标记为失败，下次扫描会重试。
 
-使用增强批量解析器 `BatchParser` 时，每个输入文件都会在 `output_dir` 下分配独立的输出目录，格式为 `<文件名>_<路径哈希>/`。路径哈希取自输入文件的绝对路径，因此不同目录中的同名文件不会共享批处理输出目录；同一个文件重复处理时也会使用稳定的位置。
+使用增强批量解析器 `BatchParser` 时，每个输入文件都会在 `output_dir` 下分配独立的输出目录，格式为 `<文件名>_<路径哈希>/`。路径哈希取自输入文件的绝对路径，因此不同目录中的同名文件不会共享批处理输出目录；同一个文件重复处理时也会使用稳定的位置。目录名过长时，只会截短文件名部分，保留完整的 8 位路径哈希。
 
 使用 MinerU 解析缓存时，返回的图片链接会按当前的 `RAGANYTHING_PUBLIC_ASSET_BASE_URL` 和 `RAGANYTHING_PUBLIC_ASSET_STRIP_PREFIX` 重新生成。移除映射后，再次读取时不再返回旧链接。本地路径和文档 ID 保持不变。直接读取的 Markdown 图片继续使用本地路径。
 
@@ -615,6 +619,16 @@ class CustomModalProcessor(GenericModalProcessor):
 
 #### 5. 查询选项
 
+用 `aquery_with_multimodal` 查询表格时，可通过 `table_footnote` 传入一条脚注或多条脚注组成的列表。例如，营收一栏写着 `42`，脚注可以写 `单位为千美元`。生成表格描述时，提示词会要求模型保留原始数字和单位。
+
+公式查询同时传入 `latex` 和单独的 `text` 说明时，模型会收到公式和说明。旧答案未使用这段说明，升级后首次发起此类查询可能会重新调用模型。
+
+图片查询可以用 `image_path` 代替 `img_path`。两个字段都有值时优先使用 `img_path`。多模态查询的缓存键现在包含当前使用的 `QUERY_*` 提示词模板。升级或修改这些模板后，再次查询可能会重新调用模型。
+
+如果媒体描述生成失败或只返回空白，`aquery_with_multimodal` 仍可使用已有上下文回答。此时答案不会写入查询缓存，再次查询时会重试生成描述。
+
+在检索模式下，`aquery_with_multimodal` 设置 `only_need_context=True` 或 `only_need_prompt=True` 时，每次都会查询当前索引。开启缓存后，相同输入和选项可以复用媒体描述。
+
 RAG-Anything 提供三种类型的查询方法：
 
 **纯文本查询** - 使用LightRAG直接进行知识库搜索：
@@ -630,6 +644,8 @@ sync_text_result = rag.query("你的问题", mode="hybrid")
 ```
 
 如需在生成回答前对检索到的文本块重新排序，请参阅[配置重排序器](docs/configuration_extensions.md#reranking-retrieved-chunks)。
+
+要分别设置实体抽取和回答的语言，请参阅[中文问答示例](docs/configuration_extensions.md#answer-language-for-text-queries)。
 
 **VLM增强查询** - 使用VLM自动分析检索上下文中的图像：
 ```python
@@ -699,6 +715,7 @@ from raganything import RAGAnything
 from raganything.image_signature import image_mime_type
 from lightrag import LightRAG
 from lightrag.llm.openai import openai_complete_if_cache, openai_embed
+from lightrag.kg.shared_storage import initialize_pipeline_status
 from lightrag.utils import EmbeddingFunc
 import os
 
@@ -823,7 +840,9 @@ if __name__ == "__main__":
 
 #### 7. 直接插入内容列表
 
-当您已经有预解析的内容列表（例如，来自外部解析器或之前的处理结果）时，可以直接插入到 RAGAnything 中而无需文档解析：
+使用 `insert_content_list` 导入预解析的内容块时，无需安装文档解析器，仍需配置相应的处理模型。文本写入或多模态处理失败时会触发 `on_document_error`。如果最终处理状态写入失败，调用会抛出异常，便于重试。
+
+处理音频时，自定义转写回调可以返回单个带时间戳的片段或片段列表。转写文本超过分块预算时，拆分后的各段沿用原片段的时间范围。若转写依赖缺失，补齐后即可重试入库。
 
 ```python
 import asyncio
@@ -1065,6 +1084,8 @@ answer = await rag.aquery("报告的结论是什么？", mode="naive")
 
 `insert_content_list`、`process_folder_complete` 和 `process_documents_with_rag_batch` 也支持该参数。新文档默认构建图谱。仅写入向量的设置会在自动重试、工作区重启和强制重跑多模态处理时保留。若要更改设置，请删除该文档后重新入库。使用此功能需要 LightRAG 1.4.x 的 `_process_extract_entities` 接口，存储后端需保留文档状态中的元数据。
 
+仅写入向量时，系统会先保存多模态片段和对应向量，再将文档标记为已完成。保存失败后，可使用相同的文档 ID 重试。
+
 #### 8c. 取消单份文档的入库
 
 在另一个任务中调用 `cancel_document`，传入文档 ID 或文件完整路径，可以取消排队中或正在入库的文档。解析前如尚未分配文档 ID，请使用完整路径。
@@ -1075,9 +1096,13 @@ accepted = rag.cancel_document("doc-report")
 
 返回 `True` 表示已接受取消请求，返回 `False` 表示没有匹配的可取消任务。如果仅传文件名且匹配多个路径，方法会抛出 `ValueError`。被取消的单文档入库调用会抛出 `raganything.DocumentCancelledError`。批量入库时，其余文件继续处理，详见[取消批次中的单个任务](docs/batch_processing.md#cancelling-a-batch-item)。
 
+如果取消请求已被接受，随后调用方超时，入库任务会先完成清理，再向调用方抛出 `asyncio.CancelledError`。单独发生超时不会触发文档删除。
+
 取消后，入库任务会停止等待解析器或模型。已启动的解析线程或 LightRAG 已发出的实体抽取请求可能在后台执行完毕，返回结果会被丢弃。其他阶段会在下一个检查点停止。
 
 取消已入库文档的重复提交会保留原有索引。若首次入库失败，重试时又取消，与其他文档共用的文本片段会归还给原文档，检索引用也会恢复。保留的取消记录会标为失败并注明 `Cancelled by user`，重启后不会自动重试。可以显式删除记录或重新提交文件。
+
+如果同时提交两份 `doc_id` 相同的文档，其中一次失败，调用方会收到相应的错误。另一次提交成功后，文档仍标为已完成。
 
 #### 9. 删除文档
 
@@ -1099,6 +1124,10 @@ result = await rag.adelete_by_doc_id(
 )
 print(result["status"], result["media_files_deleted"])
 ```
+
+两份文档含有相同正文时，`RAGAnything.adelete_by_doc_id` 会为保留的文档留下共享文本块及其向量，并更新图谱实体和关系的来源文件。如果剩下的文档都只写向量，它们会保留正文和向量，不会继承被删文档的图谱记录。如果来源更新失败，可用同一文档 ID 重试删除。
+
+共享文本块改归另一份文件时，原文件的页码范围会被清空。写入多模态块关联失败时，入库任务会报错。失败记录保存后，即使后续自动重试只处理正文，也会保留这些关联，删除文档时仍可清理相应的多模态块。
 
 只有核心删除明确成功后才清理附属数据；返回值缺失或状态不明时，媒体和完成状态保持原样。
 解析输出按文档 ID 和已记录路径匹配，支持单次调用指定的输出目录。仅保存文件名的旧记录
@@ -1276,15 +1305,15 @@ MinerU 将 v2 标记为持续演进的输出 schema。RAG-Anything 会记录并�
 不同内容类型需要特定的可选依赖：
 
 - **Office文档** (.doc, .docx, .ppt, .pptx, .xls, .xlsx): 安装并配置 [LibreOffice](https://www.libreoffice.org/download/download/)
-- **扩展图像格式** (.bmp, .tiff, .gif, .webp): 使用 `pip install raganything[image]` 安装
-- **音频** (.mp3, .wav, .flac, .m4a, .ogg): 使用 `pip install raganything[audio]` 安装，并设置 `enable_audio_processing=True`（环境变量 `ENABLE_AUDIO_PROCESSING`）；由 faster-whisper 本地转写（`WHISPER_MODEL` 选模型；默认 `base`，中文等非拉丁语音建议 `medium` 及以上并设置 `WHISPER_LANGUAGE=zh`，小模型会写错专有名词），长音频自动切分为有序分块
-- **视频** (.mp4, .mov, .webm, .avi, .mkv): 使用 `pip install raganything[video]` 安装（另需系统 ffmpeg），并设置 `enable_video_processing=True`（环境变量 `ENABLE_VIDEO_PROCESSING`）；双通道处理：SceneDetect 场景切分 + 关键帧 VLM 描述 + 音轨转写，按时间戳合并。媒体文件可以直接传给 `process_document_complete()` / 文件夹批处理，也可以作为 content list 项插入
+- **扩展图像格式** (.bmp, .tiff, .gif, .webp): 使用 `pip install "raganything[image]"` 安装
+- **音频** (.mp3, .wav, .flac, .m4a, .ogg): 使用 `pip install "raganything[audio]"` 安装，并设置 `enable_audio_processing=True`（环境变量 `ENABLE_AUDIO_PROCESSING`）；由 faster-whisper 本地转写（`WHISPER_MODEL` 选模型；默认 `base`，中文等非拉丁语音建议 `medium` 及以上并设置 `WHISPER_LANGUAGE=zh`，小模型会写错专有名词），长音频自动切分为有序分块
+- **视频** (.mp4, .mov, .webm, .avi, .mkv): 使用 `pip install "raganything[video]"` 安装（另需系统 ffmpeg），并设置 `enable_video_processing=True`（环境变量 `ENABLE_VIDEO_PROCESSING`）；双通道处理：SceneDetect 场景切分 + 关键帧 VLM 描述 + 音轨转写，按时间戳合并。媒体文件可以直接传给 `process_document_complete()` / 文件夹批处理，也可以作为 content list 项插入
 
 > 直接构造 `VideoModalProcessor` 时，`max_windows` 必须是正整数或 `None`。窗口大小估算会同时计入显式音频文字和视觉描述。单个超长片段会保持完整；限制窗口数量时，片段可能被重新分配到更大的窗口。
-- **文本文件** (.txt, .md): 使用 `pip install raganything[text]` 安装。直接解析，不再经过 PDF/OCR 中转；markdown 中指向本地图片文件（扩展名为图片格式且文件内容确为图片）的引用（`![alt](path)`）会生成图像块，与 PDF 中提取的图片走同一条多模态管线——URL、不存在的文件和其他文件保持为纯文本。被引用的图片无论位于磁盘何处都会发送给配置的视觉模型，因此只摄入图片引用可信的 Markdown
+- **文本文件** (.txt, .md): 使用 `pip install "raganything[text]"` 安装。直接解析，不再经过 PDF/OCR 中转；markdown 中指向本地图片文件（扩展名为图片格式且文件内容确为图片）的引用（`![alt](path)`）会生成图像块，与 PDF 中提取的图片走同一条多模态管线——URL、不存在的文件和其他文件保持为纯文本。被引用的图片无论位于磁盘何处都会发送给配置的视觉模型，因此只摄入图片引用可信的 Markdown
   - 对于 `![图表](fig.png?v=2#preview)` 这样的本地图片引用，解析器先查找完整文件名，再尝试 `fig.png`。文件名本身包含井号时，可以用 `%23` 表示。
 
-> **📋 快速安装**: 使用 `pip install raganything[all]` 启用所有格式支持（仅Python依赖 - LibreOffice仍需单独安装，HTML需要Docling：`pip install docling`）
+> **📋 快速安装**: 使用 `pip install "raganything[all]"` 启用所有格式支持（仅Python依赖 - LibreOffice仍需单独安装，HTML需要Docling：`pip install docling`）
 
 ---
 
@@ -1303,7 +1332,7 @@ CPU 批处理镜像的运行方式见[容器文档](docs/docker_deployment.md#�
 - **Office文档** - DOC、DOCX、PPT、PPTX、XLS、XLSX
 - **图像** - JPG、PNG、BMP、TIFF、GIF、WebP
 - **文本文件** - TXT、MD
-- **HTML** - HTML、HTM、XHTML（仅 Docling 解析器：使用 `pip install docling` 安装，并通过 `RAGAnythingConfig(parser="docling")` 或 `PARSER=docling` 选择）。MinerU 和 PaddleOCR 遇到这些文件会直接报错，而不是用 LibreOffice 转成 PDF，因为该转换会请求网页引用的远程 URL 并嵌入其引用的本地文件。HTML 按文件扩展名识别：以 Office 扩展名（如 `.doc`、`.xls`）保存的 HTML 内容仍会交给 LibreOffice 转换
+- **HTML** - HTML、HTM、XHTML（仅 Docling 解析器：使用 `pip install docling` 安装，并通过 `RAGAnythingConfig(parser="docling")` 或 `PARSER=docling` 选择）。MinerU 和 PaddleOCR 遇到这些文件会直接报错，而不是用 LibreOffice 转成 PDF，因为该转换会请求网页引用的远程 URL 并嵌入其引用的本地文件。HTML 按文件扩展名识别：以 Office 扩展名（如 `.doc`、`.xls`）保存的 HTML 内容仍会交给 LibreOffice 转换。Docling 会把同一页内因行内样式变化而拆开的纯文本拼回原段落，保留单词和空格。公式和分页仍会分隔内容块。
 
 ### 多模态元素
 

@@ -137,10 +137,10 @@ async def document_caption_entities(lightrag, doc_id, status):
     return sorted(owners)
 
 
-def graph_lock(lightrag, name):
+def graph_lock(lightrag, *names):
     workspace = lightrag.workspace
     return get_storage_keyed_lock(
-        [name], namespace=f"{workspace}:GraphDB" if workspace else "GraphDB"
+        sorted(names), namespace=f"{workspace}:GraphDB" if workspace else "GraphDB"
     )
 
 
@@ -197,3 +197,62 @@ async def refresh_surviving_captions(lightrag, names):
             )
     if names:
         await lightrag._insert_done()
+
+
+async def refresh_shared_sources(lightrag, file_path, entities, relations):
+    """LightRAG skips graph updates when the surviving chunk ID is unchanged."""
+    graph = lightrag.chunk_entity_relation_graph
+
+    async def remaining_paths(row):
+        paths = (row or {}).get("file_path", "").split(GRAPH_FIELD_SEP)
+        if file_path not in paths:
+            return None
+        ids = row["source_id"].split(GRAPH_FIELD_SEP)
+        chunks = await lightrag.text_chunks.get_by_ids(ids)
+        # Other documents can still cite the same file or share the same chunk.
+        current = list(dict.fromkeys(chunk["file_path"] for chunk in chunks))
+        if file_path in current:
+            return None
+        paths.remove(file_path)
+        return GRAPH_FIELD_SEP.join(paths or current)
+
+    # Write vectors first. If a write fails the graph still records the old
+    # path, so a retry knows which rows it needs to finish.
+    for name in entities:
+        async with graph_lock(lightrag, name):
+            node = await graph.get_node(name)
+            path = await remaining_paths(node)
+            if path is None:
+                continue
+            updated = {**node, "file_path": path}
+            await lightrag.entities_vdb.upsert(
+                {
+                    compute_mdhash_id(name, prefix="ent-"): {
+                        **updated,
+                        "entity_name": name,
+                        "content": f"{name}\n{node['description']}",
+                    }
+                }
+            )
+            await graph.upsert_node(name, updated)
+
+    for pair in relations:
+        src, tgt = sorted(pair)
+        async with graph_lock(lightrag, src, tgt):
+            edge = await graph.get_edge(src, tgt)
+            path = await remaining_paths(edge)
+            if path is None:
+                continue
+            updated = {**edge, "file_path": path}
+            await lightrag.relationships_vdb.upsert(
+                {
+                    compute_mdhash_id(src + tgt, prefix="rel-"): {
+                        **updated,
+                        "src_id": src,
+                        "tgt_id": tgt,
+                        "content": f"{edge['keywords']}\t{src}\n{tgt}\n{edge['description']}",
+                    }
+                }
+            )
+            await graph.upsert_edge(src, tgt, updated)
+    await lightrag._insert_done()

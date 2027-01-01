@@ -22,6 +22,7 @@ from raganything.prompt import PROMPTS
 from raganything.utils import (
     encode_image_to_base64,
     format_table_body,
+    get_equation_description,
     get_equation_text_and_format,
     get_processor_for_type,
     get_table_body,
@@ -187,8 +188,16 @@ class QueryMixin:
         """
         # Create a normalized representation of the query parameters
         cache_data = {
+            # Ignore pre-retry cache entries, which may contain partial answers.
+            "version": 2,
             "query": query.strip(),
             "mode": mode,
+            # Both cached answers and retrieval inputs depend on the active prompts.
+            "query_prompts": {
+                key: value
+                for key, value in self._prompt_templates.items()
+                if key.startswith("QUERY_")
+            },
         }
 
         # Normalize multimodal content for stable caching
@@ -196,6 +205,14 @@ class QueryMixin:
         if multimodal_content:
             for item in multimodal_content:
                 if isinstance(item, dict):
+                    if item.get("type") == "table" and item.get("table_footnote"):
+                        # Older descriptions of these tables omitted their units and notes.
+                        cache_data["version"] = 3
+                    if item.get("type") == "equation" and get_equation_description(
+                        item
+                    ):
+                        # Older prompts omitted the text accompanying a LaTeX formula.
+                        cache_data["equation_description"] = True
                     normalized_item = {}
                     for key, value in item.items():
                         # File contents affect the answer, so use their digest instead
@@ -432,8 +449,13 @@ class QueryMixin:
                 and cache.global_config.get("enable_llm_cache", True)
             )
 
-            # Generate cache key for multimodal query
+            # Context and prompt requests need the current index. Only their
+            # enhanced input is reusable across document changes.
+            retrieval_only = mode != "bypass" and (
+                kwargs.get("only_need_context") or kwargs.get("only_need_prompt")
+            )
             cache_key = None
+            enhanced_query = None
             if use_cache:
                 cache_key = self._generate_multimodal_cache_key(
                     query,
@@ -442,6 +464,9 @@ class QueryMixin:
                     system_prompt=system_prompt,
                     **kwargs,
                 )
+                if retrieval_only:
+                    # Never interpret a previously cached context/prompt as input.
+                    cache_key = f"input:{cache_key}"
 
                 try:
                     cached_result = await cache.get_by_id(cache_key)
@@ -449,43 +474,52 @@ class QueryMixin:
                         self.logger.info(
                             f"Multimodal query cache hit: {cache_key[:16]}..."
                         )
-                        return cached_result["return"]
+                        if not retrieval_only:
+                            return cached_result["return"]
+                        enhanced_query = cached_result["return"]
                 except Exception as e:
                     self.logger.debug(f"Error accessing multimodal query cache: {e}")
 
-            # Process multimodal content to generate enhanced query text
-            enhanced_query = await self._process_multimodal_query_content(
-                query, multimodal_content
-            )
-
-            self.logger.info(
-                f"Generated enhanced query length: {len(enhanced_query)} characters"
-            )
+            write_cache = False
+            if enhanced_query is None:
+                (
+                    enhanced_query,
+                    descriptions_complete,
+                ) = await self._process_multimodal_query_content(
+                    query, multimodal_content
+                )
+                # A partial description must not prevent a later retry.
+                write_cache = use_cache and descriptions_complete
+                self.logger.info(
+                    f"Generated enhanced query length: {len(enhanced_query)} characters"
+                )
 
             # Execute enhanced query
             result = await self.aquery(
                 enhanced_query, mode=mode, system_prompt=system_prompt, **kwargs
             )
 
-            # Save to cache if available and enabled
-            if use_cache and isinstance(result, str):
+            cache_value = enhanced_query if retrieval_only else result
+            if write_cache and isinstance(cache_value, str):
                 try:
                     cache_entry = {
-                        "return": result,
-                        "cache_type": "multimodal_query",
+                        "return": cache_value,
+                        "cache_type": "multimodal_query_input"
+                        if retrieval_only
+                        else "multimodal_query",
                         "original_query": query,
                         "multimodal_content_count": len(multimodal_content),
                         "mode": mode,
                     }
                     await cache.upsert({cache_key: cache_entry})
                     self.logger.info(
-                        f"Saved multimodal query result to cache: {cache_key[:16]}..."
+                        f"Saved multimodal query to cache: {cache_key[:16]}..."
                     )
                 except Exception as e:
                     self.logger.debug(f"Error saving multimodal query to cache: {e}")
 
             # Ensure cache is persisted to disk
-            if use_cache:
+            if write_cache:
                 try:
                     await cache.index_done_callback()
                 except Exception as e:
@@ -639,7 +673,7 @@ class QueryMixin:
 
     async def _process_multimodal_query_content(
         self, base_query: str, multimodal_content: List[Dict[str, Any]]
-    ) -> str:
+    ) -> tuple[str, bool]:
         """
         Process multimodal query content to generate enhanced query text
 
@@ -648,11 +682,12 @@ class QueryMixin:
             multimodal_content: List of multimodal content
 
         Returns:
-            str: Enhanced query text
+            The enhanced query and whether it can be used to cache an answer.
         """
         self.logger.info("Starting multimodal query content processing...")
 
         enhanced_parts = [f"User query: {base_query}"]
+        descriptions_complete = True
 
         for i, content in enumerate(multimodal_content):
             content = normalize_chart_item(content)
@@ -667,9 +702,13 @@ class QueryMixin:
 
                 if processor:
                     # Generate content description
-                    description = await self._generate_query_content_description(
+                    (
+                        description,
+                        succeeded,
+                    ) = await self._generate_query_content_description(
                         processor, content, content_type
                     )
+                    descriptions_complete = descriptions_complete and succeeded
                     enhanced_parts.append(
                         f"\nRelated {content_type} content: {description}"
                     )
@@ -682,6 +721,7 @@ class QueryMixin:
 
             except Exception as e:
                 self.logger.error(f"Error processing multimodal content: {str(e)}")
+                descriptions_complete = False
                 # Continue processing other content
                 continue
 
@@ -689,11 +729,11 @@ class QueryMixin:
         enhanced_query += self._prompt_templates["QUERY_ENHANCEMENT_SUFFIX"]
 
         self.logger.info("Multimodal query content processing completed")
-        return enhanced_query
+        return enhanced_query, descriptions_complete
 
     async def _generate_query_content_description(
         self, processor, content: Dict[str, Any], content_type: str
-    ) -> str:
+    ) -> tuple[str, bool]:
         """
         Generate content description for query
 
@@ -703,29 +743,34 @@ class QueryMixin:
             content_type: Content type
 
         Returns:
-            str: Content description
+            The content description and whether it was generated without an error.
         """
         try:
             if content_type == "image":
-                return await self._describe_image_for_query(processor, content)
+                description = await self._describe_image_for_query(processor, content)
             elif content_type == "table":
-                return await self._describe_table_for_query(processor, content)
+                description = await self._describe_table_for_query(processor, content)
             elif content_type == "equation":
-                return await self._describe_equation_for_query(processor, content)
+                description = await self._describe_equation_for_query(
+                    processor, content
+                )
             else:
-                return await self._describe_generic_for_query(
+                description = await self._describe_generic_for_query(
                     processor, content, content_type
                 )
-
+            if not isinstance(description, str) or not description.strip():
+                raise ValueError("The caption provider returned no description")
         except Exception as e:
             self.logger.error(f"Error generating {content_type} description: {str(e)}")
-            return f"{content_type} content: {str(content)[:100]}"
+            return f"{content_type} content: {str(content)[:100]}", False
+
+        return description, True
 
     async def _describe_image_for_query(
         self, processor, content: Dict[str, Any]
     ) -> str:
         """Generate image description for query"""
-        image_path = content.get("img_path")
+        image_path = content.get("img_path") or content.get("image_path")
         captions = normalize_caption_list(
             content.get("image_caption", content.get("img_caption", []))
         )
@@ -764,6 +809,12 @@ class QueryMixin:
         """Generate table description for query"""
         table_data = format_table_body(get_table_body(content))
         table_caption = ", ".join(normalize_caption_list(content.get("table_caption")))
+        notes = normalize_caption_list(content.get("table_footnote"))
+        if notes:
+            template = self._prompt_templates.get(
+                "QUERY_TABLE_FOOTNOTES", PROMPTS["QUERY_TABLE_FOOTNOTES"]
+            )
+            table_data += "\n" + template.format(table_footnote=", ".join(notes))
 
         prompt = self._prompt_templates["QUERY_TABLE_ANALYSIS"].format(
             table_data=table_data, table_caption=table_caption
@@ -779,15 +830,14 @@ class QueryMixin:
         self, processor, content: Dict[str, Any]
     ) -> str:
         """Generate equation description for query"""
-        latex = str(content.get("latex") or "").strip()
-        if not latex:
-            latex, _ = get_equation_text_and_format(content)
-        equation_caption = ", ".join(
-            normalize_caption_list(content.get("equation_caption"))
-        )
+        latex, _ = get_equation_text_and_format(content)
+        captions = normalize_caption_list(content.get("equation_caption"))
+        text = get_equation_description(content)
+        if text and text not in captions:
+            captions.append(text)
 
         prompt = self._prompt_templates["QUERY_EQUATION_ANALYSIS"].format(
-            latex=latex, equation_caption=equation_caption
+            latex=latex, equation_caption=", ".join(captions)
         )
 
         description = await processor.modal_caption_func(
@@ -1073,7 +1123,13 @@ class QueryMixin:
             if plain_lines:
                 sources.append("\n".join(plain_lines))
                 plain_lines.clear()
-            sources.extend(json.loads(value) for value in fields)
+            for value in fields:
+                try:
+                    sources.append(json.loads(value))
+                except json.JSONDecodeError:
+                    # Plain retrieval text may include JSON-like examples with
+                    # unescaped backslashes. Skip only the malformed field.
+                    continue
         if plain_lines:
             sources.append("\n".join(plain_lines))
         citations = []
@@ -1081,7 +1137,7 @@ class QueryMixin:
         pattern = re.compile(
             rf"(?:(?P<table>Table Image Path:|table_img_path:|"
             rf"(?:Table Analysis:|表格分析：)[ \t]*\r?\n[ \t]*{_IMAGE_PATH_LABEL})"
-            rf"|image_path:|{_IMAGE_PATH_LABEL})[ \t]*(?P<path>[^\r\n]+)",
+            rf"|image_path:|{_IMAGE_PATH_LABEL})[ \t]*(?P<path>[^\x00-\x1f]+)",
             re.IGNORECASE,
         )
         for source in sources:

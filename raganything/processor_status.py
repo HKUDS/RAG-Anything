@@ -182,11 +182,14 @@ class DocumentStatusSyncMixin:
         page_intervals: list[tuple[int, int, int | None]],
         split_by_character: str | None,
         split_by_character_only: bool,
+        *,
+        record: dict[str, Any] | None = None,
     ) -> None:
         """Give the text chunks LightRAG stored for ``doc_id`` their pages (#330)."""
         try:
             lightrag = self.lightrag
-            record = await lightrag.doc_status.get_by_id(doc_id)
+            if record is None:
+                record = await lightrag.doc_status.get_by_id(doc_id)
             if (
                 not track_id
                 or not record
@@ -440,6 +443,7 @@ class DocumentStatusSyncMixin:
             self.logger.warning(
                 f"Error marking multimodal processing as complete for document {doc_id}: {e}"
             )
+            raise
 
     async def is_document_fully_processed(self, doc_id: str) -> bool:
         """

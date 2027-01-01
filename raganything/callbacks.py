@@ -353,14 +353,19 @@ class CallbackManager:
             callbacks_snapshot = list(self._callbacks)
             log_events = self._log_events
             if log_events:
+                error = str(kwargs["error"]) if "error" in kwargs else None
+                # Retain neither the exception nor its traceback in the event log.
+                details = kwargs
+                if isinstance(kwargs.get("error"), BaseException):
+                    details = {**kwargs, "error": error}
                 event = ProcessingEvent(
                     event_type=event_name,
                     file_path=kwargs.get("file_path"),
                     doc_id=kwargs.get("doc_id"),
                     stage=kwargs.get("stage"),
-                    details=kwargs,
+                    details=details,
                     duration_seconds=kwargs.get("duration_seconds"),
-                    error=str(kwargs["error"]) if "error" in kwargs else None,
+                    error=error,
                 )
                 self._event_log.append(event)
 

@@ -2,7 +2,11 @@
 
 import re
 
-_HTML_COMMENT_RE = re.compile(r"<!--.*?(?:-->|\Z)", re.DOTALL)
+# Consume start tags whole so a literal <!-- inside a quoted attribute
+# cannot turn the rest of the table into a comment.
+_HTML_TAG_OR_COMMENT_RE = re.compile(
+    r"""<[a-zA-Z](?:[^<>"']|"[^"]*"|'[^']*')*>|<!--.*?(?:-->|\Z)""", re.DOTALL
+)
 _TABLE_OPEN_RE = re.compile(r"<table(?=[\s>/])", re.IGNORECASE)
 _TR_RE = re.compile(r"<tr(?=[\s>/])[^>]*>.*?</tr\s*>", re.IGNORECASE | re.DOTALL)
 _THEAD_RE = re.compile(
@@ -69,12 +73,26 @@ def _html_header_row_count(body, rows):
     return max(1, header_count)
 
 
+def strip_html_comments(body: str) -> str:
+    """Remove comments before matching HTML rows or table boundaries."""
+    if "<!--" not in body:
+        return body
+    return _HTML_TAG_OR_COMMENT_RE.sub(
+        lambda match: "" if match[0].startswith("<!--") else match[0], body
+    )
+
+
 def truncate_table(body, budget, count_tokens):
     if budget <= 0 or count_tokens(body) <= budget:
         return body
+    # Padding around a pipe table is neither its header nor a data row.
+    # Keep the original whitespace for plain text and under-budget inputs.
+    stripped = body.strip(" \t\r\n")
+    if stripped.startswith("|") and stripped.endswith("|"):
+        body = stripped
     # A commented-out row would become visible when rebuilt without its
     # surrounding comment. Ignore it before counting tables or finding rows.
-    html = _HTML_COMMENT_RE.sub("", body) if "<!--" in body else body
+    html = strip_html_comments(body)
 
     # Markdown ends rows only at CR/LF. splitlines() also cuts cells at U+2028.
     # Detect Markdown pipe tables before scanning for <table> tags so cells
@@ -101,7 +119,6 @@ def truncate_table(body, budget, count_tokens):
             return header + "\n" + "\n".join(data[:n]) + marker
 
         return _fit_rows(data, render, budget, count_tokens)
-
     table_tags = _TABLE_OPEN_RE.findall(html)
     if table_tags:
         if len(table_tags) != 1:

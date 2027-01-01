@@ -1,5 +1,7 @@
 """Tests for the VideoModalProcessor."""
 
+import asyncio
+import threading
 from dataclasses import dataclass
 from unittest.mock import AsyncMock, MagicMock
 
@@ -32,6 +34,100 @@ class _FakeLightRAG:
     tokenizer: object = None
     chunk_token_size: int = 1200
     max_parallel_insert: int = 2
+
+
+@pytest.mark.parametrize("operation", ["get", "set", "read", "duration"])
+def test_video_capture_released_on_decoder_error(monkeypatch, operation):
+    processor = VideoModalProcessor(
+        lightrag=_FakeLightRAG(), modal_caption_func=AsyncMock()
+    )
+    cv2 = MagicMock()
+    cap = cv2.VideoCapture.return_value
+    cap.get.return_value = 30
+    monkeypatch.setattr("raganything.modalprocessors_video._load_cv2", lambda: cv2)
+
+    if operation == "duration":
+        import sys
+
+        scenedetect = MagicMock()
+        scenedetect.detect.return_value = []
+        monkeypatch.setitem(sys.modules, "scenedetect", scenedetect)
+        cap.get.side_effect = RuntimeError("decoder failed")
+    else:
+        getattr(cap, operation).side_effect = RuntimeError("decoder failed")
+
+    with pytest.raises(RuntimeError, match="decoder failed"):
+        if operation == "duration":
+            processor._detect_scenes("video.mp4")
+        else:
+            processor._extract_frame_at("video.mp4", 1.0)
+    cap.release.assert_called_once_with()
+
+
+@pytest.mark.parametrize("raises", [False, True])
+def test_failed_frame_write_removes_temporary_file(monkeypatch, tmp_path, raises):
+    processor = VideoModalProcessor(
+        lightrag=_FakeLightRAG(), modal_caption_func=AsyncMock()
+    )
+    cv2 = MagicMock()
+    cap = cv2.VideoCapture.return_value
+    cap.get.return_value = 30
+    cap.read.return_value = (True, object())
+    cv2.imwrite.return_value = False
+    if raises:
+        cv2.imwrite.side_effect = RuntimeError("encoding failed")
+    monkeypatch.setattr("raganything.modalprocessors_video._load_cv2", lambda: cv2)
+    monkeypatch.setattr("tempfile.tempdir", str(tmp_path))
+
+    if raises:
+        with pytest.raises(RuntimeError, match="encoding failed"):
+            processor._extract_frame_at("video.mp4", 1.0)
+    else:
+        assert processor._extract_frame_at("video.mp4", 1.0) is None
+    cap.release.assert_called_once()
+    assert not list(tmp_path.glob("raganything_vframe_*"))
+
+
+@pytest.mark.parametrize("kind", ["frame", "audio"])
+def test_cancelled_extraction_discards_late_file(tmp_path, kind):
+    processor = VideoModalProcessor(
+        lightrag=_FakeLightRAG(), modal_caption_func=AsyncMock()
+    )
+    output = tmp_path / ("frame.jpg" if kind == "frame" else "audio.wav")
+    release = threading.Event()
+    written = threading.Event()
+
+    async def cancel_during_extraction():
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+
+        def extract(*args):
+            loop.call_soon_threadsafe(started.set)
+            assert release.wait(10)
+            output.write_bytes(b"media")
+            written.set()
+            return str(output)
+
+        if kind == "frame":
+            processor._extract_frame_at = extract
+            work = processor._describe_scenes("video.mp4", [(0, 1)])
+        else:
+            processor._extract_audio_track = extract
+            work = processor._transcribe_audio_track("video.mp4")
+
+        task = asyncio.create_task(work)
+        try:
+            await asyncio.wait_for(started.wait(), 5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 5)
+        finally:
+            release.set()
+
+    # asyncio.run joins the default executor, including the cancelled call's worker.
+    asyncio.run(cancel_during_extraction())
+    assert written.is_set()
+    assert not output.exists()
 
 
 class TestIsVideoFile:
@@ -526,6 +622,42 @@ class TestVideoChunkSections:
         for segment in transcript:
             assert combined.count(segment["text"]) == 1
         processor.modal_caption_func.assert_not_awaited()
+
+    async def test_contiguous_audio_only_segments_stay_separate_and_split_by_tokens(
+        self, tmp_path
+    ):
+        processor = VideoModalProcessor(
+            lightrag=_FakeLightRAG(chunk_token_size=20),
+            modal_caption_func=AsyncMock(),
+        )
+        processor._detect_scenes = MagicMock(return_value=[])
+        processor._describe_scenes = AsyncMock(return_value=[])
+        # Whisper emits back-to-back segments where segment[i]["end"] == segment[i+1]["start"].
+        transcript = [
+            {"start": 0.0, "end": 10.0, "text": "A" * 60},
+            {"start": 10.0, "end": 20.0, "text": "B" * 60},
+            {"start": 20.0, "end": 30.0, "text": "C" * 60},
+        ]
+        processor._transcribe_audio_track = AsyncMock(return_value=transcript)
+        video = tmp_path / "contiguous.mp4"
+        video.write_bytes(b"")
+
+        sections = await processor.generate_chunk_sections(
+            {"video_path": str(video)}, "video"
+        )
+
+        assert len(sections) == 3
+        for part, (section, segment) in enumerate(zip(sections, transcript), start=1):
+            assert section["window_meta"] == {
+                "start": segment["start"],
+                "end": segment["end"],
+                "part": part,
+                "total": 3,
+            }
+            assert segment["text"] in section["description"]
+        assert "[0:00-0:10]" in sections[0]["description"]
+        assert "[0:10-0:20]" in sections[1]["description"]
+        assert "[0:20-0:30]" in sections[2]["description"]
 
 
 @pytest.mark.asyncio

@@ -28,6 +28,7 @@ from raganything.modal_ownership import (
 )
 from raganything.prompt import PROMPTS
 from raganything.utils import (
+    caption_lines,
     format_table_body,
     get_equation_text_and_format,
     get_processor_for_type,
@@ -36,6 +37,25 @@ from raganything.utils import (
     normalize_caption_list,
     table_image_paths,
 )
+
+
+class _ChunkLinkError(RuntimeError):
+    """Chunks were stored, but their document index could not be saved."""
+
+    def __init__(self, doc_id, chunk_ids, error):
+        super().__init__(f"Failed to register multimodal chunks for {doc_id}: {error}")
+        self.chunk_ids = chunk_ids
+
+
+def _merge_chunk_links(
+    record: dict[str, Any], chunk_ids: list[str]
+) -> tuple[list[str], int] | None:
+    existing = record.get("chunks_list") or []
+    listed = set(existing)
+    added = [cid for cid in dict.fromkeys(chunk_ids) if cid not in listed]
+    if not added:
+        return None
+    return existing + added, (record.get("chunks_count") or 0) + len(added)
 
 
 class MultimodalIngestMixin:
@@ -69,7 +89,7 @@ class MultimodalIngestMixin:
                 doc_id=doc_id,
             )
 
-        init_result = await self._ensure_lightrag_initialized()
+        init_result = await self._ensure_lightrag_initialized(require_parser=False)
         if not init_result or not init_result.get("success"):
             self.logger.error(
                 "LightRAG initialization failed; skipping multimodal processing"
@@ -83,33 +103,29 @@ class MultimodalIngestMixin:
         else:
             try:
                 existing_doc_status = await self.lightrag.doc_status.get_by_id(doc_id)
-                if existing_doc_status:
-                    multimodal_processed = await self._get_multimodal_processed_flag(
+                multimodal_processed = (
+                    existing_doc_status
+                    and await self._get_multimodal_processed_flag(
                         doc_id, existing_doc_status
                     )
-
-                    if multimodal_processed:
-                        self.logger.info(
-                            f"Document {doc_id} multimodal content is already processed"
-                        )
-                        if existing_doc_status.get("status") == DocStatus.HANDLING:
-                            self._begin_document_commit()
-                            await self._mark_multimodal_processing_complete(doc_id)
-                        return
-
-                    doc_status = existing_doc_status.get("status", "")
-                    if doc_status == DocStatus.PROCESSED and not multimodal_processed:
-                        self.logger.info(
-                            f"Document {doc_id} text processing is complete, but multimodal content still needs processing"
-                        )
-                    elif doc_status == DocStatus.PROCESSED and multimodal_processed:
-                        self.logger.info(
-                            f"Document {doc_id} is fully processed (text + multimodal)"
-                        )
-                        return
-
+                )
             except Exception as e:
                 self.logger.debug(f"Error checking document status for {doc_id}: {e}")
+            else:
+                if multimodal_processed:
+                    self.logger.info(
+                        f"Document {doc_id} multimodal content is already processed"
+                    )
+                    if existing_doc_status.get("status") == DocStatus.HANDLING:
+                        await self._commit_document(doc_id)
+                    return
+                if (
+                    existing_doc_status
+                    and existing_doc_status.get("status") == DocStatus.PROCESSED
+                ):
+                    self.logger.info(
+                        f"Document {doc_id} text processing is complete, but multimodal content still needs processing"
+                    )
 
         log_message = "Starting multimodal content processing..."
         self.logger.info(log_message)
@@ -122,30 +138,9 @@ class MultimodalIngestMixin:
             await self._process_multimodal_content_batch_type_aware(
                 multimodal_items=multimodal_items, file_path=file_path, doc_id=doc_id
             )
-
-            self._begin_document_commit()
-            await self._mark_multimodal_processing_complete(doc_id)
-
-            log_message = "Multimodal content processing complete"
-            self.logger.info(log_message)
-            if pipeline_status_lock and pipeline_status:
-                async with pipeline_status_lock:
-                    pipeline_status["latest_message"] = log_message
-                    pipeline_status["history_messages"].append(log_message)
-
-            if callback_manager is not None:
-                duration = time.time() - mm_start_time
-                callback_manager.dispatch(
-                    "on_multimodal_complete",
-                    file_path=file_path,
-                    processed_count=len(multimodal_items),
-                    duration_seconds=duration,
-                    doc_id=doc_id,
-                )
-
         except DocumentCancelledError:
             raise
-        except ModalCaptionError as error:
+        except (ModalCaptionError, _ChunkLinkError) as error:
             await self._mark_multimodal_failed(doc_id, file_path, error)
             raise
         except Exception as e:
@@ -169,15 +164,54 @@ class MultimodalIngestMixin:
             finally:
                 skip_kg_for.reset(token)
 
-            self._begin_document_commit()
-            await self._mark_multimodal_processing_complete(doc_id)
+        # Vector-only inserts skip the graph merge and its _insert_done().
+        # Flush both chunk stores outside the batch fallback so a failed save
+        # cannot rerun captions or publish a completed document.
+        if await is_vector_only(self.lightrag, doc_id):
+            try:
+                for storage in (self.lightrag.text_chunks, self.lightrag.chunks_vdb):
+                    if await storage.index_done_callback() is False:
+                        raise RuntimeError(
+                            f"Failed to persist vector-only chunks for {doc_id} "
+                            f"in {storage.namespace}"
+                        )
+            except Exception as error:
+                await self._mark_multimodal_failed(doc_id, file_path, error)
+                raise
+
+        await self._commit_document(doc_id)
+
+        log_message = "Multimodal content processing complete"
+        self.logger.info(log_message)
+        if pipeline_status_lock and pipeline_status:
+            async with pipeline_status_lock:
+                pipeline_status["latest_message"] = log_message
+                pipeline_status["history_messages"].append(log_message)
+
+        if callback_manager is not None:
+            callback_manager.dispatch(
+                "on_multimodal_complete",
+                file_path=file_path,
+                processed_count=len(multimodal_items),
+                duration_seconds=time.time() - mm_start_time,
+                doc_id=doc_id,
+            )
 
     async def _mark_multimodal_failed(self, doc_id, file_path, error):
+        ingestion = self._current_ingestion(doc_id)
+        if ingestion is not None and await ingestion.wanted_elsewhere():
+            return
         current = await self.lightrag.doc_status.get_by_id(doc_id)
         updates = {
             "status": DocStatus.FAILED,
             "error_msg": str(error),
         }
+        if isinstance(error, _ChunkLinkError):
+            # Keep the stored IDs available for deletion even if a retry
+            # generates a different caption and therefore a different ID.
+            merged = _merge_chunk_links(current or {}, error.chunk_ids)
+            if merged:
+                updates["chunks_list"], updates["chunks_count"] = merged
         if current and "multimodal_processed" in current:
             updates["multimodal_processed"] = False
         await self._upsert_doc_status(doc_id, file_path, **updates)
@@ -307,8 +341,6 @@ class MultimodalIngestMixin:
             ) from first_error
 
         self.logger.info("Individual multimodal content processing complete")
-        self._begin_document_commit()
-        await self._mark_multimodal_processing_complete(doc_id)
 
     def _modal_description_only_text(self, data: dict[str, Any]) -> str:
         """Build compact KG-extraction text for one multimodal item."""
@@ -353,6 +385,8 @@ class MultimodalIngestMixin:
             equation_text, equation_format = get_equation_text_and_format(original_item)
             if equation_text:
                 extra_bits.append(f"Equation ({equation_format}): {equation_text}")
+        else:
+            extra_bits.append(caption_lines(original_item, content_type).strip())
 
         parts = [" ".join(header_bits)]
         parts.extend(extra_bits)
@@ -424,28 +458,32 @@ class MultimodalIngestMixin:
             None,
         )
 
-        packs: list[list[str]] = []
-        current: list[str] = []
-        current_tokens = 0
+        texts = [
+            text
+            for data in multimodal_data_list
+            if (text := self._modal_description_only_text(data))
+        ]
+        # Estimate each boundary without re-tokenizing a growing pack on every item.
+        sizes = [self._count_tokens_for_extraction(text) for text in texts]
+        packs: list[tuple[str, int]] = []
+        start = 0
+        while start < len(texts):
+            end = start + 1
+            estimate = sizes[start]
+            while end < len(texts) and estimate + sizes[end] <= budget:
+                estimate += sizes[end]
+                end += 1
 
-        for data in multimodal_data_list:
-            text = self._modal_description_only_text(data)
-            if not text:
-                continue
-            tokens = self._count_tokens_for_extraction(text)
-            if current and current_tokens + tokens > budget:
-                packs.append(current)
-                current = []
-                current_tokens = 0
-            current.append(text)
-            current_tokens += tokens
-            if current_tokens >= budget and len(current) == 1:
-                packs.append(current)
-                current = []
-                current_tokens = 0
-
-        if current:
-            packs.append(current)
+            # Separators and token boundaries change the count. Carry whole
+            # captions forward until the pack fits, keeping single items intact.
+            while True:
+                content = "\n\n".join(texts[start:end])
+                tokens = self._count_tokens_for_extraction(content)
+                if tokens <= budget or end == start + 1:
+                    break
+                end -= 1
+            packs.append((content, tokens))
+            start = end
 
         extraction_chunks = {}
         try:
@@ -456,15 +494,14 @@ class MultimodalIngestMixin:
         except ValueError:
             base_order = 0
 
-        for pack_index, parts in enumerate(packs):
-            packed_content = "\n\n".join(parts)
+        for pack_index, (packed_content, tokens) in enumerate(packs):
             chunk_id = compute_mdhash_id(
                 f"modal-pack:{doc_id}:{pack_index}:{packed_content}",
                 prefix="chunk-",
             )
             extraction_chunks[chunk_id] = {
                 "content": packed_content,
-                "tokens": self._count_tokens_for_extraction(packed_content),
+                "tokens": tokens,
                 "full_doc_id": doc_id,
                 "chunk_order_index": base_order + pack_index,
                 "file_path": file_ref,
@@ -599,6 +636,7 @@ class MultimodalIngestMixin:
                 formatted = (
                     f"[Audio Content]{part}\n"
                     f"Source: {audio_path}\n"
+                    f"{caption_lines(original_item, content_type)}"
                     f"Transcription:\n{description}"
                 )
 
@@ -611,11 +649,16 @@ class MultimodalIngestMixin:
                 formatted = (
                     f"[Video Content]{part}\n"
                     f"Source: {video_path}\n"
+                    f"{caption_lines(original_item, content_type)}"
                     f"Analysis:\n{description}"
                 )
 
             else:
                 content = str(original_item.get("content", original_item))
+                captions = caption_lines(original_item, content_type).strip()
+                # Without "content" the whole item is stored, captions included
+                if captions and "content" in original_item:
+                    content = f"{content}\n{captions}"
 
                 formatted = templates["generic_chunk"].format(
                     content_type=content_type.title(),
@@ -846,43 +889,33 @@ class MultimodalIngestMixin:
                 )
                 return
 
-            existing_chunks_list = current_doc_status.get("chunks_list", [])
-            existing_chunks_count = current_doc_status.get("chunks_count", 0)
-
-            already_listed = set(existing_chunks_list)
-            new_chunk_ids = []
-            for cid in chunk_ids:
-                if cid not in already_listed:
-                    already_listed.add(cid)
-                    new_chunk_ids.append(cid)
-
-            if not new_chunk_ids:
+            merged = _merge_chunk_links(current_doc_status, chunk_ids)
+            if not merged:
                 self.logger.debug(
                     f"All {len(chunk_ids)} multimodal chunks already listed "
                     f"in doc_status for {doc_id}"
                 )
                 return
 
-            updated_chunks_list = existing_chunks_list + new_chunk_ids
-            updated_chunks_count = existing_chunks_count + len(new_chunk_ids)
-
+            updated_chunks_list, updated_chunks_count = merged
             sanitized_status = self._sanitize_doc_status_record(
                 {
                     **current_doc_status,
                     "chunks_list": updated_chunks_list,
                     "chunks_count": updated_chunks_count,
-                    "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S+00:00"),
+                    "updated_at": self._current_doc_status_timestamp(),
                 }
             )
             await self.lightrag.doc_status.upsert({doc_id: sanitized_status})
-            await self.lightrag.doc_status.index_done_callback()
+            if await self.lightrag.doc_status.index_done_callback() is False:
+                raise RuntimeError("doc_status save failed")
 
             self.logger.info(
-                f"Updated doc_status: added {len(new_chunk_ids)} multimodal chunks to standard chunks_list "
+                f"Updated multimodal chunk links for {doc_id} "
                 f"(total chunks: {updated_chunks_count})"
             )
 
+        except DocumentCancelledError:
+            raise
         except Exception as e:
-            self.logger.warning(
-                f"Error updating doc_status with multimodal chunks: {e}"
-            )
+            raise _ChunkLinkError(doc_id, chunk_ids, e) from e

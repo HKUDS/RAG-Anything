@@ -25,6 +25,7 @@ from raganything.document_controls import (
 from raganything.parse_options import (
     PARSER_CACHE_KWARGS as _PARSER_CACHE_KWARGS,  # noqa: F401
 )
+from raganything.parse_options import apply_mineru_config_defaults
 from raganything.parser import (
     HTML_FILE_EXTENSIONS,
     MineruExecutionError,
@@ -94,14 +95,7 @@ class ProcessorMixin(
         if display_stats is None:
             display_stats = self.config.display_content_stats
 
-        # Populate parser/backend options from config if not explicitly overridden
-        if self.config.parser == "mineru":
-            if "backend" not in kwargs and getattr(self.config, "mineru_backend", None):
-                kwargs["backend"] = self.config.mineru_backend
-            if "vlm_url" not in kwargs and getattr(self.config, "mineru_vlm_url", None):
-                kwargs["vlm_url"] = self.config.mineru_vlm_url
-            if "source" not in kwargs and getattr(self.config, "mineru_source", None):
-                kwargs["source"] = self.config.mineru_source
+        apply_mineru_config_defaults(self.config, kwargs)
 
         self.logger.info(f"Starting document parsing: {file_path}")
 
@@ -521,15 +515,14 @@ class ProcessorMixin(
             else:
                 # If no multimodal content, mark multimodal processing as complete
                 # This ensures the document status properly reflects completion of all processing
-                self._begin_document_commit()
-                await self._mark_multimodal_processing_complete(doc_id)
+                await self._commit_document(doc_id)
                 self.logger.debug(
                     f"No multimodal content found in document {doc_id}, "
                     "marked multimodal processing as complete",
                 )
             self._raise_if_cancelled(doc_id, file_name)
 
-        except Exception as exc:
+        except (Exception, asyncio.CancelledError) as exc:
             original_exc = exc
             exc = await ingestion.failed(exc, doc_id, file_name)
             if callback_manager is not None:
@@ -585,13 +578,31 @@ class ProcessorMixin(
             **kwargs: Additional parameters for parser (e.g., lang, device,
                 start_page, end_page, formula, table, backend, source,
                 include_layout_blocks)
+
+        Returns:
+            False for a known failure, True for a successful or queued submission.
+            This method does not wait for a busy LightRAG pipeline.
         """
         # Use full path or basename based on config
         file_name = self._get_file_reference(file_path)
         doc_pre_id = f"doc-pre-{file_name}"
         pipeline_status = None
         pipeline_status_lock = None
-        current_doc_status = {}  # initialised here so the except block can always unpack it
+        pipeline_message = f"RAGAnything processing failed for {file_name}"
+        current_doc_status = {}
+
+        def is_tracked_document(record: dict[str, Any] | None) -> bool:
+            # An explicit ID can coincide with the bookkeeping key. Once
+            # LightRAG owns it, overwriting FAILED would prevent a retry.
+            return doc_id == doc_pre_id and bool(record and record.get("track_id"))
+
+        async def update_placeholder(status: DocStatus, error_msg: str = "") -> None:
+            if is_tracked_document(current_doc_status):
+                return
+            payload = {**current_doc_status, "status": status, "error_msg": error_msg}
+            payload.pop("content", None)
+            payload.pop("multimodal_content", None)
+            await self.lightrag.doc_status.upsert({doc_pre_id: payload})
 
         async def mark_initialization_failed(error_msg: str) -> None:
             """Persist init failures when LightRAG doc_status is already available."""
@@ -606,6 +617,8 @@ class ProcessorMixin(
 
             try:
                 existing_status = await doc_status.get_by_id(doc_pre_id)
+                if is_tracked_document(existing_status):
+                    return
                 failed_status = {
                     "status": DocStatus.FAILED,
                     "error_msg": error_msg,
@@ -615,7 +628,7 @@ class ProcessorMixin(
                     # created_at as a date reject an empty string, and the
                     # rejected upsert is silently dropped (#328).
                     "created_at": self._current_doc_status_timestamp(),
-                    "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S+00:00"),
+                    "updated_at": self._current_doc_status_timestamp(),
                     "file_path": file_name,
                     "metadata": (
                         {"scheme_name": scheme_name} if scheme_name is not None else {}
@@ -626,7 +639,7 @@ class ProcessorMixin(
                         **existing_status,
                         "status": DocStatus.FAILED,
                         "error_msg": error_msg,
-                        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S+00:00"),
+                        "updated_at": self._current_doc_status_timestamp(),
                     }
                     failed_status.pop("content", None)
                     failed_status.pop("multimodal_content", None)
@@ -715,18 +728,7 @@ class ProcessorMixin(
                 pipeline_status.update({"scan_disabled": True})
                 pipeline_status["history_messages"].append("Now is not allowed to scan")
 
-            handling_status = {
-                **current_doc_status,
-                "status": DocStatus.HANDLING,
-                "error_msg": "",
-            }
-            handling_status.pop("content", None)
-            handling_status.pop("multimodal_content", None)
-            await self.lightrag.doc_status.upsert(
-                {
-                    doc_pre_id: handling_status,
-                }
-            )
+            await update_placeholder(DocStatus.HANDLING)
 
             content_list = []
             content_based_doc_id = ""
@@ -755,35 +757,13 @@ class ProcessorMixin(
                     error_message = f"{error_message}\n\n{e.output}"
                 if getattr(e, "hint", None):
                     error_message = f"{error_message}\n\n{e.hint}"
-                failed_status = {
-                    **current_doc_status,
-                    "status": DocStatus.FAILED,
-                    "error_msg": error_message,
-                }
-                failed_status.pop("content", None)
-                failed_status.pop("multimodal_content", None)
-                await self.lightrag.doc_status.upsert(
-                    {
-                        doc_pre_id: failed_status,
-                    }
-                )
+                await update_placeholder(DocStatus.FAILED, error_message)
                 self.logger.info(
                     f"Error processing document {file_path}: MineruExecutionError"
                 )
                 return False
             except Exception as e:
-                failed_status = {
-                    **current_doc_status,
-                    "status": DocStatus.FAILED,
-                    "error_msg": str(e),
-                }
-                failed_status.pop("content", None)
-                failed_status.pop("multimodal_content", None)
-                await self.lightrag.doc_status.upsert(
-                    {
-                        doc_pre_id: failed_status,
-                    }
-                )
+                await update_placeholder(DocStatus.FAILED, str(e))
                 self.logger.info(f"Error processing document {file_path}: {e!s}")
                 return False
 
@@ -838,52 +818,43 @@ class ProcessorMixin(
                     ids=doc_id,
                     scheme_name=scheme_name,
                 )
-                await self._annotate_text_chunk_pages(
-                    doc_id,
-                    track_id,
-                    text_content,
-                    page_intervals,
-                    split_by_character,
-                    split_by_character_only,
-                )
+                # ainsert returns a track ID even when extraction failed. A busy
+                # pipeline can still retry the document, and a duplicate keeps
+                # the original track ID, so neither is a failure of this call.
+                try:
+                    record = await self.lightrag.doc_status.get_by_id(doc_id)
+                except Exception as exc:
+                    self.logger.warning(f"Could not check {doc_id} status: {exc}")
+                    record = None
+                if track_id and record and record.get("track_id") == track_id:
+                    failed = record.get("status") == DocStatus.FAILED
+                    if failed and not pipeline_status.get("busy"):
+                        if doc_id == doc_pre_id:
+                            current_doc_status = record
+                        raise RuntimeError(
+                            record.get("error_msg") or "LightRAG text insertion failed"
+                        )
+                    await self._annotate_text_chunk_pages(
+                        doc_id,
+                        track_id,
+                        text_content,
+                        page_intervals,
+                        split_by_character,
+                        split_by_character_only,
+                        record=record,
+                    )
 
+            pipeline_message = f"RAGAnything processing completed for {file_name}"
             self.logger.info(f"Document {file_path} processing completed successfully")
             return True
 
         except Exception as e:
+            pipeline_message = f"RAGAnything processing failed for {file_name}: {e!s}"
             self.logger.error(f"Error processing document {file_path}: {e!s}")
             self.logger.debug("Exception details:", exc_info=True)
 
-            # Update doc status to Failed
-            await self.lightrag.doc_status.upsert(
-                {
-                    doc_pre_id: {
-                        **current_doc_status,
-                        "status": DocStatus.FAILED,
-                        "error_msg": str(e),
-                    }
-                }
-            )
+            await update_placeholder(DocStatus.FAILED, str(e))
             await self.lightrag.doc_status.index_done_callback()
-
-            # Update pipeline status
-            if pipeline_status_lock and pipeline_status:
-                try:
-                    async with pipeline_status_lock:
-                        pipeline_status.update({"scan_disabled": False})
-                        error_msg = (
-                            f"RAGAnything processing failed for {file_name}: {e!s}"
-                        )
-                        pipeline_status["latest_message"] = error_msg
-                        pipeline_status["history_messages"].append(error_msg)
-                        pipeline_status["history_messages"].append(
-                            "Now is allowed to scan"
-                        )
-                except Exception as pipeline_update_error:
-                    self.logger.error(
-                        f"Failed to update pipeline status: {pipeline_update_error}"
-                    )
-
             return False
 
         finally:
@@ -891,12 +862,8 @@ class ProcessorMixin(
                 try:
                     async with pipeline_status_lock:
                         pipeline_status.update({"scan_disabled": False})
-                        pipeline_status["latest_message"] = (
-                            f"RAGAnything processing completed for {file_name}"
-                        )
-                        pipeline_status["history_messages"].append(
-                            f"RAGAnything processing completed for {file_name}"
-                        )
+                        pipeline_status["latest_message"] = pipeline_message
+                        pipeline_status["history_messages"].append(pipeline_message)
                         pipeline_status["history_messages"].append(
                             "Now is allowed to scan"
                         )
@@ -962,8 +929,8 @@ class ProcessorMixin(
         callback_manager = getattr(self, "callback_manager", None)
         doc_start_time = time.time()
 
-        # Ensure LightRAG is initialized
-        init_result = await self._ensure_lightrag_initialized()
+        # The caller supplied pre-parsed content, so only LightRAG is required.
+        init_result = await self._ensure_lightrag_initialized(require_parser=False)
         if not init_result or not init_result.get("success"):
             raise RuntimeError(
                 f"LightRAG initialization failed: {(init_result or {}).get('error', 'unknown error')}"
@@ -989,12 +956,24 @@ class ProcessorMixin(
             )
 
         file_ref = self._get_file_reference(file_path)
+        stage = "text_insert"
+
+        def report_error(error: BaseException) -> None:
+            if callback_manager is not None:
+                callback_manager.dispatch(
+                    "on_document_error",
+                    file_path=file_path,
+                    doc_id=doc_id,
+                    stage=stage,
+                    error=error,
+                )
 
         async with self._document_scope(
             doc_id,
             file_ref,
             vector_only=extract_knowledge_graph is False,
             file_path=file_path,
+            on_error=report_error,
         ):
             # Display content statistics if requested
             if display_stats:
@@ -1089,6 +1068,7 @@ class ProcessorMixin(
                 # file_ref was resolved before insertion so doc_status can be initialized early
                 pass
 
+            stage = "multimodal"
             self._raise_if_cancelled(doc_id, file_ref)
 
             # Step 3: Process multimodal content (using specialized processors)
@@ -1102,8 +1082,7 @@ class ProcessorMixin(
             else:
                 # If no multimodal content, mark multimodal processing as complete
                 # This ensures the document status properly reflects completion of all processing
-                self._begin_document_commit()
-                await self._mark_multimodal_processing_complete(doc_id)
+                await self._commit_document(doc_id)
                 self.logger.debug(
                     f"No multimodal content found in document {doc_id}, marked multimodal processing as complete"
                 )
@@ -1267,7 +1246,9 @@ class ProcessorMixin(
             force_multimodal_reprocess: If True, re-process multimodal items.
             include_layout_blocks: If True, keep v2 headers/footers.
             concurrency: Number of concurrent document ingestion tasks (default: 1).
-            continue_on_error: If True, log errors and continue batch on individual failures.
+            continue_on_error: If True, log errors and continue after individual failures.
+                Otherwise, stop starting imports after the first failure, let in-progress
+                imports finish, and raise the first error.
             **kwargs: Extra parameters passed to process_preprocessed_output.
 
         Returns:
@@ -1294,11 +1275,14 @@ class ProcessorMixin(
         if not doc_dirs:
             return []
 
-        results: list[tuple[str, tuple[list[dict[str, Any]], str]]] = []
+        first_error: Exception | None = None
         semaphore = asyncio.Semaphore(max(1, concurrency))
 
         async def _process_one(doc_dir: Path):
+            nonlocal first_error
             async with semaphore:
+                if first_error is not None:
+                    return None
                 self.logger.info(f"Ingesting preprocessed directory: {doc_dir.name}")
                 try:
                     res = await self.process_preprocessed_output(
@@ -1311,28 +1295,27 @@ class ProcessorMixin(
                         include_layout_blocks=include_layout_blocks,
                         **kwargs,
                     )
-                    return doc_dir.name, res, None
+                    return doc_dir.name, res
                 except Exception as exc:
                     self.logger.error(
                         f"Failed ingesting preprocessed directory {doc_dir.name}: {exc}"
                     )
-                    if not continue_on_error:
-                        raise
-                    return doc_dir.name, None, exc
+                    if not continue_on_error and first_error is None:
+                        first_error = exc
+                    return None
 
         if concurrency > 1 and len(doc_dirs) > 1:
-            tasks = [_process_one(d) for d in doc_dirs]
-            batch_outcomes = await asyncio.gather(*tasks, return_exceptions=False)
-            for folder_name, res, _err in batch_outcomes:
-                if res is not None:
-                    results.append((folder_name, res))
+            batch_outcomes = await asyncio.gather(*(_process_one(d) for d in doc_dirs))
         else:
+            batch_outcomes = []
             for doc_dir in doc_dirs:
-                folder_name, res, _err = await _process_one(doc_dir)
-                if res is not None:
-                    results.append((folder_name, res))
+                batch_outcomes.append(await _process_one(doc_dir))
+                if first_error is not None:
+                    break
 
-        return results
+        if first_error is not None:
+            raise first_error
+        return [outcome for outcome in batch_outcomes if outcome is not None]
 
     async def _process_multimodal_content_batch_type_aware(
         self, multimodal_items: list[dict[str, Any]], file_path: str, doc_id: str

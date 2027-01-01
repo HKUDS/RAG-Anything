@@ -260,11 +260,38 @@ class TestGroupSegmentsByTokens:
         windows = processor._group_segments_by_tokens(segs)
         assert len(windows) == 4  # each segment lands in its own window
 
-    def test_oversized_single_segment_is_its_own_window(self):
+    def test_oversized_single_segment_is_split_within_its_time_range(self):
+        # No tokenizer -> ~len/4 tokens, so 400 chars are ~100 tokens.
         processor = self._processor(chunk_token_size=10)
         segs = [{"start": 0, "end": 5, "text": "x" * 400}]
         windows = processor._group_segments_by_tokens(segs)
-        assert len(windows) == 1
+        assert len(windows) == 10
+        pieces = [seg for window in windows for seg in window]
+        assert "".join(seg["text"] for seg in pieces) == "x" * 400
+        assert all((seg["start"], seg["end"]) == (0, 5) for seg in pieces)
+        assert all(processor._count_tokens(seg["text"]) <= 10 for seg in pieces)
+
+    def test_oversized_segment_is_cut_between_words(self):
+        processor = self._processor(chunk_token_size=50)
+        words = [f"word{i:03d}" for i in range(300)]
+        segs = [{"start": 0, "end": 0, "text": " ".join(words)}]
+        windows = processor._group_segments_by_tokens(segs)
+        assert len(windows) > 1
+        texts = [seg["text"] for window in windows for seg in window]
+        assert all(processor._count_tokens(text) <= 50 for text in texts)
+        # Every word survives, whole and in order.
+        assert " ".join(texts).split() == words
+
+    def test_oversized_cjk_segment_without_spaces_is_split(self):
+        processor = self._processor(chunk_token_size=20)
+        text = "季度收入增长了百分之二十三" * 40
+        windows = processor._group_segments_by_tokens(
+            [{"start": 3, "end": 9, "text": text}]
+        )
+        texts = [seg["text"] for window in windows for seg in window]
+        assert len(texts) > 1
+        assert "".join(texts) == text
+        assert all(processor._count_tokens(t) <= 20 for t in texts)
 
 
 @pytest.mark.asyncio
@@ -310,6 +337,49 @@ class TestAudioChunkSections:
             "audio_meeting_part2",
             "audio_meeting_part3",
         ]
+
+
+class _WordTokenizer:
+    """One token per whitespace-separated word."""
+
+    def encode(self, text):
+        return text.split()
+
+    def decode(self, tokens):
+        return " ".join(tokens)
+
+
+@pytest.mark.asyncio
+async def test_plain_text_transcript_is_split_into_budgeted_sections(tmp_path):
+    """A custom ASR function may return the whole transcript as a string.
+
+    It reaches the grouping as one segment covering the recording; it must
+    still be split so no chunk exceeds LightRAG's chunk_token_size.
+    """
+    audio = tmp_path / "earnings_call.mp3"
+    audio.write_bytes(b"fake audio")
+    sentences = [f"Sentence {i} discusses quarterly revenue." for i in range(600)]
+    transcript = " ".join(sentences)  # 3000 words
+
+    processor = AudioModalProcessor(
+        lightrag=_FakeLightRAG(tokenizer=_WordTokenizer(), chunk_token_size=200),
+        modal_caption_func=AsyncMock(),
+        asr_func=lambda audio_path: transcript,
+    )
+    sections = await processor.generate_chunk_sections(
+        {"audio_path": str(audio)}, "audio"
+    )
+
+    assert len(sections) >= 15
+    tokenizer = _WordTokenizer()
+    for section in sections:
+        # Plus one token for the "[0:00-0:00]" timestamp prefix.
+        assert len(tokenizer.encode(section["description"])) <= 200 + 1
+    assert [s["window_meta"]["part"] for s in sections] == list(
+        range(1, len(sections) + 1)
+    )
+    spoken = " ".join(s["description"].removeprefix("[0:00-0:00] ") for s in sections)
+    assert spoken.split() == transcript.split()
 
 
 class TestAudioDepsAvailable:
@@ -527,6 +597,23 @@ class TestASRArchitectureModes:
             {"start": 0.0, "end": 0.0, "text": "Direct string transcript"}
         ]
 
+    @pytest.mark.parametrize("as_object", [False, True])
+    def test_custom_mode_single_timed_segment(self, tmp_path, as_object):
+        from types import SimpleNamespace
+
+        audio = tmp_path / "single.wav"
+        audio.write_bytes(b"wav")
+        item = {"start": 2.5, "end": 4.0, "text": "  Only utterance  "}
+        result = SimpleNamespace(**item) if as_object else item
+        processor = AudioModalProcessor(
+            lightrag=_FakeLightRAG(),
+            modal_caption_func=AsyncMock(),
+            asr_func=lambda path: result,
+        )
+        assert processor.transcribe(str(audio)) == [
+            {"start": 2.5, "end": 4.0, "text": "Only utterance"}
+        ]
+
     @pytest.mark.asyncio
     async def test_custom_mode_async_callable_end_to_end(self, tmp_path):
         audio_path = tmp_path / "async_call.mp3"
@@ -594,7 +681,34 @@ class TestASRArchitectureModes:
 
 
 @pytest.mark.asyncio
-async def test_custom_async_asr_keeps_the_callers_event_loop(tmp_path):
+async def test_lazy_custom_asr_segments_stay_on_the_callback_thread(tmp_path):
+    from threading import get_ident
+
+    audio = tmp_path / "speech.wav"
+    audio.write_bytes(b"RIFF")
+    threads = []
+
+    def segments():
+        threads.append(get_ident())
+        yield {"start": 1, "end": 2, "text": " Lazy transcript. "}
+
+    def asr(path, **kwargs):
+        threads.append(get_ident())
+        return segments()
+
+    processor = AudioModalProcessor(
+        lightrag=MagicMock(), modal_caption_func=None, asr_func=asr
+    )
+    result = await processor.atranscribe(str(audio))
+
+    assert threads[0] != get_ident()
+    assert threads[1] == threads[0]
+    assert result == [{"start": 1, "end": 2, "text": "Lazy transcript."}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wrapped", [False, True])
+async def test_custom_async_asr_keeps_the_callers_event_loop(tmp_path, wrapped):
     import asyncio
 
     audio = tmp_path / "speech.wav"
@@ -607,12 +721,50 @@ async def test_custom_async_asr_keeps_the_callers_event_loop(tmp_path):
         await asyncio.sleep(0)
         return [{"start": 0, "end": 1, "text": "Revenue is 42."}]
 
+    def wrapper(path, **kwargs):
+        return asr(path, **kwargs)
+
     processor = AudioModalProcessor(
-        lightrag=MagicMock(), modal_caption_func=None, asr_func=asr
+        lightrag=MagicMock(),
+        modal_caption_func=None,
+        asr_func=wrapper if wrapped else asr,
     )
     segments = await processor.atranscribe(str(audio))
     assert observed == [loop]
     assert segments[0]["text"] == "Revenue is 42."
+
+
+@pytest.mark.parametrize(
+    "name,sent",
+    [
+        ('Interview "final".mp3', "Interview %22final%22.mp3"),
+        ("two\r\nlines.mp3", "two%0D%0Alines.mp3"),
+        ("100% done\\take.mp3", "100% done\\take.mp3"),
+        ("Встреча.mp3", "Встреча.mp3"),
+    ],
+)
+def test_online_asr_escapes_filename_in_multipart_header(name, sent):
+    processor = AudioModalProcessor(
+        lightrag=MagicMock(),
+        modal_caption_func=None,
+        asr_mode="online",
+        asr_api_key="test-only-placeholder",
+    )
+    body, _ = processor._build_multipart_form_data(
+        fields={"model": "whisper-1"},
+        file_field="file",
+        filename=name,
+        file_bytes=b'raw "audio"\r\n',
+        content_type="audio/mpeg",
+    )
+
+    _, _, file_part = body.partition(b'name="model"\r\n\r\nwhisper-1\r\n')
+    boundary, headers, *_ = file_part.split(b"\r\n")
+    assert headers.decode() == (
+        f'Content-Disposition: form-data; name="file"; filename="{sent}"'
+    )
+    # Only the header is escaped; the audio bytes are sent as they are.
+    assert file_part.endswith(b'\r\n\r\nraw "audio"\r\n\r\n' + boundary + b"--\r\n")
 
 
 def test_online_asr_uses_real_http_and_rejects_html(tmp_path):

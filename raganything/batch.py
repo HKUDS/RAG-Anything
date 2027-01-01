@@ -10,9 +10,11 @@ from pathlib import Path
 from typing import List, Dict, Any, Optional, TYPE_CHECKING
 import time
 
+from .batch_inputs import iter_batch_candidates
 from .batch_parser import BatchParser, BatchProcessingResult
 from .base import DocStatus
 from .document_controls import DocumentCancelledError
+from .parse_options import apply_mineru_config_defaults
 
 if TYPE_CHECKING:
     from .config import RAGAnythingConfig
@@ -97,9 +99,8 @@ class BatchMixin:
             ext.lower() if ext.startswith(".") else f".{ext.lower()}"
             for ext in file_extensions
         }
-        candidates = (
-            folder_path_obj.rglob("*") if recursive else folder_path_obj.glob("*")
-        )
+        output_path = Path(output_dir)
+        candidates = iter_batch_candidates(folder_path_obj, recursive, output_path)
         files_to_process = [
             path
             for path in candidates
@@ -115,7 +116,6 @@ class BatchMixin:
         )
 
         # Create output directory if it doesn't exist
-        output_path = Path(output_dir)
         output_path.mkdir(parents=True, exist_ok=True)
 
         # Process files with controlled concurrency
@@ -127,22 +127,14 @@ class BatchMixin:
                 return str(file_path.relative_to(folder_path_obj))
             return self._get_file_reference(str(file_path))
 
-        # Register queued files so ``cancel_document`` reaches them; a failed
-        # initialization is reported per file by the workers below, as before.
-        try:
-            init_result = await self._ensure_lightrag_initialized()
-        except Exception:
-            init_result = {"success": False}
-        lightrag = getattr(self, "lightrag", None)
-        queued = []
-        if lightrag is not None and (
-            not isinstance(init_result, dict) or init_result.get("success", True)
-        ):
+        # Initialization succeeded above. Register waiting files for cancel_document.
+        queued = {}
+        if getattr(self, "lightrag", None) is not None:
             for file_path in files_to_process:
                 slot = self._ingestion(queued=True)
                 slot.add(file_key(file_path))
                 slot.add_path(file_path)
-                queued.append(slot)
+                queued[file_path] = slot
 
         async def process_single_file(file_path: Path):
             async with semaphore:
@@ -177,6 +169,10 @@ class BatchMixin:
                 except Exception as e:
                     self.logger.error(f"Failed to process {file_path}: {str(e)}")
                     return False, str(file_path), str(e)
+                finally:
+                    # A new submission must not inherit this file's cancellation.
+                    if slot := queued.pop(file_path, None):
+                        slot.close()
 
         try:
             # Create tasks for all files
@@ -187,15 +183,19 @@ class BatchMixin:
             # Wait for all tasks to complete
             results = await asyncio.gather(*tasks, return_exceptions=True)
         finally:
-            for slot in queued:
+            for slot in queued.values():
                 slot.close()
 
         # Process results
         successful_files = []
         failed_files = []
-        for result in results:
-            if isinstance(result, Exception):
-                failed_files.append(("unknown", str(result)))
+        for path, result in zip(files_to_process, results):
+            # gather returns a cancelled child here. Cancelling the folder
+            # itself still raises at the await above.
+            if isinstance(result, asyncio.CancelledError):
+                failed_files.append((str(path), "cancelled"))
+            elif isinstance(result, Exception):
+                failed_files.append((str(path), str(result)))
             else:
                 success, file_path, error = result
                 if success:
@@ -262,7 +262,7 @@ class BatchMixin:
             skip_installation_check=True,  # Skip installation check for better UX
         )
 
-        # Process batch
+        apply_mineru_config_defaults(self.config, kwargs)
         return batch_parser.process_batch(
             file_paths=file_paths,
             output_dir=output_dir,
@@ -317,7 +317,7 @@ class BatchMixin:
             skip_installation_check=True,  # Skip installation check for better UX
         )
 
-        # Process batch asynchronously
+        apply_mineru_config_defaults(self.config, kwargs)
         return await batch_parser.process_batch_async(
             file_paths=file_paths,
             output_dir=output_dir,
@@ -464,12 +464,12 @@ class BatchMixin:
             # Queued files can be cancelled with ``cancel_document`` before their
             # turn comes up.
             lightrag = getattr(self, "lightrag", None)
-            queued = []
+            queued = {}
             for file_path in rag_files if lightrag is not None else []:
                 slot = self._ingestion(queued=True)
                 slot.add(self._get_file_reference(file_path))
                 slot.add_path(file_path)
-                queued.append(slot)
+                queued[file_path] = slot
 
             try:
                 # Process files with RAG (this could be parallelized in the future)
@@ -559,8 +559,11 @@ class BatchMixin:
                             "error": str(e),
                             "processed": False,
                         }
+                    finally:
+                        if slot := queued.pop(file_path, None):
+                            slot.close()
             finally:
-                for slot in queued:
+                for slot in queued.values():
                     slot.close()
 
         processing_time = time.time() - start_time

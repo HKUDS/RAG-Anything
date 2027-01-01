@@ -9,10 +9,12 @@ Uses the same fake-LightRAG harness as tests/test_insert_content_list.py,
 extended with the pipeline_status shared storage this method touches.
 """
 
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from pathlib import Path
 import asyncio
 import sys
+import time
 import types
 
 import pytest
@@ -88,6 +90,18 @@ def _fake_shared_storage(monkeypatch):
     fake_kg.shared_storage = fake
     monkeypatch.setitem(sys.modules, "lightrag.kg", fake_kg)
     monkeypatch.setitem(sys.modules, "lightrag.kg.shared_storage", fake)
+    return pipeline_status
+
+
+@pytest.fixture
+def _non_utc_timezone(monkeypatch):
+    if not hasattr(time, "tzset"):
+        pytest.skip("time.tzset is not available on this platform")
+    with monkeypatch.context() as patch:
+        patch.setenv("TZ", "NPT-5:45")
+        time.tzset()
+        yield
+    time.tzset()
 
 
 class FakeDocStatus:
@@ -251,7 +265,66 @@ def test_initialization_failure_record_timestamps_are_never_empty():
     assert failed["created_at"], "created_at must be a real timestamp"
 
 
-def test_mineru_failure_persists_mineru_output_and_hint_in_doc_status():
+@pytest.mark.parametrize(
+    "existing",
+    [
+        None,
+        {"status": DocStatus.READY, "updated_at": "2020-01-01T00:00:00+00:00"},
+    ],
+    ids=["new-record", "existing-record"],
+)
+def test_initialization_failure_updated_at_is_utc(_non_utc_timezone, existing):
+    processor = DummyProcessor()
+    if existing:
+        processor.lightrag.doc_status.records["doc-pre-source.pdf"] = existing
+
+    async def failing_init():
+        return {"success": False, "error": "boom"}
+
+    processor._ensure_lightrag_initialized = failing_init
+
+    asyncio.run(processor.process_document_complete_lightrag_api("/tmp/source.pdf"))
+
+    record = processor.lightrag.doc_status.records["doc-pre-source.pdf"]
+    assert record["status"] == DocStatus.FAILED
+    updated_at = datetime.fromisoformat(record["updated_at"])
+    assert abs(datetime.now(timezone.utc) - updated_at) < timedelta(minutes=1)
+
+
+@pytest.mark.parametrize(
+    "status, stored_track, returned_track, busy",
+    [
+        (DocStatus.PENDING, "current", "current", True),
+        (DocStatus.PENDING, "current", "current", False),
+        (DocStatus.FAILED, "current", "current", True),
+        (DocStatus.FAILED, "previous", "current", False),
+        (DocStatus.FAILED, None, None, False),
+    ],
+)
+def test_api_does_not_wait_for_a_retry_or_report_an_older_failure(
+    _fake_shared_storage, status, stored_track, returned_track, busy
+):
+    processor = DummyProcessor()
+    processor.parsed_content_list = [{"type": "text", "text": "example"}]
+    _fake_shared_storage["busy"] = busy
+    record = {"status": status, "track_id": stored_track}
+
+    async def insert(**kwargs):
+        await processor.lightrag.doc_status.upsert({kwargs["ids"]: record.copy()})
+        return returned_track
+
+    processor.lightrag.ainsert = insert
+    result = asyncio.run(
+        asyncio.wait_for(processor.process_document_complete_lightrag_api("a.pdf"), 2)
+    )
+
+    assert result is True
+    assert processor.lightrag.doc_status.records["doc-api"] == record
+
+
+def test_mineru_failure_persists_mineru_output_and_hint_in_doc_status(
+    _fake_shared_storage,
+):
     """error_msg holds only stderr lines mentioning "error" (for a CLI error
     box, just its top border); the persisted status must carry MinerU's real
     error text and the remediation hint as well."""
@@ -274,3 +347,5 @@ def test_mineru_failure_persists_mineru_output_and_hint_in_doc_status():
     assert failed["status"] == DocStatus.FAILED
     assert failed["error_msg"].startswith("╭─ Error ───╮\n\n" + output)
     assert "MinerU 4.x is not supported yet" in failed["error_msg"]
+    assert "processing failed" in _fake_shared_storage["latest_message"]
+    assert not _fake_shared_storage["scan_disabled"]

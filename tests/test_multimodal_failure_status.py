@@ -12,6 +12,7 @@ from lightrag.utils import EmbeddingFunc, Tokenizer
 
 from raganything import RAGAnything, RAGAnythingConfig
 from raganything.base import DocStatus
+from raganything.callbacks import MetricsCallback
 from raganything.parser import MineruParser
 
 
@@ -145,6 +146,197 @@ async def test_failed_embedding_is_not_completed_and_can_be_retried(
         assert any(
             "Recovered table description." in chunk["content"] for chunk in chunks
         )
+    finally:
+        await close(rag)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["batch", "individual", "cached"])
+async def test_failed_completion_write_is_not_reported_or_replayed_as_success(
+    ingestion, path
+):
+    rag, available = ingestion
+    available.update(value=True, fail_next=path == "individual")
+    doc_id = "doc-commit"
+    content = [{"type": "table", "table_body": "A stored table"}]
+    rag.parse_document = AsyncMock(return_value=(content, doc_id))
+    try:
+        assert (await rag._ensure_lightrag_initialized())["success"]
+        if path == "cached":
+            await rag.process_document_complete("report.pdf", doc_id=doc_id)
+        metrics = MetricsCallback()
+        rag.callback_manager.register(metrics)
+        status = rag.lightrag.doc_status
+        upsert = status.upsert
+        attempts = 0
+
+        async def fail_first_commit(data):
+            nonlocal attempts
+            if data[doc_id]["status"] == DocStatus.PROCESSED:
+                attempts += 1
+                if attempts == 1:
+                    raise OSError("completion write failed")
+            await upsert(data)
+
+        status.upsert = fail_first_commit
+        with pytest.raises(OSError, match="completion write failed"):
+            await rag.process_document_complete("report.pdf", doc_id=doc_id)
+
+        assert attempts == 1
+        assert metrics.metrics["documents_processed"] == 0
+        assert metrics.metrics["documents_failed"] == 1
+        assert metrics.metrics["total_multimodal_items"] == 0
+        assert (await status.get_by_id(doc_id))["status"] == DocStatus.FAILED
+        assert not await rag.is_document_fully_processed(doc_id)
+
+        available["fail_next"] = path == "individual"
+        await rag.process_document_complete("report.pdf", doc_id=doc_id)
+        assert attempts == 2
+        assert metrics.metrics["documents_processed"] == 1
+        assert metrics.metrics["total_multimodal_items"] == (
+            0 if path == "cached" else 1
+        )
+        assert await rag.is_document_fully_processed(doc_id)
+    finally:
+        await close(rag)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "path",
+    ["batch", "individual", "packed", "forced", "mixed", "automatic", "vector_saved"],
+)
+async def test_failed_chunk_registration_keeps_stored_chunks_deletable(ingestion, path):
+    rag, available = ingestion
+    available.update(value=True, fail_next=path == "individual")
+    doc_id = "doc-links"
+    automatic = path in ("automatic", "vector_saved")
+    with_text = path == "mixed" or automatic
+    if path == "packed":
+        rag.config.multimodal_kg_extraction_mode = "packed"
+
+    async def insert(body, force=False):
+        content = [{"type": "table", "table_body": body}]
+        if with_text:
+            content.insert(0, {"type": "text", "text": "Annual report"})
+        await rag.insert_content_list(
+            content,
+            doc_id=doc_id,
+            force_multimodal_reprocess=force,
+        )
+
+    try:
+        assert (await rag._ensure_lightrag_initialized())["success"]
+        if path == "forced":
+            await insert("Old table")
+        status = rag.lightrag.doc_status
+        upsert = status.upsert
+        save = status.index_done_callback
+        expected = 2 if with_text or path in ("packed", "forced") else 1
+        rejected = []
+
+        async def fail_save():
+            status.index_done_callback = save
+            return False
+
+        async def fail_first_link_write(data):
+            record = data.get(doc_id, {})
+            ids = record.get("chunks_list", [])
+            if (
+                not rejected
+                and len(ids) == expected
+                and record["status"] == DocStatus.HANDLING
+            ):
+                rejected.extend(ids)
+                if path == "forced":
+                    # The write reached the store, but its flush failed.
+                    await upsert(data)
+                    status.index_done_callback = fail_save
+                    return
+                raise OSError("chunk link write failed")
+            await upsert(data)
+
+        status.upsert = fail_first_link_write
+        fallback = AsyncMock(wraps=rag._process_multimodal_content_individual)
+        rag._process_multimodal_content_individual = fallback
+        with pytest.raises(RuntimeError, match="Failed to register multimodal chunks"):
+            await insert("New table", force=path == "forced")
+
+        assert fallback.await_count == (1 if path == "individual" else 0)
+        failed = await rag.get_document_processing_status(doc_id)
+        assert failed["status"] == DocStatus.FAILED
+        assert not failed["multimodal_processed"]
+        assert failed["chunks_list"] == rejected
+        assert len(rejected) == expected
+
+        if automatic:
+            if path == "vector_saved":
+                # After a restart only the vector backend may have saved the table.
+                table_id = rejected[-1]
+                await rag.lightrag.text_chunks.delete([table_id])
+                assert await rag.lightrag.chunks_vdb.get_by_id(table_id)
+            # Inserting an unrelated document retries the text but skips the table.
+            await rag.insert_content_list(
+                [{"type": "text", "text": "Another report"}], doc_id="doc-other"
+            )
+            current = await status.get_by_id(doc_id)
+            assert set(rejected) <= set(current["chunks_list"])
+            assert (await rag.adelete_by_doc_id(doc_id))["status"] == "success"
+            assert not any(await rag.lightrag.text_chunks.get_by_ids(rejected))
+            for cid in rejected:
+                assert not await rag.lightrag.chunks_vdb.get_by_id(cid)
+            assert await rag.is_document_fully_processed("doc-other")
+            return
+
+        if path == "mixed":
+            # Retrying text replaces the index, and the same table can get a new caption.
+            rag.modal_processors["table"].modal_caption_func = AsyncMock(
+                return_value=(await llm("detailed_description")).replace(
+                    "Recovered", "New"
+                )
+            )
+        await insert("New table")
+        assert await rag.is_document_fully_processed(doc_id)
+        current = await status.get_by_id(doc_id)
+        ids = current["chunks_list"]
+        assert set(rejected) <= set(ids)
+        assert (
+            current["chunks_count"] == len(ids) == (3 if path == "mixed" else expected)
+        )
+        assert all(await rag.lightrag.text_chunks.get_by_ids(ids))
+        assert (await rag.adelete_by_doc_id(doc_id))["status"] == "success"
+        assert not any(await rag.lightrag.text_chunks.get_by_ids(ids))
+    finally:
+        await close(rag)
+
+
+@pytest.mark.asyncio
+async def test_text_retry_does_not_reclaim_another_documents_vector(ingestion):
+    rag, available = ingestion
+    available["value"] = True
+    try:
+        await rag._ensure_lightrag_initialized()
+        db = rag.lightrag
+        await db.chunks_vdb.upsert(
+            {"chunk-moved": {"content": "Moved table", "full_doc_id": "doc-a"}}
+        )
+        await rag._upsert_doc_status(
+            "doc-b",
+            "b.pdf",
+            status=DocStatus.FAILED,
+            chunks_list=["chunk-moved"],
+            chunks_count=1,
+        )
+        await rag._upsert_doc_status(
+            "doc-b",
+            "b.pdf",
+            status=DocStatus.PROCESSING,
+            chunks_list=["chunk-text"],
+            chunks_count=1,
+        )
+        current = await db.doc_status.get_by_id("doc-b")
+        assert current["chunks_list"] == ["chunk-text"]
+        assert current["chunks_count"] == 1
     finally:
         await close(rag)
 

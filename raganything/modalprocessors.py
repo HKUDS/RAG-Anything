@@ -65,11 +65,60 @@ def _restore_latex_escapes(value: Any) -> Any:
     return value
 
 
+# Reasoning blocks before the answer. Only leading ones: the same tags inside
+# the answer can be literal text of the described content.
+_LEADING_REASONING_RE = re.compile(
+    r"(?:\s*<(think|thinking)>.*?</\1>)+", re.IGNORECASE | re.DOTALL
+)
+
+
 def _unescape_quotes(value: str) -> str:
     # For text matched by the string patterns in _extract_fields_with_regex,
     # where every " is part of a \" pair. Only \" is decoded: other backslashes,
     # \\ included, are often LaTeX in these replies (\theta, a \\ row break)
     return value.replace('\\"', '"')
+
+
+def _caption_text(value: Any, separator: str) -> str:
+    """Flatten a caption field that the model did not return as a string."""
+    if value is None or value is False:
+        return ""
+    if isinstance(value, dict):
+        value = [
+            f"{key}: {text}"
+            for key, item in value.items()
+            if (text := _caption_text(item, separator))
+        ]
+    if isinstance(value, list):
+        parts = (_caption_text(item, separator) for item in value)
+        return separator.join(part for part in parts if part)
+    return str(value)
+
+
+def _caption_fields_to_text(
+    response_data: Dict[str, Any], response: str
+) -> Dict[str, Any]:
+    """Make the caption fields strings before they reach the graph.
+
+    Models also reply with null, lists or objects. LightRAG cannot merge a list,
+    and one null node attribute stops NetworkX from saving the whole graph.
+    A blank name or type gets the default from _extract_fields_with_regex, and a
+    blank summary uses the description.
+    """
+    description = _caption_text(response_data.get("detailed_description"), "\n")
+    response_data["detailed_description"] = description
+    entity_data = response_data.get("entity_info")
+    if isinstance(entity_data, dict):
+        defaults = {
+            "entity_name": f"entity_{compute_mdhash_id(response)}",
+            "entity_type": "unknown",
+            "summary": description,
+        }
+        for key, default in defaults.items():
+            if key in entity_data:
+                text = _caption_text(entity_data[key], ", ")
+                entity_data[key] = text if text.strip() else default
+    return response_data
 
 
 class ModalCaptionError(RuntimeError):
@@ -196,8 +245,13 @@ class ContextExtractor:
         current_page = current_item_info.get("page_idx", 0)
         window_size = self.config.context_window
 
+        # Merged tables span an inclusive page range. Keep the context window
+        # on both sides of the table, including the last continuation page.
+        last_page = current_item_info.get("page_idx_end")
+        if type(last_page) is not int or last_page < current_page:
+            last_page = current_page
         start_page = max(0, current_page - window_size)
-        end_page = current_page + window_size + 1
+        end_page = last_page + window_size + 1
 
         context_texts = []
 
@@ -377,47 +431,44 @@ class ContextExtractor:
         Returns:
             Truncated context text
         """
-        if not context:
+        budget = self.config.max_context_tokens
+        if not context or budget <= 0:
             return ""
 
-        # Use tokenizer if available for accurate token counting
         if self.tokenizer:
             tokens = self.tokenizer.encode(context)
-            if len(tokens) <= self.config.max_context_tokens:
+            if len(tokens) <= budget:
                 return context
-
-            # Truncate to max tokens and decode back to text
-            truncated_tokens = tokens[: self.config.max_context_tokens]
-            truncated_text = self.tokenizer.decode(truncated_tokens)
-
-            # Try to end at a sentence boundary
-            last_period = truncated_text.rfind(".")
-            last_newline = truncated_text.rfind("\n")
-
-            if last_period > len(truncated_text) * 0.8:
-                return truncated_text[: last_period + 1]
-            elif last_newline > len(truncated_text) * 0.8:
-                return truncated_text[:last_newline]
-            else:
-                return truncated_text + "..."
+            truncated = self.tokenizer.decode(tokens[:budget])
         else:
-            # Fallback to character-based truncation if no tokenizer
-            if len(context) <= self.config.max_context_tokens:
+            # Use characters as the budget unit when no tokenizer is available.
+            if len(context) <= budget:
                 return context
+            truncated = context[:budget]
 
-            # Simple truncation - fallback when no tokenizer available
-            truncated = context[: self.config.max_context_tokens]
+        def count(text: str) -> int:
+            return len(self.tokenizer.encode(text)) if self.tokenizer else len(text)
 
-            # Try to end at a sentence boundary
-            last_period = truncated.rfind(".")
-            last_newline = truncated.rfind("\n")
+        last_period = truncated.rfind(".")
+        last_newline = truncated.rfind("\n")
+        marker = "..."
+        if last_period > len(truncated) * 0.8:
+            truncated = truncated[: last_period + 1]
+        elif last_newline > len(truncated) * 0.8:
+            truncated = truncated[:last_newline]
+        else:
+            # Count the final text and marker together: adding the marker
+            # can change how the tokenizer encodes the last characters.
+            prefix = truncate_text(
+                truncated,
+                budget,
+                lambda text: count(text + marker) if text else 0,
+                "",
+            )
+            if prefix.strip():
+                return prefix + marker
 
-            if last_period > len(truncated) * 0.8:
-                return truncated[: last_period + 1]
-            elif last_newline > len(truncated) * 0.8:
-                return truncated[:last_newline]
-            else:
-                return truncated + "..."
+        return truncate_text(truncated, budget, count, "")
 
 
 class BaseModalProcessor:
@@ -793,7 +844,8 @@ class BaseModalProcessor:
             return None
 
         try:
-            parsed = json.loads(json_str)
+            # The caption prompts show multi-line values, so allow raw line breaks
+            parsed = json.loads(json_str, strict=False)
         except (json.JSONDecodeError, ValueError):
             return None
         return _restore_latex_escapes(parsed)
@@ -851,6 +903,12 @@ class BaseModalProcessor:
     def _extract_fields_with_regex(self, response: str) -> dict:
         """Extract required fields using regex as last resort"""
         logger.warning("Using regex fallback for JSON parsing")
+
+        # A model can draft the same fields while reasoning, and re.search below
+        # takes the first match
+        reasoning = _LEADING_REASONING_RE.match(response)
+        if reasoning:
+            response = response[reasoning.end() :]
 
         # Extract detailed_description
         desc_match = re.search(
@@ -1201,7 +1259,9 @@ class ImageModalProcessor(BaseModalProcessor):
     ) -> Tuple[str, Dict[str, Any]]:
         """Parse model response"""
         try:
-            response_data = self._robust_json_parse(response)
+            response_data = _caption_fields_to_text(
+                self._robust_json_parse(response), response
+            )
 
             description = response_data.get("detailed_description", "")
             entity_data = response_data.get("entity_info", {})
@@ -1434,7 +1494,9 @@ class TableModalProcessor(BaseModalProcessor):
     ) -> Tuple[str, Dict[str, Any]]:
         """Parse table analysis response"""
         try:
-            response_data = self._robust_json_parse(response)
+            response_data = _caption_fields_to_text(
+                self._robust_json_parse(response), response
+            )
 
             description = response_data.get("detailed_description", "")
             entity_data = response_data.get("entity_info", {})
@@ -1661,7 +1723,9 @@ class EquationModalProcessor(BaseModalProcessor):
     ) -> Tuple[str, Dict[str, Any]]:
         """Parse equation analysis response with robust JSON handling"""
         try:
-            response_data = self._robust_json_parse(response)
+            response_data = _caption_fields_to_text(
+                self._robust_json_parse(response), response
+            )
 
             description = response_data.get("detailed_description", "")
             entity_data = response_data.get("entity_info", {})
@@ -1840,7 +1904,9 @@ class GenericModalProcessor(BaseModalProcessor):
     ) -> Tuple[str, Dict[str, Any]]:
         """Parse generic analysis response"""
         try:
-            response_data = self._robust_json_parse(response)
+            response_data = _caption_fields_to_text(
+                self._robust_json_parse(response), response
+            )
 
             description = response_data.get("detailed_description", "")
             entity_data = response_data.get("entity_info", {})

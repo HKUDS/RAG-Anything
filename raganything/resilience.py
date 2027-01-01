@@ -14,8 +14,10 @@ import asyncio
 import functools
 import inspect
 import logging
+import math
 import threading
 import time
+from collections import deque
 from typing import Any, Callable, Optional, Sequence, Type, TypeVar
 
 logger = logging.getLogger(__name__)
@@ -57,6 +59,19 @@ except ImportError:
     pass
 
 
+def _validate_retry(
+    max_attempts: int, base_delay: float, max_delay: float, exponential_base: float
+) -> None:
+    if max_attempts < 1:
+        raise ValueError("max_attempts must be >= 1")
+    if not (math.isfinite(base_delay) and math.isfinite(max_delay)):
+        raise ValueError("base_delay and max_delay must be finite")
+    if base_delay < 0 or max_delay < 0:
+        raise ValueError("base_delay and max_delay must be >= 0")
+    if not math.isfinite(exponential_base) or exponential_base <= 0:
+        raise ValueError("exponential_base must be finite and > 0")
+
+
 def retry(
     max_attempts: int = 3,
     base_delay: float = 1.0,
@@ -91,12 +106,7 @@ def retry(
         def call_llm(prompt: str) -> str:
             return openai.ChatCompletion.create(...)
     """
-    if max_attempts < 1:
-        raise ValueError("max_attempts must be >= 1")
-    if base_delay < 0 or max_delay < 0:
-        raise ValueError("base_delay and max_delay must be >= 0")
-    if exponential_base <= 0:
-        raise ValueError("exponential_base must be > 0")
+    _validate_retry(max_attempts, base_delay, max_delay, exponential_base)
 
     if retryable_exceptions is None:
         retryable_exceptions = _DEFAULT_RETRYABLE
@@ -176,12 +186,7 @@ def async_retry(
         async def call_llm_async(prompt: str) -> str:
             return await aclient.chat.completions.create(...)
     """
-    if max_attempts < 1:
-        raise ValueError("max_attempts must be >= 1")
-    if base_delay < 0 or max_delay < 0:
-        raise ValueError("base_delay and max_delay must be >= 0")
-    if exponential_base <= 0:
-        raise ValueError("exponential_base must be > 0")
+    _validate_retry(max_attempts, base_delay, max_delay, exponential_base)
 
     if retryable_exceptions is None:
         retryable_exceptions = _DEFAULT_RETRYABLE
@@ -234,7 +239,7 @@ def async_retry(
 class CircuitBreaker:
     """Simple circuit breaker to prevent cascading failures.
 
-    When the failure count exceeds ``failure_threshold`` within the
+    When the failure count reaches ``failure_threshold`` within the rolling
     ``reset_timeout`` window, the breaker *opens* and subsequent calls
     raise ``CircuitBreakerOpen`` immediately without executing the
     protected function.  After ``reset_timeout`` seconds the breaker
@@ -268,6 +273,7 @@ class CircuitBreaker:
         )
 
         self._failure_count = 0
+        self._failure_times: deque[float] = deque()
         self._last_failure_time: float = 0.0
         self._state: str = "closed"  # closed | open | half-open
         # Concurrency control for half-open single-flight behaviour
@@ -290,6 +296,7 @@ class CircuitBreaker:
         with self._lock:
             if self._state != "closed":
                 self._generation += 1
+            self._failure_times.clear()
             self._failure_count = 0
             self._state = "closed"
             self._trial_in_flight = None
@@ -298,21 +305,21 @@ class CircuitBreaker:
         """Record a failed call, potentially opening the breaker."""
         with self._lock:
             now = time.monotonic()
-            if self._state == "half-open":
-                # A failed half-open probe should reopen the breaker immediately.
-                self._failure_count = self.failure_threshold
-            else:
-                # Only failures within the configured window contribute towards
-                # opening the breaker. A stale failure should not count against
-                # the next request burst.
-                if (
-                    self._last_failure_time
-                    and now - self._last_failure_time >= self.reset_timeout
+            if self._state == "closed":
+                # A short gap between failures does not keep older ones in the window.
+                while (
+                    self._failure_times
+                    and now - self._failure_times[0] >= self.reset_timeout
                 ):
-                    self._failure_count = 0
-                self._failure_count += 1
+                    self._failure_times.popleft()
+                self._failure_times.append(now)
+                self._failure_count = len(self._failure_times)
+            else:
+                # A failed probe or an explicit failure during cooldown restarts it.
+                self._failure_count = self.failure_threshold
             self._last_failure_time = now
             if self._failure_count >= self.failure_threshold:
+                self._failure_times.clear()
                 self._generation += 1
                 self._state = "open"
                 self._trial_in_flight = None
