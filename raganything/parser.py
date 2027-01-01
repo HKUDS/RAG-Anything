@@ -1082,11 +1082,16 @@ class Parser:
         inner = target.strip()
         captions: List[str] = []
         # Optional titles may use double quotes, single quotes, or parentheses.
-        title = re.search(r"""\s+(?:"([^"]*)"|'([^']*)'|\(([^()]*)\))\s*$""", inner)
+        title = re.search(
+            r"""\s+("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\([^()]*\))$""",
+            inner,
+        )
         if title:
-            captions.append(
-                next(value for value in title.groups() if value is not None)
-            )
+            raw_title = title.group(1)
+            caption = raw_title[1:-1]
+            if raw_title.startswith(('"', "'")):
+                caption = re.sub(r"""\\(["'\\])""", r"\1", caption)
+            captions.append(caption)
             inner = inner[: title.start()].strip()
         # angle-bracketed targets: ![alt](<path with spaces>)
         if inner.startswith("<") and inner.endswith(">"):
