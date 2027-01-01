@@ -180,3 +180,18 @@ def test_processor_format_modal_chunk_page_spans():
     }
     res_nopage = proc._apply_chunk_template("equation", item_nopage, "Simple equality")
     assert not res_nopage.startswith("[Page")
+
+
+@pytest.mark.parametrize("unknown_page", [None, "unknown", True])
+def test_page_context_keeps_neighbors_when_a_block_has_no_valid_page(unknown_page):
+    blocks = [
+        {"type": "text", "page_idx": 0, "text": "Overview"},
+        {"type": "text", "page_idx": unknown_page, "text": "Unlocated"},
+        {"type": "text", "page_idx": 1, "text": "Revenue"},
+        {"type": "text", "page_idx": 2, "text": "In millions"},
+    ]
+    extractor = ContextExtractor(ContextConfig(context_window=1))
+
+    context = extractor.extract_context(blocks, {"page_idx": 1}, "minerU")
+
+    assert context == "[Page 1] Overview\nRevenue\n[Page 3] In millions"
