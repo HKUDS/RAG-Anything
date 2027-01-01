@@ -713,6 +713,7 @@ from raganything import RAGAnything
 from raganything.image_signature import image_mime_type
 from lightrag import LightRAG
 from lightrag.llm.openai import openai_complete_if_cache, openai_embed
+from lightrag.kg.shared_storage import initialize_pipeline_status
 from lightrag.utils import EmbeddingFunc
 import os
 
