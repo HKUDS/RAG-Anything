@@ -133,9 +133,14 @@ It skips deleted text, hidden runs and hidden limits on sums and integrals.
 `merge_continued_tables=True` (`MERGE_CONTINUED_TABLES=true`) opts into merging
 adjacent-page table fragments with matching columns and an explicit continuation
 caption/label. Same-page, unlabelled and conflicting numbered tables stay separate.
-A title such as `表 1 手续费` (fees) does not mark a continuation. When joining HTML tables, rows inside HTML comments stay hidden.
+Titles such as `表 1 手续费` (fees) and `Students who continued their studies` do
+not mark a continuation. Explicit labels such as `Table 1 (continued)` and
+`Continued from previous page` can join matching fragments.
+When joining HTML tables, rows inside HTML comments stay hidden.
 If either fragment contains nested HTML tables, both fragments stay separate to preserve the inner rows and surrounding cells.
-Traditional Chinese continuation labels such as `續表 1` and `財務狀況表（續）` are recognized. A different title before `（續）` keeps the tables separate.
+Chinese continuation labels include `续表 1`, `續表 1` and `財務狀況表（續）`.
+A different title before `（续）` or `（續）` keeps the tables separate.
+When an HTML header repeats the same labels with different column spans, both header rows are retained.
 The result retains `page_idx`, `page_idx_end` and source images in `table_img_paths`.
 Page-based context includes the last page of the merged table. The context
 window extends before the first page and after the last page.
@@ -266,9 +271,11 @@ optional CPU batch image.
 跨页表格合并默认关闭。启用后只合并相邻页、有明确续表标记且列数匹配的表格，
 保留起止页码及各页图片路径。同页表格、无标记表格和编号冲突的表格不会合并。
 按页提取上下文时，范围包含续表的最后一页，并从表格首页和末页向两侧扩展。
-标题中的“手续费”等普通词不会触发续表合并。合并 HTML 表格时会忽略注释中的行。
+标题中的“手续费”或 `Students who continued their studies` 不会触发合并。
+`Table 1 (continued)` 和 `Continued from previous page` 等明确标记可以触发合并。
+合并 HTML 表格时会忽略注释中的行。表头文字相同但跨列分组不同时，会保留两行表头。
 任一片段中含有嵌套 HTML 表格时，两个片段会保持独立，以保留内层表格和外层单元格的内容。
-支持繁体中文续表标记，例如 `續表 1` 和 `財務狀況表（續）`。如果 `（續）` 前的表名和上一页不同，两个表会保持独立。
+支持简繁体中文续表标记，例如 `续表 1`、`續表 1` 和 `財務狀況表（續）`。如果 `（续）` 或 `（續）` 前的表名和上一页不同，两个表会保持独立。
 切换开关会使原解析缓存失效。
 
 `prompt_language` 和 `custom_prompts` 对当前实例生效，并用于实际处理器、chunk

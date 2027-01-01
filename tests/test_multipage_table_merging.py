@@ -378,6 +378,36 @@ class TestMergeContinuedTables:
             assert item in merged[0]["table_body"]
         assert merged[0]["table_body"].count("Item | Price") == 1
 
+    @pytest.mark.parametrize(
+        "header, expected_pages",
+        [
+            # Same labels and width, but East and West cover different columns.
+            ('<th colspan="2">East</th><th>West</th>', 1),
+            # Custom attributes do not increase the actual width of the row.
+            ('<th>East</th><th data-colspan="2">West</th>', 2),
+        ],
+    )
+    def test_html_header_spans_determine_column_grouping(self, header, expected_pages):
+        original = '<th>East</th><th colspan="2">West</th>'
+        pages = [
+            {
+                "type": "table",
+                "page_idx": 0,
+                "table_body": f"<table><tr>{original}</tr></table>",
+            },
+            {
+                "type": "table",
+                "page_idx": 1,
+                "table_caption": ["continued"],
+                "table_body": f"<table><tr>{header}</tr></table>",
+            },
+        ]
+
+        merged = merge_continued_tables(pages)
+        assert len(merged) == expected_pages
+        assert original in merged[0]["table_body"]
+        assert header in merged[-1]["table_body"]
+
     def test_html_table_merging(self):
         table_html_1 = "<table><tbody><tr><th>Name</th><th>Score</th></tr><tr><td>Alice</td><td>90</td></tr></tbody></table>"
         table_html_2 = "<table><tbody><tr><th>Name</th><th>Score</th></tr><tr><td>Bob</td><td>95</td></tr></tbody></table>"
@@ -476,8 +506,13 @@ def test_same_page_or_unlabelled_tables_remain_separate():
     ("first", "second"),
     [
         ("Table 1", "Table 2 (continued)"),
+        ("Students who left school", "Students who continued their studies"),
+        ("Table 1", "Table 1: Continued education by campus"),
+        ("Students", "Continued-education enrollment"),
         ("表 1", "續表 2"),
         ("簡明綜合財務狀況表", "簡明綜合現金流量表（續）"),
+        ("合并资产负债表", "合并现金流量表（续）"),
+        ("表 1 资产负债表", "表 1 现金流量表 (续)"),
         ("表 1", "表 1 持續經營"),
         ("表 1", "表 1 续约成本"),
         ("表 1", "表 1 业务存续"),
@@ -504,6 +539,7 @@ def test_conflicting_or_unmarked_caption_does_not_continue_table(first, second):
         ("Table 1", "Table 2 (cont.)", "Table 1 (continued)"),
         ("表 1", "表 2（续）", "续表"),
         ("簡明綜合財務狀況表", "簡明綜合現金流量表（續）", ""),
+        ("合并资产负债表", "合并现金流量表（续）", ""),
         ("Table 1a", "Table 1b (continued)", ""),
         ("Table 2.1", "Table 2.2 (continued)", ""),
     ],
@@ -717,8 +753,17 @@ def test_consumed_label_constrains_only_its_own_table():
     [
         ("Table 1", "Table 1 (cont.)"),
         ("Table 1", "Table 1 cont."),
+        ("Table 1", "Table 1 (continued): Details by campus"),
+        ("Table 1", "Table 1 Continued from previous page"),
+        ("Table 1", "Continued on next page"),
+        ("Table 1", "Continued from p. 2"),
+        ("Table 1", "Continued from preceding page"),
+        ("Table 1", "Table 1. Continued (page 2 of 3)"),
+        ("Table 1", "Table 1 (continued, page 2 of 3)"),
         ("Revenue by segment", "Revenue by segment (Cont.)"),
         ("合并资产负债表", "合并资产负债表（续）"),
+        ("表 2.1 资产明细", "表 2.1（续）"),
+        ("合并资产负债表", "（续）"),
         ("簡明綜合財務狀況表", "簡明綜合財務狀況表（續）"),
         ("表 1", "表 1 (續)"),
         ("表 1", "續表 1"),

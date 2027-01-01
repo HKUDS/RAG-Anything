@@ -381,6 +381,11 @@ class AudioModalProcessor(BaseModalProcessor):
             )
             body.extend(f"{value}\r\n".encode("utf-8"))
 
+        # Escape the characters that would end the quoted filename or its header
+        # line, the way browsers do (WHATWG multipart/form-data encoding).
+        filename = (
+            filename.replace("\n", "%0A").replace("\r", "%0D").replace('"', "%22")
+        )
         body.extend(f"--{boundary}\r\n".encode("utf-8"))
         body.extend(
             (

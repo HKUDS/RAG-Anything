@@ -5,11 +5,15 @@ back identical, so a blind append duplicates them) and must surface — not
 silently swallow — the case where the doc_status record is absent.
 """
 
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from pathlib import Path
 import asyncio
 import sys
+import time
 import types
+
+import pytest
 
 
 class RecordingLogger:
@@ -58,6 +62,17 @@ except ModuleNotFoundError as exc:
             sys.modules.pop(module_name, None)
     _install_minimal_lightrag_stubs()
     from raganything.processor import ProcessorMixin  # noqa: E402
+
+
+@pytest.fixture
+def _non_utc_timezone(monkeypatch):
+    if not hasattr(time, "tzset"):
+        pytest.skip("time.tzset is not available on this platform")
+    with monkeypatch.context() as patch:
+        patch.setenv("TZ", "NPT-5:45")
+        time.tzset()
+        yield
+    time.tzset()
 
 
 class FakeDocStatus:
@@ -160,3 +175,16 @@ def test_missing_record_warns_instead_of_silently_skipping():
     assert any(
         "doc-absent" in message for message in processor.logger.warnings
     ), processor.logger.warnings
+
+
+def test_merge_updated_at_is_utc(_non_utc_timezone):
+    processor = DummyProcessor()
+    processor.lightrag.doc_status.records["doc-1"] = _record(["chunk-a"])
+
+    asyncio.run(
+        processor._update_doc_status_with_chunks_type_aware("doc-1", ["chunk-m1"])
+    )
+
+    record = processor.lightrag.doc_status.records["doc-1"]
+    updated_at = datetime.fromisoformat(record["updated_at"])
+    assert abs(datetime.now(timezone.utc) - updated_at) < timedelta(minutes=1)
