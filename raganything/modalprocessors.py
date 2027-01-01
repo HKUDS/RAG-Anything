@@ -81,7 +81,7 @@ def _unescape_quotes(value: str) -> str:
 
 def _caption_text(value: Any, separator: str) -> str:
     """Flatten a caption field that the model did not return as a string."""
-    if value is None:
+    if value is None or value is False:
         return ""
     if isinstance(value, dict):
         value = [
@@ -105,7 +105,7 @@ def _caption_fields_to_text(
     A blank name or type gets the default from _extract_fields_with_regex, and a
     blank summary uses the description.
     """
-    description = _caption_text(response_data.get("detailed_description") or "", "\n")
+    description = _caption_text(response_data.get("detailed_description"), "\n")
     response_data["detailed_description"] = description
     entity_data = response_data.get("entity_info")
     if isinstance(entity_data, dict):
@@ -116,7 +116,7 @@ def _caption_fields_to_text(
         }
         for key, default in defaults.items():
             if key in entity_data:
-                text = _caption_text(entity_data[key] or "", ", ")
+                text = _caption_text(entity_data[key], ", ")
                 entity_data[key] = text if text.strip() else default
     return response_data
 

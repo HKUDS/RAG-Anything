@@ -62,6 +62,15 @@ def test_non_string_fields_become_text(cls, method, field, value, texts):
 
 
 @pytest.mark.parametrize(("cls", "method"), PARSERS)
+@pytest.mark.parametrize(
+    "field", ["detailed_description", "entity_name", "entity_type", "summary"]
+)
+def test_zero_is_a_value_not_a_missing_caption_field(cls, method, field):
+    result = parse(cls, method, reply(field, 0))
+    assert result[field] == ("0 (table)" if field == "entity_name" else "0")
+
+
+@pytest.mark.parametrize(("cls", "method"), PARSERS)
 @pytest.mark.parametrize("value", [None, [], " ", False])
 def test_blank_name_or_type_keeps_the_description(cls, method, value):
     unnamed = parse(cls, method, reply("entity_name", value))
