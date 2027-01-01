@@ -115,6 +115,24 @@ def test_convert_v2_flattens_pages_and_preserves_semantic_metadata():
     assert content_list[5]["list_items"] == ["First", "Second"]
 
 
+@pytest.mark.parametrize("block_type", ["list", "index"])
+def test_convert_v2_preserves_inline_equations_in_list_items(block_type):
+    items = [
+        {"type": "equation_inline", "content": "E = mc^2"},
+        {"type": "inline_equation", "text": "a + b"},
+        {"item_content": [{"type": "equation_inline", "content": "x^2"}]},
+        {"type": "equation_inline", "content": "$y$"},
+        {"type": "text", "text": "plain text", "children": [_text_span("child")]},
+    ]
+    payload = [[{"type": block_type, "content": {"list_items": items}}]]
+
+    block = convert_mineru_content_list_v2(payload)[0]
+
+    expected = ["$E = mc^2$", "$a + b$", "$x^2$", "$y$", "plain text"]
+    assert block["list_items"] == expected
+    assert block["text"] == "\n".join(expected)
+
+
 def test_convert_v2_filters_layout_blocks_by_default_and_can_restore_them():
     default_content = convert_mineru_content_list_v2(_v2_payload())
     with_layout = convert_mineru_content_list_v2(

@@ -370,6 +370,11 @@ def _positive_int(value: Any) -> int | None:
     return value if value > 0 else None
 
 
+def _is_inline_equation_span(value: Mapping[str, Any]) -> bool:
+    span_type = value.get("type")
+    return isinstance(span_type, str) and span_type in _INLINE_EQUATION_TYPES
+
+
 def _text_value(value: Any) -> str:
     """Extract visible text while retaining inline-equation semantics."""
     if value is None:
@@ -384,8 +389,7 @@ def _text_value(value: Any) -> str:
         and value_type is not tuple
         and isinstance(value, Mapping)
     ):
-        span_type = value.get("type")
-        if isinstance(span_type, str) and span_type in _INLINE_EQUATION_TYPES:
+        if _is_inline_equation_span(value):
             equation = _text_value(value.get("content", value.get("text", "")))
             if not equation:
                 return ""
@@ -473,9 +477,10 @@ def _list_items(value: Any) -> list[str]:
     result: list[str] = []
     for entry in value:
         if isinstance(entry, Mapping):
-            entry = entry.get(
-                "item_content", entry.get("content", entry.get("text", entry))
-            )
+            if "item_content" in entry:
+                entry = entry["item_content"]
+            elif not _is_inline_equation_span(entry):
+                entry = entry.get("content", entry.get("text", entry))
         text = _text_value(entry).strip()
         if text:
             result.append(text)
