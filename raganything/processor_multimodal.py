@@ -31,6 +31,7 @@ from raganything.utils import (
     caption_lines,
     format_table_body,
     get_equation_text_and_format,
+    get_image_path,
     get_processor_for_type,
     get_table_body,
     _prepend_page_grounding,
@@ -571,7 +572,7 @@ class MultimodalIngestMixin:
 
         try:
             if content_type == "image":
-                image_path = original_item.get("img_path", "")
+                image_path = get_image_path(original_item)
                 captions = normalize_caption_list(
                     original_item.get(
                         "image_caption", original_item.get("img_caption", [])
