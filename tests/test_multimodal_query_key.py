@@ -247,6 +247,23 @@ async def test_multimodal_query_ignores_answers_from_incomplete_descriptions(
 
 
 @pytest.mark.asyncio
+async def test_equation_query_ignores_answer_cached_without_description(caption_query):
+    query, caption = caption_query
+    query.modal_processors["equation"] = SimpleNamespace(modal_caption_func=caption)
+    content = [
+        {"type": "equation", "latex": "P/A", "text": "Population density of Oslo"}
+    ]
+    # Persisted when only P/A reached the caption provider.
+    old_key = "multimodal_query:f70dc7932f74f6da9fb6d3b3d3dcddb5"
+    await query.lightrag.llm_response_cache.upsert({old_key: {"return": "Uncertain"}})
+
+    assert await query.aquery_with_multimodal("Which city?", content) == "Oslo"
+    assert await query.aquery_with_multimodal("Which city?", content) == "Oslo"
+    caption.assert_awaited_once()
+    assert "Population density of Oslo" in caption.await_args.args[0]
+
+
+@pytest.mark.asyncio
 async def test_multimodal_retrieval_ignores_old_context_and_propagates_errors(
     caption_query,
 ):
