@@ -65,6 +65,14 @@ def _restore_latex_escapes(value: Any) -> Any:
     return value
 
 
+# A backslash in a reply that json.loads rejected. Group 1 is an escape that can
+# only be JSON: \\, \/, \uXXXX, or \n where no LaTeX command (\nabla, \nRightarrow)
+# can start. \t, \r, \b, \f and the other \n are kept as LaTeX.
+_BACKSLASH_RE = re.compile(
+    r"\\([\\/]|u[0-9a-fA-F]{4}|n(?![a-z]|Left|Right|V[Dd]ash))|\\"
+)
+
+
 # Reasoning blocks before the answer. Only leading ones: the same tags inside
 # the answer can be literal text of the described content.
 _LEADING_REASONING_RE = re.compile(
@@ -893,8 +901,10 @@ class BaseModalProcessor:
         # Fix unescaped backslashes in string values (more conservative)
         def fix_string_content(match):
             content = match.group(1)
-            # Only escape obvious problematic patterns
-            content = re.sub(r"\\(?=[a-zA-Z])", r"\\\\", content)  # \alpha -> \\alpha
+            # \alpha -> \\alpha; escapes that are already valid stay as they are
+            content = _BACKSLASH_RE.sub(
+                lambda match: match.group() if match.group(1) else r"\\", content
+            )
             return f'"{content}"'
 
         json_str = re.sub(r'"([^"]*(?:\\.[^"]*)*)"', fix_string_content, json_str)
