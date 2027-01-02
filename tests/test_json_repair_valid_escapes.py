@@ -47,3 +47,14 @@ def test_invalid_escape_keeps_valid_escapes(source, expected):
 )
 def test_single_backslash_latex_is_still_kept(source):
     assert parse(source)[0] == source
+
+
+def test_invalid_escape_keeps_quotes_and_unicode_in_the_same_reply():
+    source = r"\alpha: \"gain\" = \\frac{1}{2}"
+    description, entity = parse(source, r"\u6c42\u6839")
+    assert description == r'\alpha: "gain" = \frac{1}{2}'
+    assert entity["entity_name"] == "求根 (equation)"
+
+
+def test_invalid_escape_keeps_windows_line_breaks():
+    assert parse(r"\alpha\r\nnext line")[0] == "\\alpha\r\nnext line"

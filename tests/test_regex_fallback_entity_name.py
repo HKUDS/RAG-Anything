@@ -61,9 +61,7 @@ def test_regex_fallback_reads_escaped_description(value, expected):
 
 
 def test_regex_fallback_reads_complete_reply_with_latex():
-    # \pi is not a valid JSON escape and strategy 3 turns \" into \\", so no JSON
-    # strategy parses this reply and the regex fallback reads it
-    result = processor(BaseModalProcessor)._robust_json_parse(
+    result = processor(BaseModalProcessor)._extract_fields_with_regex(
         r'{"detailed_description": "The \"Euler\" identity e^{i\pi} + 1 = 0",'
         r' "entity_info": {"entity_name": "\"Euler\" identity", "entity_type":'
         r' "equation", "summary": "The \"most beautiful\" equation, with \pi"}}'
@@ -93,11 +91,11 @@ DRAFT = (
     '{"detailed_description": "draft: maybe a map", "entity_info": {"entity_name":'
     ' "Draft", "entity_type": "draft", "summary": "draft summary"}}'
 )
-# No JSON strategy can read this reply, see the LaTeX test above
+# Leave off the closing braces so this still exercises the regex fallback.
 FINAL = (
     r'{"detailed_description": "The \"Euler\" identity e^{i\pi} + 1 = 0",'
     r' "entity_info": {"entity_name": "Euler identity", "entity_type": "equation",'
-    r' "summary": "A famous equation, with \pi"}}'
+    r' "summary": "A famous equation, with \pi"'
 )
 
 

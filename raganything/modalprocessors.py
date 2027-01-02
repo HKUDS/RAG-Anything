@@ -65,11 +65,10 @@ def _restore_latex_escapes(value: Any) -> Any:
     return value
 
 
-# A backslash in a reply that json.loads rejected. Group 1 is an escape that can
-# only be JSON: \\, \/, \uXXXX, or \n where no LaTeX command (\nabla, \nRightarrow)
-# can start. \t, \r, \b, \f and the other \n are kept as LaTeX.
+# In malformed replies, preserve JSON escapes such as \" and \uXXXX.
+# A single \n can also start a LaTeX command such as \nabla or \nRightarrow.
 _BACKSLASH_RE = re.compile(
-    r"\\([\\/]|u[0-9a-fA-F]{4}|n(?![a-z]|Left|Right|V[Dd]ash))|\\"
+    r'\\(["\\/]|u[0-9a-fA-F]{4}|r\\n|n(?![a-z]|Left|Right|V[Dd]ash))|\\'
 )
 
 
@@ -896,21 +895,10 @@ class BaseModalProcessor:
         return json_str
 
     def _progressive_quote_fix(self, json_str: str) -> str:
-        """Progressive fixing of quote and escape issues"""
-        # Only escape unescaped backslashes before quotes
-        json_str = re.sub(r'(?<!\\)\\(?=")', r"\\\\", json_str)
-
-        # Fix unescaped backslashes in string values (more conservative)
-        def fix_string_content(match):
-            content = match.group(1)
-            # \alpha -> \\alpha; escapes that are already valid stay as they are
-            content = _BACKSLASH_RE.sub(
-                lambda match: match.group() if match.group(1) else r"\\", content
-            )
-            return f'"{content}"'
-
-        json_str = re.sub(r'"([^"]*(?:\\.[^"]*)*)"', fix_string_content, json_str)
-        return json_str
+        """Escape bare LaTeX backslashes without splitting at escaped quotes."""
+        return _BACKSLASH_RE.sub(
+            lambda match: match.group() if match.group(1) else r"\\", json_str
+        )
 
     def _extract_fields_with_regex(self, response: str) -> dict:
         """Extract required fields using regex as last resort"""
