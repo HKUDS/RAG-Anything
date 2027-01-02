@@ -90,6 +90,30 @@ async def test_multimodal_retrieval_tracks_document_replacement(frontdoor_rag, f
 
 
 @pytest.mark.asyncio
+async def test_equations_with_the_same_description_are_retrievable(frontdoor_rag):
+    rag = frontdoor_rag
+
+    async def insert(formula):
+        item = {"type": "equation", "latex": formula, "text": "Service fee"}
+        return await rag.insert_content_list([item], extract_knowledge_graph=False)
+
+    try:
+        first = await insert("fee=0.03x")
+        second = await insert("fee=0.05x")
+        assert first != second
+        assert await insert("fee=0.03x") == first
+
+        context = await rag.lightrag.aquery(
+            "Service fee",
+            param=QueryParam(mode="naive", only_need_context=True, enable_rerank=False),
+        )
+        assert "fee=0.03x" in context
+        assert "fee=0.05x" in context
+    finally:
+        await close_frontdoor(rag)
+
+
+@pytest.mark.asyncio
 async def test_insert_content_list_with_unavailable_parser(
     frontdoor_rag, monkeypatch, tmp_path
 ):
