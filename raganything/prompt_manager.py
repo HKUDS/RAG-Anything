@@ -120,13 +120,9 @@ def set_prompt_language(language: str) -> None:
 
     # Compute the resolved prompt set first, then atomically swap the active
     # prompt snapshot under a lock so readers never observe a cleared/partial
-    # dictionary.
-    resolved: Dict[str, Any] = {}
-    for key in _ENGLISH_PROMPTS:
-        if key in target_prompts:
-            resolved[key] = target_prompts[key]
-        else:
-            resolved[key] = _ENGLISH_PROMPTS[key]
+    # dictionary. Preserve custom keys registered on target_prompts, matching
+    # prompt_templates_for_language().
+    resolved: Dict[str, Any] = {**_ENGLISH_PROMPTS, **target_prompts}
 
     with _PROMPTS_LOCK:
         PROMPTS.swap(resolved)
