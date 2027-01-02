@@ -576,3 +576,105 @@ async def test_legacy_caption_without_document_or_reverse_index(
             )
     finally:
         await close_frontdoor(rag)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("same_legacy_id", [False, True])
+async def test_legacy_caption_recovers_when_paginated_listing_omits_chunks_list(
+    frontdoor_rag, monkeypatch, same_legacy_id
+):
+    rag = frontdoor_rag
+    rag.config.multimodal_kg_extraction_mode = "skip"
+    try:
+        legacy_ids = {}
+        for doc in ("a", "b"):
+            await rag.insert_content_list([TABLE], doc_id=doc, file_path=f"{doc}.pdf")
+            status = await rag.lightrag.doc_status.get_by_id(doc)
+            (key,) = status["chunks_list"]
+            chunk = await rag.lightrag.text_chunks.get_by_id(key)
+            chunk.pop("modal_entity_summary")
+            chunk.pop("modal_entity_type")
+            await rag.lightrag.text_chunks.upsert({key: chunk})
+            legacy_ids[doc] = key
+            await rag.lightrag.full_entities.delete([doc])
+
+        if same_legacy_id:
+            status["chunks_list"] = [legacy_ids["a"]]
+            await rag.lightrag.doc_status.upsert({"b": status})
+        else:
+            # Older writers also overwrote shared node source_id, leaving only
+            # doc_status chunks_list to discover surviving owners.
+            node = await rag.lightrag.chunk_entity_relation_graph.get_node(
+                "Sales (table)"
+            )
+            await rag.lightrag.chunk_entity_relation_graph.upsert_node(
+                "Sales (table)",
+                {**node, "source_id": legacy_ids["a"], "file_path": "a.pdf"},
+            )
+        await rag.lightrag.entity_chunks.delete(["Sales (table)"])
+
+        # Simulate PostgreSQL PGDocStatusStorage.get_docs_paginated, which
+        # leaves chunks_list empty in paginated listings.
+        real_paginated = rag.lightrag.doc_status.get_docs_paginated
+        seen_sort_fields = []
+
+        async def stripped_paginated(*args, **kwargs):
+            seen_sort_fields.append(kwargs.get("sort_field"))
+            rows, total = await real_paginated(*args, **kwargs)
+            for _, rec in rows:
+                rec.chunks_list = []
+            return rows, total
+
+        monkeypatch.setattr(
+            rag.lightrag.doc_status, "get_docs_paginated", stripped_paginated
+        )
+
+        result = await rag.adelete_by_doc_id("a")
+        assert seen_sort_fields and all(f == "created_at" for f in seen_sort_fields)
+        if same_legacy_id:
+            assert result["status"] == "failed"
+            assert "share chunk IDs" in result["message"]
+            assert await rag.lightrag.doc_status.get_by_id("a")
+            assert await rag.lightrag.doc_status.get_by_id("b")
+        else:
+            assert result["status"] == "success"
+            node = await rag.lightrag.chunk_entity_relation_graph.get_node(
+                "Sales (table)"
+            )
+            assert node is not None
+            assert node["source_id"] == legacy_ids["b"]
+            assert node["file_path"] == "b.pdf"
+    finally:
+        await close_frontdoor(rag)
+
+
+@pytest.mark.asyncio
+async def test_legacy_caption_fails_closed_when_status_store_omits_records(
+    frontdoor_rag, monkeypatch
+):
+    from raganything.modal_ownership import document_caption_entities
+
+    rag = frontdoor_rag
+    rag.config.multimodal_kg_extraction_mode = "skip"
+    try:
+        await rag.insert_content_list([TABLE], doc_id="a", file_path="a.pdf")
+        status = await rag.lightrag.doc_status.get_by_id("a")
+        (key,) = status["chunks_list"]
+        chunk = await rag.lightrag.text_chunks.get_by_id(key)
+        chunk.pop("modal_entity_summary")
+        chunk.pop("modal_entity_type")
+        await rag.lightrag.text_chunks.upsert({key: chunk})
+        await rag.lightrag.full_entities.delete(["a"])
+        await rag.lightrag.entity_chunks.delete(["Sales (table)"])
+
+        async def empty_paginated(*args, **kwargs):
+            return [], 0
+
+        monkeypatch.setattr(
+            rag.lightrag.doc_status, "get_docs_paginated", empty_paginated
+        )
+
+        with pytest.raises(RuntimeError, match="disagree"):
+            await document_caption_entities(rag.lightrag, "a", status)
+    finally:
+        await close_frontdoor(rag)

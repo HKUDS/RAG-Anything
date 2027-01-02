@@ -96,13 +96,24 @@ async def document_caption_entities(lightrag, doc_id, status):
             for key, chunk in zip(chunk_ids, chunks)
             if chunk and chunk.get("modal_entity_name") in legacy
         }
-        page = 1
+        page, seen_self = 1, False
         while True:
+            # Sorted by creation: a record updated meanwhile cannot move between
+            # pages (MongoDB ignores "id" and sorts by update time).
             records, total = await lightrag.doc_status.get_docs_paginated(
-                page=page, page_size=200, sort_field="id", sort_direction="asc"
+                page=page, page_size=200, sort_field="created_at", sort_direction="asc"
             )
-            for other_doc, record in records:
-                ids = record.chunks_list or []
+            page_ids = [other_doc for other_doc, _ in records]
+            seen_self = seen_self or doc_id in page_ids
+            # Some backends (PostgreSQL) leave chunks_list empty in paginated
+            # listings; fetch the full status records via get_by_ids instead.
+            others = await lightrag.doc_status.get_by_ids(page_ids) if page_ids else []
+            # A store may log its own failure and return empty rows (OpenSearch);
+            # fail closed rather than silently skipping surviving owners.
+            if len(others) != len(page_ids) or not all(others):
+                raise RuntimeError("the status store did not return every record")
+            for other_doc, other in zip(page_ids, others):
+                ids = other.get("chunks_list") or []
                 if other_doc != doc_id and legacy_ids.intersection(ids):
                     raise ValueError(
                         "Legacy documents share chunk IDs. Rebuild these documents from source in a fresh workspace before deletion."
@@ -116,6 +127,8 @@ async def document_caption_entities(lightrag, doc_id, status):
             if page * 200 >= total:
                 break
             page += 1
+        if not seen_self:
+            raise RuntimeError("the status listing and the record disagree")
         for name, ids in sources.items():
             async with graph_lock(lightrag, name):
                 previous = await lightrag.entity_chunks.get_by_id(name) or {}
