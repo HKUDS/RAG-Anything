@@ -257,6 +257,8 @@ class ContextExtractor:
 
         for item in content_list:
             item_page = item.get("page_idx", 0)
+            if type(item_page) is not int:
+                continue
             item_type = item.get("type", "")
 
             # Check if item is within context window and matches filter criteria
