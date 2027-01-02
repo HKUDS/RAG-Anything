@@ -745,11 +745,14 @@ class Parser:
             # Read the text content
             text_content = cls._read_text_with_fallback(text_path)
 
-            # Prepare output directory
+            # Prepare output directory — use a unique subdirectory so two
+            # same-name text files converted into a shared output_dir do not
+            # overwrite each other's PDF (#51).
             if output_dir:
                 base_output_dir = Path(output_dir)
             else:
                 base_output_dir = text_path.parent / "reportlab_output"
+            base_output_dir = cls._unique_output_dir(base_output_dir, text_path)
 
             base_output_dir.mkdir(parents=True, exist_ok=True)
             pdf_path = base_output_dir / f"{text_path.stem}.pdf"
