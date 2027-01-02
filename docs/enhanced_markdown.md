@@ -299,6 +299,8 @@ class MarkdownConfig:
     metadata: Optional[Dict[str, str]] = None  # Document metadata
 ```
 
+With WeasyPrint, the page layout settings, `image_max_width` and `table_style` also apply next to your own CSS. Where `css_file` or `custom_css` sets the same property, your CSS wins. The Pandoc backend does not use these settings.
+
 ### Supported Markdown Features
 
 #### Basic Formatting
