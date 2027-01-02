@@ -1308,7 +1308,7 @@ pip install docling
 #### PaddleOCR Parser
 - OCR-focused parser for images and PDFs
 - Produces text blocks compatible with existing `content_list` processing
-- Supports optional Office parsing by converting to PDF first; TXT/MD files are read directly as text
+- Reads TXT and Markdown files directly and converts Office documents to PDF before parsing
 
 Install PaddleOCR parser extras:
 
