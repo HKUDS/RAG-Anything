@@ -7,6 +7,7 @@ and persistent parse cache storage.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
@@ -18,7 +19,7 @@ from lightrag.utils import compute_mdhash_id
 
 from raganything.asset_urls import MEDIA_PATH_FIELDS, attach_public_media_urls
 from raganything.parse_options import relevant_parser_kwargs
-from raganything.parser import Parser
+from raganything.parser import SUPPORTED_PARSERS, Parser
 from raganything.utils import resolve_document_images
 
 AUDIO_FILE_EXTENSIONS = frozenset(
@@ -189,6 +190,25 @@ class ProcessorCacheMixin:
                 # Reparse legacy relative paths once so the cached ID and asset agree.
                 if resolve_document_images(content_list, file_path) != content_list:
                     return None
+                # A missing image stays literal until it syncs alongside the note.
+                # Check the original Markdown since replacing earlier images with
+                # alt text can change which references appear to be inside code.
+                if (
+                    file_path.suffix.lower() == ".md"
+                    and (self.config.parser or "mineru").strip().lower()
+                    in SUPPORTED_PARSERS
+                    and any(
+                        isinstance(item, dict)
+                        and item.get("type") == "text"
+                        and "![" in (item.get("text") or "")
+                        for item in content_list
+                    )
+                ):
+                    current = await asyncio.to_thread(
+                        Parser().parse_text_file, file_path
+                    )
+                    if current != content_list:
+                        return None
                 for item in content_list:
                     if not isinstance(item, dict):
                         continue

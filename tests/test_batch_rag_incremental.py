@@ -5,6 +5,7 @@ import logging
 from types import SimpleNamespace
 
 import pytest
+from PIL import Image
 
 import raganything.batch_parser as batch_parser
 from raganything.base import DocStatus
@@ -242,6 +243,58 @@ def test_fully_processed_document_is_not_reinserted_or_counted_as_failure(harnes
         event[1]["failed"],
         event[1]["skipped"],
     ) == (1, 0, 0, 1)
+
+
+@pytest.mark.parametrize("prefix", ["Report\n\n", "![](logo.png) # see "])
+def test_incremental_markdown_picks_up_a_late_image(harness, tmp_path, prefix):
+    harness.config.parser = "mineru"
+    Image.new("RGB", (2, 2)).save(tmp_path / "logo.png")
+    note = tmp_path / "note.md"
+    note.write_text(prefix + "![Sales](chart.png)", encoding="utf-8")
+    paths = [str(note)]
+    assert harness.run(paths)["successful_rag_files"] == 1
+    calls = len(harness.doc_parser.calls)
+    assert harness.run(paths)["skipped_rag_files"] == 1
+    assert len(harness.doc_parser.calls) == calls
+    harness.multimodal_calls.clear()
+
+    # The attachment syncs after the note. The note itself hasn't changed.
+    image = tmp_path / "chart.png"
+    Image.new("RGB", (2, 2)).save(image)
+    result = harness.run(paths)
+    assert result["parse_result"].skipped_files == paths
+    assert result["successful_rag_files"] == 1
+    (call,) = harness.multimodal_calls
+    assert call["multimodal_items"][-1]["img_path"] == str(image.resolve())
+    assert harness.run(paths)["skipped_rag_files"] == 1
+    assert len(harness.multimodal_calls) == 1
+
+
+@pytest.mark.parametrize("parser", ["mineru", "custom"])
+def test_literal_markdown_image_examples_remain_cached(harness, tmp_path, parser):
+    harness.config.parser = parser
+    note = tmp_path / "examples.md"
+    if parser == "custom":
+        # A parser outside the built-ins can treat Markdown as plain text.
+        note.write_text("![Literal](chart.png)", encoding="utf-8")
+    else:
+        Image.new("RGB", (2, 2)).save(tmp_path / "logo.png")
+        note.write_text(
+            "# ![Heading](chart.png)\n\n"
+            "`![Example](chart.png)`\n\n"
+            "~~~\n![Code](chart.png)\n~~~\n\n"
+            "![Remote](https://example.org/chart.png)\n\n"
+            "![x`](logo.png) ` ![Example](chart.png) `",
+            encoding="utf-8",
+        )
+    paths = [str(note)]
+    assert harness.run(paths)["successful_rag_files"] == 1
+    calls = len(harness.doc_parser.calls)
+    harness.multimodal_calls.clear()
+    Image.new("RGB", (2, 2)).save(tmp_path / "chart.png")
+    assert harness.run(paths)["skipped_rag_files"] == 1
+    assert len(harness.doc_parser.calls) == calls
+    assert not harness.multimodal_calls
 
 
 @pytest.mark.parametrize("explicit_id", ["my-id", ""])

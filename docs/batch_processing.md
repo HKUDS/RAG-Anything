@@ -273,6 +273,12 @@ recover, even after a failed forced reprocess. A parse-cache hit whose local
 media file has been removed triggers reparsing; HTTP, HTTPS and S3 references
 are not checked for local existence.
 
+The built-in parsers keep missing Markdown image references as text. With
+default content-based IDs, the next RAG scan after a local image arrives indexes
+the updated content under a new ID. The earlier document remains in the index.
+If you supply a fixed `doc_id` for a completed document, pass
+`force_multimodal_reprocess=True` to process the new image.
+
 ## Configuration
 
 ### Environment Variables
