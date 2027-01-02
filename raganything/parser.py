@@ -1138,6 +1138,65 @@ class Parser:
             return looks_like_image(handle.read(SIGNATURE_BYTES))
 
     @classmethod
+    def _tiff_page_frames(cls, img: "Image.Image") -> List[int]:
+        """Return the frames of an open image that hold document pages.
+
+        Scanners and fax servers store one page per TIFF frame. Frames marked
+        as a reduced-resolution copy or a transparency mask of another frame
+        are not pages, nor are the frames of other formats (animated GIF/WebP).
+        """
+        from PIL import Image
+
+        if img.format != "TIFF":
+            return [0]
+        pages: List[int] = []
+        frame = 0
+        while True:
+            try:
+                img.seek(frame)
+            except EOFError:
+                break
+            except Image.DecompressionBombError:
+                raise
+            except Exception as e:
+                # Pillow raises various errors for a damaged frame directory.
+                # Keep the readable pages, e.g. of a single-page scan whose
+                # last "next frame" offset is garbage.
+                cls.logger.warning(f"Could not read TIFF frame {frame + 1}: {e}")
+                break
+            # NewSubfileType (254) is a bit field: 1 = reduced resolution,
+            # 4 = transparency mask. The older SubfileType (255) uses 2 for
+            # reduced resolution.
+            new_type = img.tag_v2.get(254)
+            if not (
+                (isinstance(new_type, int) and new_type & 0b101)
+                or img.tag_v2.get(255) == 2
+            ):
+                pages.append(frame)
+            frame += 1
+        return pages or [0]
+
+    @staticmethod
+    def _seek_tiff_page(img: "Image.Image", frame: int) -> None:
+        """Select a TIFF frame without the palette of the previous one.
+
+        Before 13.0, Pillow keeps the last palette on frames that have none,
+        which recolours grayscale pages and makes other modes fail to load.
+        """
+        img.seek(frame)
+        if img.mode not in ("P", "PA"):
+            img.palette = None
+
+    @classmethod
+    def _load_tiff_page(cls, img: "Image.Image", frame: int, number: int) -> None:
+        """Load one page of a TIFF, naming the page if its data is damaged."""
+        try:
+            cls._seek_tiff_page(img, frame)
+            img.load()
+        except Exception as e:
+            raise RuntimeError(f"page {number} cannot be read: {e}") from e
+
+    @classmethod
     def _text_to_content_blocks(
         cls,
         text_content: str,
@@ -1468,6 +1527,34 @@ class MineruParser(Parser):
         if img.mode not in ("RGB", "L"):
             return img.convert("RGB")
         return img
+
+    @classmethod
+    def _write_tiff_pages_to_pdf(
+        cls, img: "Image.Image", pages: List[int], pdf_path: Path
+    ) -> None:
+        """Write TIFF pages to a PDF as MinerU does for a single image."""
+        # Pillow rewrites the page tree on every append, and holds every page
+        # of a save in memory, so write a few pages at a time.
+        batch_size = 8
+        for start in range(0, len(pages), batch_size):
+            batch = []
+            for index, frame in enumerate(pages[start : start + batch_size], start):
+                cls._load_tiff_page(img, frame, index + 1)
+                # copy() because an L or RGB page is returned as img itself.
+                batch.append(cls._prepare_image_for_mineru(img).copy())
+            batch[0].save(
+                pdf_path,
+                "PDF",
+                save_all=True,
+                append_images=batch[1:],
+                append=start > 0,
+                resolution=200,
+                quality=95,
+                subsampling=0,
+            )
+            # Pillow leaves the batch in a reference cycle; free it now.
+            for page in batch:
+                page.close()
 
     @classmethod
     def _is_mineru_unsafe_windows_path(cls, path: Union[str, Path]) -> bool:
@@ -2241,7 +2328,8 @@ class MineruParser(Parser):
         Parse image document using MinerU 2.0
 
         Note: MinerU 2.0 natively supports .png, .jpeg, .jpg formats.
-        Other formats (.bmp, .tiff, .tif, etc.) will be automatically converted to .png.
+        Other formats (.bmp, .tiff, .tif, etc.) will be automatically converted to .png,
+        or to one PDF for a TIFF with several pages.
 
         Args:
             image_path: Path to the image file
@@ -2287,9 +2375,7 @@ class MineruParser(Parser):
 
             # If format is not natively supported by MinerU, convert it
             if ext not in mineru_supported_formats:
-                self.logger.info(
-                    f"Converting {ext} image to PNG for MinerU compatibility..."
-                )
+                self.logger.info(f"Converting {ext} image for MinerU compatibility...")
 
                 try:
                     from PIL import Image
@@ -2306,12 +2392,25 @@ class MineruParser(Parser):
                 try:
                     # Open and convert image
                     with Image.open(image_path) as img:
-                        img = self._prepare_image_for_mineru(img)
+                        pages = self._tiff_page_frames(img)
+                        if len(pages) > 1:
+                            # MinerU reads only the first frame of an image.
+                            temp_converted_file = temp_converted_file.with_suffix(
+                                ".pdf"
+                            )
+                            self._write_tiff_pages_to_pdf(
+                                img, pages, temp_converted_file
+                            )
+                        else:
+                            if img.format == "TIFF":
+                                self._seek_tiff_page(img, pages[0])
+                            img = self._prepare_image_for_mineru(img)
 
-                        # Save as PNG
-                        img.save(temp_converted_file, "PNG", optimize=True)
+                            # Save as PNG
+                            img.save(temp_converted_file, "PNG", optimize=True)
                         self.logger.info(
-                            f"Successfully converted {image_path.name} to PNG ({temp_converted_file.stat().st_size / 1024:.1f} KB)"
+                            f"Successfully converted {image_path.name} to {temp_converted_file.suffix[1:].upper()} "
+                            f"({len(pages)} page(s), {temp_converted_file.stat().st_size / 1024:.1f} KB)"
                         )
 
                         actual_image_path = temp_converted_file
@@ -3501,6 +3600,45 @@ class PaddleOCRParser(Parser):
                 close()
         return content_list
 
+    def _parse_tiff_pages(
+        self,
+        image_path: Path,
+        first_page_idx: int,
+        lang: Optional[str] = None,
+        cls_enabled: bool = True,
+    ) -> Optional[List[Dict[str, Any]]]:
+        """OCR a multi-page TIFF page by page, as for PDFs.
+
+        PaddleOCR 2.x reads only the first frame, and 3.x returns the lines of
+        all frames without their page numbers. Returns None for a single page
+        or a file Pillow cannot open, which go to PaddleOCR directly.
+        """
+        from PIL import Image
+
+        try:
+            img = Image.open(image_path)
+        except Exception as e:
+            self.logger.debug(f"Pillow cannot open {image_path.name}: {e}")
+            return None
+        with img:
+            pages = self._tiff_page_frames(img)
+            if len(pages) == 1:
+                return None
+            content_list: List[Dict[str, Any]] = []
+            for index, frame in enumerate(pages):
+                self._load_tiff_page(img, frame, index + 1)
+                for text in self._ocr_rendered_page(
+                    img.convert("RGB"), lang=lang, cls_enabled=cls_enabled
+                ):
+                    content_list.append(
+                        {
+                            "type": "text",
+                            "text": text,
+                            "page_idx": first_page_idx + index,
+                        }
+                    )
+            return content_list
+
     def parse_image(
         self,
         image_path: Union[str, Path],
@@ -3521,6 +3659,13 @@ class PaddleOCRParser(Parser):
 
         cls_enabled = kwargs.get("cls", True)
         page_idx = int(kwargs.get("page_idx", 0))
+        if ext in (".tif", ".tiff"):
+            content_list = self._parse_tiff_pages(
+                image_path, page_idx, lang=lang, cls_enabled=cls_enabled
+            )
+            if content_list is not None:
+                return content_list
+
         text_lines = self._ocr_input(
             str(image_path), lang=lang, cls_enabled=cls_enabled
         )
