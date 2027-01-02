@@ -202,6 +202,7 @@ class QueryMixin:
 
         # Normalize multimodal content for stable caching
         normalized_content = []
+        processors = getattr(self, "modal_processors", {})
         if multimodal_content:
             for item in multimodal_content:
                 if isinstance(item, dict):
@@ -241,7 +242,11 @@ class QueryMixin:
                             ).hexdigest()
                         else:
                             normalized_item[key] = value
-                    normalized_content.append(normalized_item)
+                    # Captioning and the raw-content fallback produce different
+                    # prompts. Match the routing in _process_multimodal_query_content.
+                    kind = normalize_chart_item(item).get("type", "unknown")
+                    processor = get_processor_for_type(processors, kind)
+                    normalized_content.append((normalized_item, bool(processor)))
                 else:
                     normalized_content.append(item)
 
