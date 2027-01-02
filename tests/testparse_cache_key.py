@@ -1,5 +1,6 @@
 """Regression tests for parse-cache file identity."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -182,6 +183,78 @@ async def test_paddleocr_cls_invalidates_parse_cache(tmp_path, monkeypatch):
     assert first[0][0]["text"] == "angle classifier: True"
     assert second[0][0]["text"] == "angle classifier: False"
     assert repeated == second
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy_cache", [False, True])
+async def test_paddleocr_image_cache_respects_page_idx(
+    tmp_path, monkeypatch, legacy_cache
+):
+    processor = _make_processor(tmp_path)
+    processor.config.parser = "paddleocr"
+    processor.doc_parser = PaddleOCRParser()
+    image = tmp_path / "scan.png"
+    image.write_bytes(b"synthetic image for a stubbed OCR engine")
+    ocr_calls = []
+
+    def ocr_input(input_data, **kwargs):
+        ocr_calls.append(input_data)
+        return ["Invoice total"]
+
+    monkeypatch.setattr(processor.doc_parser, "_ocr_input", ocr_input)
+    if legacy_cache:
+        # Older versions used the key without page_idx even for explicit pages.
+        parse_config = {"parser": "paddleocr", "parse_method": "auto"}
+        mtime = image.stat().st_mtime
+        key_data = {
+            "file_path": str(image.absolute()),
+            "mtime": mtime,
+            "file_sha256": hashlib.sha256(image.read_bytes()).hexdigest(),
+            **parse_config,
+        }
+        legacy_key = hashlib.md5(
+            json.dumps(key_data, sort_keys=True).encode()
+        ).hexdigest()
+        processor.parse_cache.entries[legacy_key] = {
+            "mtime": mtime,
+            "parse_config": parse_config,
+            "content_list": [{"type": "text", "text": "Invoice total", "page_idx": 99}],
+            "doc_id": "doc-legacy",
+        }
+
+    for options, expected in [
+        ({}, 0),
+        ({"page_idx": 7}, 7),
+        ({"page_idx": 12}, 12),
+        ({"page_idx": "12"}, 12),
+        ({"page_idx": 7}, 7),
+        ({"page_idx": 0}, 0),
+    ]:
+        content, _ = await processor.parse_document(str(image), **options)
+        assert content == [
+            {"type": "text", "text": "Invoice total", "page_idx": expected}
+        ]
+
+    assert ocr_calls == [str(image)] * 3
+
+
+@pytest.mark.asyncio
+async def test_custom_parser_accepts_non_json_page_idx(tmp_path, monkeypatch):
+    processor = _make_processor(tmp_path)
+    document = tmp_path / "document.txt"
+    document.write_text("Invoice total", encoding="utf-8")
+    page_idx = Path("chapter-offset")
+    parse = processor.doc_parser.parse_document
+
+    def parse_document(file_path, **kwargs):
+        assert kwargs["page_idx"] is page_idx
+        return parse(file_path, **kwargs)
+
+    monkeypatch.setattr(processor.doc_parser, "parse_document", parse_document)
+    content, _ = await processor.parse_document(str(document), page_idx=page_idx)
+
+    assert content == [{"type": "text", "text": "Invoice total"}]
+    assert processor.doc_parser.calls == 1
 
 
 @pytest.mark.asyncio
