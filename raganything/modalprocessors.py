@@ -65,6 +65,13 @@ def _restore_latex_escapes(value: Any) -> Any:
     return value
 
 
+# In malformed replies, preserve JSON escapes such as \" and \uXXXX.
+# A single \n can also start a LaTeX command such as \nabla or \nRightarrow.
+_BACKSLASH_RE = re.compile(
+    r'\\(["\\/]|u[0-9a-fA-F]{4}|r\\n|n(?![a-z]|Left|Right|V[Dd]ash))|\\'
+)
+
+
 # Reasoning blocks before the answer. Only leading ones: the same tags inside
 # the answer can be literal text of the described content.
 _LEADING_REASONING_RE = re.compile(
@@ -257,6 +264,8 @@ class ContextExtractor:
 
         for item in content_list:
             item_page = item.get("page_idx", 0)
+            if type(item_page) is not int:
+                continue
             item_type = item.get("type", "")
 
             # Check if item is within context window and matches filter criteria
@@ -886,19 +895,10 @@ class BaseModalProcessor:
         return json_str
 
     def _progressive_quote_fix(self, json_str: str) -> str:
-        """Progressive fixing of quote and escape issues"""
-        # Only escape unescaped backslashes before quotes
-        json_str = re.sub(r'(?<!\\)\\(?=")', r"\\\\", json_str)
-
-        # Fix unescaped backslashes in string values (more conservative)
-        def fix_string_content(match):
-            content = match.group(1)
-            # Only escape obvious problematic patterns
-            content = re.sub(r"\\(?=[a-zA-Z])", r"\\\\", content)  # \alpha -> \\alpha
-            return f'"{content}"'
-
-        json_str = re.sub(r'"([^"]*(?:\\.[^"]*)*)"', fix_string_content, json_str)
-        return json_str
+        """Escape bare LaTeX backslashes without splitting at escaped quotes."""
+        return _BACKSLASH_RE.sub(
+            lambda match: match.group() if match.group(1) else r"\\", json_str
+        )
 
     def _extract_fields_with_regex(self, response: str) -> dict:
         """Extract required fields using regex as last resort"""

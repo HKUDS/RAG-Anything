@@ -1229,6 +1229,12 @@ RAGAnything 现在支持多种解析器，每种解析器都有其特定的优�
 pip install docling
 ```
 
+#### PaddleOCR 解析器
+- 对图片和 PDF 执行 OCR，返回与 `content_list` 兼容的文本块
+- 直接读取 TXT 和 Markdown 文件，处理 Office 文档时先转换为 PDF
+
+从源码安装时，运行 `pip install -e ".[paddleocr]"` 或 `uv sync --extra paddleocr`，并按 [PaddlePaddle 安装指南](https://www.paddlepaddle.org.cn/install/quick) 选择适合当前平台的 CPU 或 GPU 版本。
+
 ### MinerU配置
 
 ```bash
