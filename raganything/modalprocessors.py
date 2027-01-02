@@ -198,6 +198,14 @@ class ContextExtractor:
             else:
                 # Auto-detect content source format
                 if isinstance(content_source, list):
+                    if (
+                        content_format == "auto"
+                        and content_source
+                        and all(isinstance(item, str) for item in content_source)
+                    ):
+                        return self._extract_from_text_chunks(
+                            content_source, current_item_info
+                        )
                     return self._extract_from_content_list(
                         content_source, current_item_info
                     )
