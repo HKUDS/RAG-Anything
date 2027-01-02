@@ -7,6 +7,8 @@ from raganything.prompt import PROMPTS
 from raganything.prompt_manager import (
     set_prompt_language,
     get_prompt_language,
+    get_prompt,
+    prompt_templates_for_language,
     reset_prompts,
     register_prompt_language,
     get_available_languages,
@@ -84,6 +86,28 @@ class TestRegisterLanguage:
         # Case-insensitive selection should still work
         set_prompt_language("fr")
         assert PROMPTS["IMAGE_ANALYSIS_SYSTEM"] == "Analyse d'image"
+
+    def test_register_custom_language_preserves_extra_keys(self, monkeypatch):
+        monkeypatch.setattr(
+            prompt_manager_module,
+            "_PROMPT_LANGUAGES",
+            dict(prompt_manager_module._PROMPT_LANGUAGES),
+        )
+        custom = {
+            "IMAGE_ANALYSIS_SYSTEM": "Analyse d'image",
+            "CUSTOM_DOMAIN_PROMPT": "Inspect {entity_name}",
+        }
+        register_prompt_language("fr-custom", custom)
+
+        snapshot = prompt_templates_for_language("fr-custom")
+        set_prompt_language("fr-custom")
+
+        assert get_prompt("CUSTOM_DOMAIN_PROMPT") == "Inspect {entity_name}"
+        assert PROMPTS["CUSTOM_DOMAIN_PROMPT"] == snapshot["CUSTOM_DOMAIN_PROMPT"]
+        assert PROMPTS["IMAGE_ANALYSIS_SYSTEM"] == "Analyse d'image"
+
+        set_prompt_language("en")
+        assert get_prompt("CUSTOM_DOMAIN_PROMPT") is None
 
 
 class TestGetAvailableLanguages:
